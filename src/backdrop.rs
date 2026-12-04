@@ -352,6 +352,8 @@ pub(crate) fn make_canvas(prepared: Prepared) -> Option<Canvas> {
             unsafe { ReleaseDC(null_mut(), screen) };
             return None;
         }
+        // SAFETY: Кадр из media содержит width × height × 4 байта BGRA. GDI
+        // выделил DIB такого же размера, отдельно от буфера кадра.
         unsafe {
             std::ptr::copy_nonoverlapping(frame.bgra.as_ptr(), bits.cast::<u8>(), frame.bgra.len());
         }
@@ -609,6 +611,8 @@ impl Surface {
         if !register_class() {
             return None;
         }
+        // SAFETY: Класс зарегистрирован, имена статические и оканчиваются NUL.
+        // Окну не передаются родитель, меню или указатель на состояние Rust.
         let hwnd = unsafe {
             CreateWindowExW(
                 // Слой нужен ради «прозрачности подложки»: сквозь неё виден рабочий стол.
@@ -629,6 +633,7 @@ impl Surface {
         if hwnd.is_null() {
             return None;
         }
+        // SAFETY: HWND получен выше, DWM читает ровно 4 байта значения цвета.
         unsafe {
             DwmSetWindowAttribute(
                 hwnd,
@@ -656,6 +661,8 @@ impl Surface {
     /// Выставляет общую непрозрачность подложки. Повторный вызов с тем же значением
     /// ничего не делает.
     fn set_alpha(&mut self, alpha: u8) {
+        // SAFETY: Surface владеет этим HWND, созданным с WS_EX_LAYERED. Win32
+        // получает скалярные параметры, а `self.alpha` обновляется после успеха.
         if self.alpha != Some(alpha)
             && unsafe { SetLayeredWindowAttributes(self.hwnd, 0, alpha, LWA_ALPHA) } != 0
         {

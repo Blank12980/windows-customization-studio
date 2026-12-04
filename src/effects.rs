@@ -688,6 +688,8 @@ impl Engine {
     fn heal_hidden(&self, hwnd: HWND) {
         let (mut key, mut alpha, mut flags) = (0u32, 0u8, 0u32);
         let layered = ex_style(hwnd) & WS_EX_LAYERED != 0;
+        // SAFETY: Указатели Win32 ведут к трём локальным выходным значениям.
+        // Результаты читаются только после успешного GetLayeredWindowAttributes.
         if layered
             && unsafe { GetLayeredWindowAttributes(hwnd, &mut key, &mut alpha, &mut flags) } != 0
             && flags & LWA_ALPHA != 0
@@ -906,6 +908,8 @@ impl Engine {
         if !had_layer {
             set_ex_style(hwnd, style | WS_EX_LAYERED);
         }
+        // SAFETY: HWND и параметры альфы передаются по значению. Здесь слой уже
+        // принадлежит движку либо только что запрошен, а результат Win32 проверяется.
         let applied = unsafe { SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA) } != 0;
         if !applied {
             if !had_layer {

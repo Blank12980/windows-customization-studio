@@ -642,6 +642,8 @@ fn set_blur_behind_empty(hwnd: HWND, on: bool) {
 }
 
 fn set_layered_alpha(hwnd: HWND, alpha: Option<u8>) {
+    // SAFETY: Вызов из потока главного окна. Win32 получает только HWND и скаляры,
+    // WS_EX_LAYERED запрашивается перед установкой альфы.
     unsafe {
         let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
         match alpha {

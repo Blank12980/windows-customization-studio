@@ -99,6 +99,8 @@ pub(crate) struct WfpController {
     applied_luids: BTreeSet<u64>,
 }
 
+// SAFETY: Контроллер владеет дескриптором сессии BFE без привязки к потоку.
+// Передача переносит право закрыть его. Демон сериализует доступ через Mutex.
 unsafe impl Send for WfpController {}
 
 impl WfpController {
@@ -115,6 +117,8 @@ impl WfpController {
             ..Default::default()
         };
         let mut engine: HANDLE = null_mut();
+        // SAFETY: Структура сессии и её строки UTF-16 с NUL живут до конца вызова.
+        // `engine` — доступный для записи HANDLE, владение принимаем после успеха.
         let rc = unsafe { FwpmEngineOpen0(null(), 10, null(), &session, &mut engine) };
         if rc != ERROR_SUCCESS || engine.is_null() {
             return Err(wfp_err("Не удалось открыть движок WFP", rc));
@@ -143,6 +147,7 @@ impl WfpController {
             flags: 0,
             ..Default::default()
         };
+        // SAFETY: Сессия открыта, структура и строки провайдера живут до возврата WFP.
         let rc = unsafe { FwpmProviderAdd0(self.engine, &provider, null_mut()) };
         if rc != ERROR_SUCCESS && rc != FWP_E_ALREADY_EXISTS {
             return Err(wfp_err("Не удалось зарегистрировать провайдер WFP", rc));
@@ -162,6 +167,7 @@ impl WfpController {
             weight: 0xFFFF,
             ..Default::default()
         };
+        // SAFETY: Структура подслоя, GUID провайдера и строки доступны на время вызова.
         let rc = unsafe { FwpmSubLayerAdd0(self.engine, &sublayer, null_mut()) };
         if rc != ERROR_SUCCESS && rc != FWP_E_ALREADY_EXISTS {
             return Err(wfp_err("Не удалось зарегистрировать подслой WFP", rc));
@@ -176,6 +182,7 @@ impl WfpController {
         tunnel_luids: &BTreeSet<u64>,
     ) -> io::Result<usize> {
         let plan = plan_rules(targets, vpn_endpoints, tunnel_luids);
+        // SAFETY: `&mut self` даёт исключительный доступ к открытой сессии на всю транзакцию.
         let rc = unsafe { FwpmTransactionBegin0(self.engine, 0) };
         if rc != ERROR_SUCCESS {
             return Err(wfp_err("Не удалось начать транзакцию WFP", rc));
@@ -183,6 +190,7 @@ impl WfpController {
 
         let res = (|| -> io::Result<Vec<u64>> {
             for &id in &self.filter_ids {
+                // SAFETY: ID получен от WFP для этой сессии и передаётся по значению.
                 let del_rc = unsafe { FwpmFilterDeleteById0(self.engine, id) };
                 if del_rc != ERROR_SUCCESS && del_rc != FWP_E_FILTER_NOT_FOUND {
                     return Err(wfp_err("Не удалось удалить старый фильтр WFP", del_rc));
@@ -195,8 +203,10 @@ impl WfpController {
 
         match res {
             Ok(new_ids) => {
+                // SAFETY: Транзакция начата на `self.engine`, который остаётся открытым.
                 let commit_rc = unsafe { FwpmTransactionCommit0(self.engine) };
                 if commit_rc != ERROR_SUCCESS {
+                    // SAFETY: Откат запрашивается на той же открытой сессии.
                     let _ = unsafe { FwpmTransactionAbort0(self.engine) };
                     return Err(wfp_err(
                         "Не удалось зафиксировать транзакцию WFP",
@@ -210,6 +220,7 @@ impl WfpController {
                 Ok(self.filter_ids.len())
             }
             Err(err) => {
+                // SAFETY: Сессия открыта, транзакция начата и ещё не зафиксирована.
                 let _ = unsafe { FwpmTransactionAbort0(self.engine) };
                 Err(err)
             }
@@ -229,6 +240,7 @@ impl WfpController {
             return Ok(0);
         }
         let delta_plan = plan_rules(&delta, &BTreeSet::new(), &BTreeSet::new());
+        // SAFETY: `&mut self` удерживает исключительный доступ к открытой сессии.
         let rc = unsafe { FwpmTransactionBegin0(self.engine, 0) };
         if rc != ERROR_SUCCESS {
             return Err(wfp_err("Не удалось начать транзакцию WFP", rc));
@@ -236,11 +248,14 @@ impl WfpController {
         let mut added_ids = Vec::new();
         let res = self.add_plan_filters(&delta_plan, &mut added_ids);
         if let Err(err) = res {
+            // SAFETY: Транзакция открыта на этой сессии.
             let _ = unsafe { FwpmTransactionAbort0(self.engine) };
             return Err(err);
         }
+        // SAFETY: Дескриптор той же сессии действителен до завершения транзакции.
         let commit_rc = unsafe { FwpmTransactionCommit0(self.engine) };
         if commit_rc != ERROR_SUCCESS {
+            // SAFETY: При ошибке фиксации откат запрашивается на открытой сессии.
             let _ = unsafe { FwpmTransactionAbort0(self.engine) };
             return Err(wfp_err(
                 "Не удалось зафиксировать обновление адресов WFP",
@@ -323,6 +338,8 @@ impl WfpController {
             matchType: FWP_MATCH_EQUAL,
             conditionValue: FWP_CONDITION_VALUE0 {
                 r#type: FWP_V4_ADDR_MASK,
+                // SAFETY: Нулевая инициализация допустима для C-union. Тег задаёт
+                // активное поле `v4AddrMask`, а `addr_mask` живёт до возврата `add_filter`.
                 Anonymous: unsafe {
                     let mut u = zeroed::<windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_CONDITION_VALUE0_0>();
                     u.v4AddrMask = &mut addr_mask;
@@ -356,6 +373,8 @@ impl WfpController {
             matchType: FWP_MATCH_EQUAL,
             conditionValue: FWP_CONDITION_VALUE0 {
                 r#type: FWP_V6_ADDR_MASK,
+                // SAFETY: Нулевая инициализация допустима для C-union. Тег задаёт
+                // активное поле `v6AddrMask`, а `addr_mask` живёт до возврата `add_filter`.
                 Anonymous: unsafe {
                     let mut u = zeroed::<windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_CONDITION_VALUE0_0>();
                     u.v6AddrMask = &mut addr_mask;
@@ -379,6 +398,8 @@ impl WfpController {
             matchType: FWP_MATCH_EQUAL,
             conditionValue: FWP_CONDITION_VALUE0 {
                 r#type: FWP_UINT64,
+                // SAFETY: Нулевая инициализация допустима для C-union. WFP читает
+                // `uint64` по указателю на `luid_val`, который живёт до возврата `add_filter`.
                 Anonymous: unsafe {
                     let mut u = zeroed::<windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_CONDITION_VALUE0_0>();
                     u.uint64 = &mut luid_val;
@@ -415,6 +436,8 @@ impl WfpController {
             subLayerKey: TAKT_KS_SUBLAYER_GUID,
             weight: FWP_VALUE0 {
                 r#type: FWP_UINT8,
+                // SAFETY: C-union допускает нулевую инициализацию, а тег `FWP_UINT8`
+                // соответствует записанному полю `uint8`.
                 Anonymous: unsafe {
                     let mut u = zeroed::<windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_VALUE0_0>();
                     u.uint8 = weight;
@@ -428,6 +451,8 @@ impl WfpController {
         filter.action.r#type = action_type;
 
         let mut id = 0u64;
+        // SAFETY: Сессия открыта. Имя с NUL, GUID и ровно одно условие со своим
+        // значением живут до возврата WFP. `id` доступен для записи результата.
         let rc = unsafe { FwpmFilterAdd0(self.engine, &filter, null_mut(), &mut id) };
         if rc != ERROR_SUCCESS {
             return Err(wfp_err("Не удалось добавить фильтр WFP", rc));
@@ -451,6 +476,7 @@ impl WfpController {
             ..Default::default()
         };
         let mut enum_handle: HANDLE = null_mut();
+        // SAFETY: Шаблон и его GUID живут до конца вызова, `enum_handle` — выходной HANDLE.
         if unsafe { FwpmFilterCreateEnumHandle0(self.engine, &tmpl, &mut enum_handle) }
             != ERROR_SUCCESS
             || enum_handle.is_null()
@@ -461,11 +487,15 @@ impl WfpController {
         loop {
             let mut entries: *mut *mut FWPM_FILTER0 = null_mut();
             let mut returned = 0u32;
+            // SAFETY: Перечислитель создан на этой сессии. WFP пишет только в два
+            // локальных выходных параметра и сам выделяет массив результатов.
             let rc = unsafe {
                 FwpmFilterEnum0(self.engine, enum_handle, 256, &mut entries, &mut returned)
             };
             if rc != ERROR_SUCCESS || returned == 0 {
                 if !entries.is_null() {
+                    // SAFETY: Это выходной указатель WFP. Освобождаем весь массив
+                    // через адрес указателя. Записи по отдельности освобождать нельзя.
                     unsafe {
                         FwpmFreeMemory0((&mut entries as *mut *mut *mut FWPM_FILTER0).cast())
                     };
@@ -473,11 +503,13 @@ impl WfpController {
                 break;
             }
             total += returned as usize;
+            // SAFETY: Освобождаем страницу, выделенную WFP, ровно один раз.
             unsafe { FwpmFreeMemory0((&mut entries as *mut *mut *mut FWPM_FILTER0).cast()) };
             if returned < 256 {
                 break;
             }
         }
+        // SAFETY: Перечислитель принадлежит этой открытой сессии, страницы уже освобождены.
         unsafe { FwpmFilterDestroyEnumHandle0(self.engine, enum_handle) };
         total
     }
@@ -486,11 +518,15 @@ impl WfpController {
         if self.engine.is_null() || self.filter_ids.is_empty() {
             return;
         }
+        // SAFETY: Сессия открыта, `&mut self` исключает одновременный доступ к ней.
         if unsafe { FwpmTransactionBegin0(self.engine, 0) } == ERROR_SUCCESS {
             for &id in &self.filter_ids {
+                // SAFETY: ID получен на этой сессии и передаётся по значению.
                 let _ = unsafe { FwpmFilterDeleteById0(self.engine, id) };
             }
+            // SAFETY: Транзакция успешно начата выше на том же дескрипторе.
             if unsafe { FwpmTransactionCommit0(self.engine) } != ERROR_SUCCESS {
+                // SAFETY: Сессия остаётся открытой для попытки отката.
                 let _ = unsafe { FwpmTransactionAbort0(self.engine) };
             }
         }
@@ -505,10 +541,13 @@ impl WfpController {
             return;
         }
         self.clear_filters();
+        // SAFETY: Сессия ещё открыта, указатель на GUID действителен до возврата.
         let rc = unsafe { FwpmSubLayerDeleteByKey0(self.engine, &TAKT_KS_SUBLAYER_GUID) };
         let _ = rc == ERROR_SUCCESS || rc == FWP_E_SUBLAYER_NOT_FOUND;
+        // SAFETY: Сессия ещё открыта, указатель на GUID действителен до возврата.
         let rc = unsafe { FwpmProviderDeleteByKey0(self.engine, &TAKT_KS_PROVIDER_GUID) };
         let _ = rc == ERROR_SUCCESS || rc == FWP_E_PROVIDER_NOT_FOUND;
+        // SAFETY: Контроллер владеет дескриптором и обнуляет его сразу после вызова.
         unsafe { FwpmEngineClose0(self.engine) };
         self.engine = null_mut();
     }

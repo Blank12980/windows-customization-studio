@@ -385,6 +385,8 @@ impl Dib {
         if width <= 0 || height <= 0 {
             return None;
         }
+        // SAFETY: GDI получает локальный BITMAPINFO для 32-битного DIB без палитры
+        // и адрес для возврата пикселей. Экранный DC освобождается после создания.
         unsafe {
             let screen = GetDC(null_mut());
             let mut info: BITMAPINFO = std::mem::zeroed();
@@ -424,16 +426,22 @@ impl Dib {
     }
 
     fn bytes(&self) -> &[u8] {
+        // SAFETY: Успешный CreateDIBSection выделил width × height × 4 байта без
+        // отступов между строками. `self` удерживает HBITMAP на всё время заимствования.
         unsafe { std::slice::from_raw_parts(self.bits, self.len()) }
     }
 
     fn bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: `self` удерживает DIB того же размера, а `&mut self` даёт
+        // исключительный доступ к пикселям между вызовами GDI.
         unsafe { std::slice::from_raw_parts_mut(self.bits, self.len()) }
     }
 }
 
 impl Drop for Dib {
     fn drop(&mut self) {
+        // SAFETY: DIB владеет bitmap и memory DC. Сначала возвращаем объект,
+        // полученный при SelectObject, затем освобождаем bitmap и DC.
         unsafe {
             SelectObject(self.dc, self.previous);
             DeleteObject(self.bitmap);
@@ -475,6 +483,8 @@ fn create_overlay() -> Option<HWND> {
     if !register_class() {
         return None;
     }
+    // SAFETY: Класс зарегистрирован, строки Win32 статические и оканчиваются NUL.
+    // У окна нет родителя, меню и указателя на пользовательские данные.
     let hwnd = unsafe {
         CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
@@ -496,6 +506,7 @@ fn create_overlay() -> Option<HWND> {
     }
     // Углы рисует само наложение: системное скругление не нужно.
     let preference = DWMWCP_DONOTROUND;
+    // SAFETY: HWND получен выше, DWM читает ровно 4 байта локального значения.
     unsafe {
         DwmSetWindowAttribute(
             hwnd,
@@ -639,6 +650,8 @@ fn ex_style(hwnd: HWND) -> u32 {
 }
 
 fn set_ex_style(hwnd: HWND, style: u32) {
+    // SAFETY: HWND передаётся Win32 как непрозрачный дескриптор. Флаги сохраняют
+    // положение, размер, Z-порядок и активацию при обновлении расширенного стиля.
     unsafe {
         SetWindowLongW(hwnd, GWL_EXSTYLE, style as i32);
         SetWindowPos(
@@ -662,12 +675,16 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Возвращает настоящей панели прежний вид: слой снимается, если его добавили мы,
 /// иначе возвращается полная непрозрачность.
 pub(crate) fn restore_real(hwnd: HWND, added_layer: bool) {
+    // SAFETY: В том числе для HWND из guard-канала. Значение передаётся по значению
+    // как непрозрачный Win32-дескриптор. Rust его не разыменовывает.
     if unsafe { IsWindow(hwnd) } == 0 {
         return;
     }
     if added_layer {
         set_ex_style(hwnd, ex_style(hwnd) & !WS_EX_LAYERED);
     } else if ex_style(hwnd) & WS_EX_LAYERED != 0 {
+        // SAFETY: WS_EX_LAYERED проверен выше. Win32 получает только скаляры.
+        // Проверка окна не удерживает его от уничтожения или повторной выдачи HWND.
         unsafe { SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) };
     }
 }
@@ -706,6 +723,8 @@ pub(crate) fn guard_mode() -> Option<i32> {
     }
     let lines = std::io::stdin().lock().lines().map_while(Result::ok);
     for (handle, added) in parse_guard_lines(lines) {
+        // В штатном запуске stdin соединён с родителем через анонимный канал.
+        // Режим можно вызвать отдельно, поэтому строки сами по себе не удостоверяют HWND.
         restore_real(handle as HWND, added);
     }
     Some(0)
@@ -728,6 +747,7 @@ impl Guard {
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW);
         let mut child = command.spawn().ok()?;
+        // Родитель хранит конец записи. Его закрытие даёт охраннику EOF.
         let input = child.stdin.take()?;
         Some(Self {
             child,
@@ -913,7 +933,8 @@ impl Overlay {
             } else if !self.added_layer {
                 return;
             }
-            // Охранник узнаёт об этом раньше, чем панель исчезает.
+            // Пытаемся записать восстановление до изменения альфы. Запись и flush
+            // выполняются по возможности, подтверждения от охранника нет.
             if guard.is_none() {
                 *guard = Guard::spawn();
             }
@@ -924,6 +945,8 @@ impl Overlay {
                     u8::from(self.added_layer)
                 ));
             }
+            // SAFETY: Мы проверили HWND и запросили WS_EX_LAYERED либо уже владеем
+            // этим слоем. Win32 получает дескриптор и альфу по значению.
             unsafe { SetLayeredWindowAttributes(self.target, 0, HIDDEN_ALPHA, LWA_ALPHA) };
             self.hidden = true;
         } else {
@@ -1163,6 +1186,9 @@ impl Overlay {
             SourceConstantAlpha: 255,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
+        // SAFETY: Оверлей создан с WS_EX_LAYERED и использует попиксельную альфу.
+        // `output` удерживает DC и DIB нужного размера с премультиплицированным BGRA.
+        // Позиция, размер, начало и параметры смешивания живут до возврата Win32.
         unsafe {
             UpdateLayeredWindow(
                 self.hwnd,
@@ -1195,6 +1221,7 @@ impl Overlay {
         self.drop_plates();
         self.hide_real(false, guard);
         self.grabber = None;
+        // SAFETY: `release` потребляет оверлей и уничтожает его HWND в потоке окна.
         unsafe { DestroyWindow(self.hwnd) };
     }
 }
