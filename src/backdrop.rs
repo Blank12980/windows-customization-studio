@@ -1,0 +1,1628 @@
+//! Подложка окон Проводника: цвет, изображение или GIF под прозрачным фоном окна.
+//!
+//! Механизм подтверждён на Windows 11 26H1 (сборка 28000) и не требует кода внутри
+//! `explorer.exe`:
+//!
+//! 1. Окну Проводника расширяется рамка на всё окно (`DwmExtendFrameIntoClientArea`) и
+//!    включается размытие с пустой областью (`DwmEnableBlurBehindWindow`). Проводник уже
+//!    рисует фон списка файлов, дерева и строки состояния с нулевой альфой, и DWM
+//!    начинает его показывать насквозь: без размытия и без тона, а текст и значки
+//!    остаются непрозрачными.
+//! 2. Прямо под таким окном Такт держит собственное окно-подложку (`TaktBackdropSurface`)
+//!    того же размера. На нём рисуются цвет или картинка. Размытие, затемнение и
+//!    прозрачность картинки подготовлены заранее, при показе остаётся масштабирование.
+//! 3. За перемещением, размером, порядком окон и сворачиванием Проводника подложка
+//!    следует по событиям `WinEvent`, а таймер движка подстраховывает пропущенные.
+//!
+//! Всё возвращается назад при отключении и выходе: исходный тип подложки окна
+//! (Проводник сам ставит «Tabbed») запоминается и восстанавливается.
+
+use crate::media::{self, Fit, IRect, Look, Media, Prepared};
+use crate::profiles;
+use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
+
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Dwm::{
+    DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND, DwmEnableBlurBehindWindow,
+    DwmExtendFrameIntoClientArea, DwmGetWindowAttribute, DwmSetWindowAttribute,
+};
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows_sys::Win32::UI::Controls::MARGINS;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use windows_sys::core::w;
+
+/// Подложке нужно перерисоваться или переехать вслед за окном Проводника.
+pub(crate) const MSG_FOLLOW: u32 = WM_APP + 10;
+/// Фоновая подготовка изображения закончилась.
+pub(crate) const MSG_JOB: u32 = WM_APP + 11;
+/// Как часто проверять, пора ли сменить кадр GIF, мс.
+pub(crate) const ANIM_POLL_MS: u32 = 25;
+
+const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
+const DWMWA_CLOAKED: u32 = 14;
+const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+const DWMWA_BORDER_COLOR: u32 = 34;
+const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
+const DWMSBT_AUTO: i32 = 0;
+const DWMSBT_NONE: i32 = 1;
+const DWMWCP_DONOTROUND: i32 = 1;
+const DWMWCP_ROUND: i32 = 2;
+const DWMWA_COLOR_NONE: u32 = 0xffff_fffe;
+/// Тип подложки, который Проводник выставляет сам (Tabbed), если прочитать не удалось.
+const EXPLORER_DEFAULT_BACKDROP: i32 = 4;
+#[cfg(test)]
+const SURFACE_CLASS: &str = "TaktBackdropSurface";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Source {
+    #[default]
+    Color,
+    Image,
+}
+
+impl Source {
+    pub const ALL: [Self; 2] = [Self::Color, Self::Image];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Color => "Сплошной цвет",
+            Self::Image => "Изображение или GIF",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Attach {
+    /// Картинка двигается вместе с окном.
+    #[default]
+    Window,
+    /// Картинка закреплена за монитором, окно показывает её часть, как стекло.
+    Screen,
+}
+
+impl Attach {
+    pub const ALL: [Self; 2] = [Self::Window, Self::Screen];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Window => "К окну",
+            Self::Screen => "К экрану",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Header {
+    /// Заголовок и адресная строка тоже прозрачные.
+    #[default]
+    Transparent,
+    /// Заголовок и адресная строка остаются системными (Mica).
+    System,
+}
+
+impl Header {
+    pub const ALL: [Self; 2] = [Self::Transparent, Self::System];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Transparent => "Прозрачный",
+            Self::System => "Системный",
+        }
+    }
+
+    fn backdrop(self) -> i32 {
+        match self {
+            Self::Transparent => DWMSBT_NONE,
+            Self::System => DWMSBT_AUTO,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Settings {
+    pub enabled: bool,
+    pub source: Source,
+    /// Цвет подложки, 0x00RRGGBB.
+    pub color: u32,
+    /// Путь к изображению или GIF.
+    pub image: String,
+    pub fit: Fit,
+    pub attach: Attach,
+    /// Непрозрачность изображения над цветом, %.
+    pub image_opacity: u8,
+    /// Размытие изображения, 0–100.
+    pub blur: u8,
+    /// Затемнение, 0–100.
+    pub dim: u8,
+    /// Цвет затемнения, 0x00RRGGBB.
+    pub dim_color: u32,
+    pub header: Header,
+    /// Проигрывать анимацию GIF. Выключенная показывает первый кадр.
+    pub animate: bool,
+    /// Прозрачность подложки целиком, %: сквозь неё видно то, что лежит позади
+    /// (рабочий стол, другие окна). Отдельно от размытия и затемнения картинки.
+    pub see_through: u8,
+    /// Размывать то, что видно сквозь прозрачную подложку (только панель и меню).
+    pub blur_behind: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            source: Source::Color,
+            color: 0x001c_1c1c,
+            image: String::new(),
+            fit: Fit::Cover,
+            attach: Attach::Window,
+            image_opacity: 100,
+            blur: 0,
+            dim: 35,
+            dim_color: 0,
+            header: Header::Transparent,
+            animate: true,
+            see_through: 0,
+            blur_behind: false,
+        }
+    }
+}
+
+impl Settings {
+    pub fn sanitize(&mut self) {
+        self.color &= 0x00ff_ffff;
+        self.dim_color &= 0x00ff_ffff;
+        self.image_opacity = self.image_opacity.min(100);
+        self.blur = self.blur.min(100);
+        self.dim = self.dim.min(100);
+        self.see_through = self.see_through.min(Self::MAX_SEE_THROUGH);
+        self.image = self.image.trim().trim_matches('"').to_string();
+    }
+
+    /// Предел прозрачности подложки: на 100% подложки не видно совсем.
+    pub const MAX_SEE_THROUGH: u8 = 95;
+
+    /// Непрозрачность подложки в единицах слоя Windows, 0–255.
+    pub fn surface_alpha(&self) -> u8 {
+        let visible = u32::from(100 - self.see_through.min(Self::MAX_SEE_THROUGH));
+        (visible * 255 / 100) as u8
+    }
+
+    pub fn look(&self) -> Look {
+        Look {
+            base: self.color,
+            opacity: self.image_opacity,
+            blur: self.blur,
+            dim: self.dim,
+            dim_color: self.dim_color,
+        }
+    }
+}
+
+// ---- вспомогательные обращения к DWM -----------------------------------------
+
+fn dwm_get(hwnd: HWND, attribute: u32) -> Option<i32> {
+    let mut value = 0i32;
+    let hr = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            attribute as _,
+            (&mut value as *mut i32).cast::<c_void>(),
+            4,
+        )
+    };
+    (hr >= 0).then_some(value)
+}
+
+fn dwm_set(hwnd: HWND, attribute: u32, value: i32) -> bool {
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            attribute as _,
+            (&value as *const i32).cast::<c_void>(),
+            4,
+        ) >= 0
+    }
+}
+
+fn extend_frame(hwnd: HWND, all: bool) {
+    let value = if all { -1 } else { 0 };
+    let margins = MARGINS {
+        cxLeftWidth: value,
+        cxRightWidth: value,
+        cyTopHeight: value,
+        cyBottomHeight: value,
+    };
+    unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) };
+}
+
+/// Пустая область для размытия. DWM обращается к ней после возврата из вызова, поэтому
+/// область создаётся один раз и живёт до конца процесса.
+fn empty_region() -> HRGN {
+    static REGION: OnceLock<isize> = OnceLock::new();
+    *REGION.get_or_init(|| unsafe { CreateRectRgn(0, 0, 0, 0) } as isize) as HRGN
+}
+
+/// Размытие с пустой областью: окно получает попиксельную прозрачность без размытия.
+fn blur_behind_empty(hwnd: HWND, on: bool) {
+    let blur = DWM_BLURBEHIND {
+        dwFlags: if on {
+            DWM_BB_ENABLE | DWM_BB_BLURREGION
+        } else {
+            DWM_BB_ENABLE
+        },
+        fEnable: i32::from(on),
+        hRgnBlur: if on { empty_region() } else { null_mut() },
+        fTransitionOnMaximized: 0,
+    };
+    unsafe { DwmEnableBlurBehindWindow(hwnd, &blur) };
+}
+
+/// Просит окно Проводника перерисоваться целиком. Без этого после смены прозрачности
+/// фон остаётся прежним, пока окно само не получит повод для перерисовки.
+fn repaint(hwnd: HWND) {
+    unsafe {
+        RedrawWindow(
+            hwnd,
+            null(),
+            null_mut(),
+            RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
+        );
+    }
+}
+
+fn cloaked(hwnd: HWND) -> bool {
+    dwm_get(hwnd, DWMWA_CLOAKED).is_some_and(|value| value != 0)
+}
+
+/// Видимые границы окна без невидимых полей изменения размера.
+fn frame_bounds(hwnd: HWND) -> Option<IRect> {
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let hr = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS as _,
+            (&mut rect as *mut RECT).cast::<c_void>(),
+            size_of::<RECT>() as u32,
+        )
+    };
+    if hr < 0 && unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+        return None;
+    }
+    let bounds = IRect::new(rect.left, rect.top, rect.right, rect.bottom);
+    (bounds.width() > 0 && bounds.height() > 0).then_some(bounds)
+}
+
+pub(crate) fn colorref(rgb: u32) -> u32 {
+    ((rgb & 0xff) << 16) | (rgb & 0xff00) | ((rgb >> 16) & 0xff)
+}
+
+// ---- готовые кадры как точечные рисунки GDI -----------------------------------
+
+pub(crate) struct DibFrame(HBITMAP);
+
+impl Drop for DibFrame {
+    fn drop(&mut self) {
+        unsafe { DeleteObject(self.0) };
+    }
+}
+
+pub(crate) struct Canvas {
+    pub width: u32,
+    pub height: u32,
+    pub frames: Vec<DibFrame>,
+    pub delays: Vec<u32>,
+}
+
+pub(crate) fn make_canvas(prepared: Prepared) -> Option<Canvas> {
+    let screen = unsafe { GetDC(null_mut()) };
+    let mut frames = Vec::with_capacity(prepared.frames.len());
+    let mut delays = Vec::with_capacity(prepared.frames.len());
+    for frame in &prepared.frames {
+        let mut info: BITMAPINFO = unsafe { std::mem::zeroed() };
+        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = prepared.width as i32;
+        info.bmiHeader.biHeight = -(prepared.height as i32);
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        let mut bits: *mut c_void = null_mut();
+        let bitmap =
+            unsafe { CreateDIBSection(screen, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0) };
+        if bitmap.is_null() || bits.is_null() {
+            unsafe { ReleaseDC(null_mut(), screen) };
+            return None;
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(frame.bgra.as_ptr(), bits.cast::<u8>(), frame.bgra.len());
+        }
+        frames.push(DibFrame(bitmap));
+        delays.push(frame.delay_ms);
+    }
+    unsafe { ReleaseDC(null_mut(), screen) };
+    (!frames.is_empty()).then_some(Canvas {
+        width: prepared.width,
+        height: prepared.height,
+        frames,
+        delays,
+    })
+}
+
+// ---- состояние отрисовки: им пользуются окна подложек -------------------------
+
+pub(crate) struct PaintState {
+    pub canvas: Option<Canvas>,
+    pub frame: usize,
+    pub fit: Fit,
+    pub attach: Attach,
+    pub base: u32,
+}
+
+impl PaintState {
+    pub const fn new() -> Self {
+        Self {
+            canvas: None,
+            frame: 0,
+            fit: Fit::Cover,
+            attach: Attach::Window,
+            base: 0,
+        }
+    }
+}
+
+thread_local! {
+    static PAINT: RefCell<PaintState> = const { RefCell::new(PaintState::new()) };
+    /// Окна Проводника, за которыми следим; читается из обратного вызова WinEvent.
+    static TRACKED: RefCell<HashSet<isize>> = RefCell::new(HashSet::new());
+}
+
+static NOTIFY: AtomicIsize = AtomicIsize::new(0);
+static FOLLOW_PENDING: AtomicBool = AtomicBool::new(false);
+
+fn post_to_notify(message: u32) {
+    let notify = NOTIFY.load(Ordering::Relaxed);
+    if notify != 0 {
+        unsafe { PostMessageW(notify as HWND, message, 0, 0) };
+    }
+}
+
+/// Сообщает главному окну, что положение или порядок окон Проводника изменились.
+fn request_follow() {
+    if !FOLLOW_PENDING.swap(true, Ordering::AcqRel) {
+        post_to_notify(MSG_FOLLOW);
+    }
+}
+
+/// Главное окно обработало запрос: следующий можно отправлять.
+pub(crate) fn follow_handled() {
+    FOLLOW_PENDING.store(false, Ordering::Release);
+}
+
+fn is_cabinet(hwnd: HWND) -> bool {
+    let mut buffer = [0u16; 32];
+    let len = unsafe { GetClassNameW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32) };
+    let expected: Vec<u16> = "CabinetWClass".encode_utf16().collect();
+    buffer[..len.max(0) as usize] == expected[..]
+}
+
+unsafe extern "system" fn win_event(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    object: i32,
+    child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if object != OBJID_WINDOW || child != 0 || hwnd.is_null() {
+        return;
+    }
+    let tracked = TRACKED.with(|set| set.borrow().contains(&(hwnd as isize)));
+    if tracked || (event == EVENT_OBJECT_SHOW && is_cabinet(hwnd)) {
+        request_follow();
+    }
+}
+
+// ---- окно-подложка -------------------------------------------------------------
+
+fn register_class() -> bool {
+    static READY: OnceLock<bool> = OnceLock::new();
+    *READY.get_or_init(|| unsafe {
+        let class = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(surface_proc),
+            hInstance: GetModuleHandleW(null()),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            lpszClassName: w!("TaktBackdropSurface"),
+            ..std::mem::zeroed()
+        };
+        RegisterClassW(&class) != 0
+    })
+}
+
+unsafe extern "system" fn surface_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        WM_PAINT => {
+            paint(hwnd);
+            0
+        }
+        WM_ERASEBKGND => 1,
+        // Клики и наведение достаются окну Проводника, лежащему сверху.
+        WM_NCHITTEST => HTTRANSPARENT as LRESULT,
+        WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+}
+
+fn paint(hwnd: HWND) {
+    unsafe {
+        let mut ps: PAINTSTRUCT = std::mem::zeroed();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        if hdc.is_null() {
+            return;
+        }
+        let mut window = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        GetWindowRect(hwnd, &mut window);
+        let (width, height) = (window.right - window.left, window.bottom - window.top);
+        if width > 0 && height > 0 {
+            let memory = CreateCompatibleDC(hdc);
+            let buffer = CreateCompatibleBitmap(hdc, width, height);
+            let previous = SelectObject(memory, buffer);
+            let screen = monitor_rect(hwnd);
+            PAINT.with(|state| draw(memory, screen, window, &state.borrow()));
+            BitBlt(hdc, 0, 0, width, height, memory, 0, 0, SRCCOPY);
+            SelectObject(memory, previous);
+            DeleteObject(buffer);
+            DeleteDC(memory);
+        }
+        EndPaint(hwnd, &ps);
+    }
+}
+
+/// Границы монитора, на котором лежит окно.
+pub(crate) fn monitor_rect(hwnd: HWND) -> Option<RECT> {
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        (GetMonitorInfoW(monitor, &mut info) != 0).then_some(info.rcMonitor)
+    }
+}
+
+/// Рисует подложку для окна `window` (экранные координаты) на `memory`: сначала цвет,
+/// затем картинка. `screen` нужен только при привязке к экрану.
+pub(crate) fn draw(memory: HDC, screen: Option<RECT>, window: RECT, state: &PaintState) {
+    let (width, height) = (window.right - window.left, window.bottom - window.top);
+    unsafe {
+        let brush = CreateSolidBrush(colorref(state.base));
+        let area = RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        };
+        FillRect(memory, &area, brush);
+        DeleteObject(brush);
+        let Some(canvas) = &state.canvas else {
+            return;
+        };
+        let (canvas_size, view) = match state.attach {
+            Attach::Window => ((width, height), IRect::new(0, 0, width, height)),
+            Attach::Screen => match screen {
+                Some(screen) => (
+                    (screen.right - screen.left, screen.bottom - screen.top),
+                    IRect::new(
+                        window.left - screen.left,
+                        window.top - screen.top,
+                        window.right - screen.left,
+                        window.bottom - screen.top,
+                    ),
+                ),
+                None => ((width, height), IRect::new(0, 0, width, height)),
+            },
+        };
+        let fit = if canvas.width == 1 && canvas.height == 1 {
+            Fit::Stretch
+        } else {
+            state.fit
+        };
+        let parts = media::blits(fit, (canvas.width, canvas.height), canvas_size, view);
+        let Some(frame) = canvas.frames.get(state.frame % canvas.frames.len()) else {
+            return;
+        };
+        let source = CreateCompatibleDC(memory);
+        let previous = SelectObject(source, frame.0);
+        SetStretchBltMode(memory, HALFTONE);
+        SetBrushOrgEx(memory, 0, 0, null_mut());
+        for part in parts {
+            StretchBlt(
+                memory,
+                part.dst.left,
+                part.dst.top,
+                part.dst.width(),
+                part.dst.height(),
+                source,
+                part.src.left,
+                part.src.top,
+                part.src.width(),
+                part.src.height(),
+                SRCCOPY,
+            );
+        }
+        SelectObject(source, previous);
+        DeleteDC(source);
+    }
+}
+
+struct Surface {
+    target: HWND,
+    hwnd: HWND,
+    /// Тип подложки окна до нашего вмешательства.
+    saved_backdrop: i32,
+    header: Header,
+    rect: Option<IRect>,
+    visible: bool,
+    rounded: Option<bool>,
+    /// Сколько ещё раз перерисовать окно Проводника. Проводник мог перерисоваться
+    /// раньше, чем DWM применил прозрачность, и остаться непрозрачным.
+    repaints: u8,
+    /// Было ли окно активным при последнем применении прозрачности.
+    active: Option<bool>,
+    /// Общая непрозрачность подложки, которую мы выставили окну-подложке.
+    alpha: Option<u8>,
+}
+
+/// Число повторных перерисовок после смены прозрачности (по одной за проход движка).
+const REPAINT_ROUNDS: u8 = 3;
+
+impl Surface {
+    fn create(target: HWND, header: Header, known_original: Option<i32>) -> Option<Self> {
+        if !register_class() {
+            return None;
+        }
+        let hwnd = unsafe {
+            CreateWindowExW(
+                // Слой нужен ради «прозрачности подложки»: сквозь неё виден рабочий стол.
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+                w!("TaktBackdropSurface"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            )
+        };
+        if hwnd.is_null() {
+            return None;
+        }
+        unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR as _,
+                (&DWMWA_COLOR_NONE as *const u32).cast::<c_void>(),
+                4,
+            );
+        }
+        Some(Self {
+            target,
+            hwnd,
+            saved_backdrop: known_original.unwrap_or_else(|| {
+                dwm_get(target, DWMWA_SYSTEMBACKDROP_TYPE).unwrap_or(EXPLORER_DEFAULT_BACKDROP)
+            }),
+            header,
+            rect: None,
+            visible: false,
+            rounded: None,
+            repaints: 0,
+            active: None,
+            alpha: None,
+        })
+    }
+
+    /// Выставляет общую непрозрачность подложки. Повторный вызов с тем же значением
+    /// ничего не делает.
+    fn set_alpha(&mut self, alpha: u8) {
+        if self.alpha != Some(alpha)
+            && unsafe { SetLayeredWindowAttributes(self.hwnd, 0, alpha, LWA_ALPHA) } != 0
+        {
+            self.alpha = Some(alpha);
+        }
+    }
+
+    /// Делает фон окна Проводника прозрачным. Повторный вызов безопасен.
+    fn apply_glass(&mut self, header: Header) {
+        self.header = header;
+        self.glass_on();
+        self.repaints = REPAINT_ROUNDS;
+    }
+
+    /// Выставляет тип подложки, рамку и размытие и просит окно перерисоваться.
+    ///
+    /// Размытие сначала выключается и тут же включается: после первой активации окна
+    /// Проводник нередко остаётся непрозрачным (серым), а DWM не реагирует на повторную
+    /// установку того же значения. Пара «выкл, вкл» без паузы заставляет его пересчитать
+    /// состояние, и это незаметно глазу.
+    fn glass_on(&self) {
+        dwm_set(
+            self.target,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            self.header.backdrop(),
+        );
+        extend_frame(self.target, true);
+        blur_behind_empty(self.target, false);
+        blur_behind_empty(self.target, true);
+        repaint(self.target);
+    }
+
+    /// Активно ли окно Проводника сейчас.
+    fn is_active(&self) -> bool {
+        let foreground = unsafe { GetForegroundWindow() };
+        !foreground.is_null()
+            && (foreground == self.target
+                || unsafe { GetAncestor(foreground, GA_ROOTOWNER) } == self.target)
+    }
+
+    /// Проводник заново выставляет рамку и размытие при смене активности, и окно
+    /// снова становится непрозрачным. Поэтому при каждой смене прозрачность
+    /// применяется повторно.
+    fn follow_activity(&mut self) {
+        let active = self.is_active();
+        if self.active != Some(active) {
+            self.active = Some(active);
+            self.apply_glass(self.header);
+        }
+    }
+
+    /// Повторное применение после смены прозрачности, раз за проход движка.
+    fn settle(&mut self) {
+        if self.repaints > 0 {
+            self.repaints -= 1;
+            self.glass_on();
+        }
+    }
+
+    /// Проводник мог сам сменить тип подложки (например, при смене темы).
+    fn glass_intact(&self) -> bool {
+        dwm_get(self.target, DWMWA_SYSTEMBACKDROP_TYPE) == Some(self.header.backdrop())
+    }
+
+    /// Ставит подложку под окно. Возвращает `true`, если что-то изменилось.
+    fn place(&mut self, attach: Attach) -> bool {
+        let hidden = unsafe { IsIconic(self.target) } != 0
+            || unsafe { IsWindowVisible(self.target) } == 0
+            || cloaked(self.target);
+        let bounds = if hidden {
+            None
+        } else {
+            frame_bounds(self.target)
+        };
+        let Some(bounds) = bounds else {
+            if self.visible {
+                unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+                self.visible = false;
+                return true;
+            }
+            return false;
+        };
+        let maximized = unsafe { IsZoomed(self.target) } != 0;
+        if self.rounded != Some(!maximized) {
+            dwm_set(
+                self.hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                if maximized {
+                    DWMWCP_DONOTROUND
+                } else {
+                    DWMWCP_ROUND
+                },
+            );
+            self.rounded = Some(!maximized);
+        }
+        let below = unsafe { GetWindow(self.target, GW_HWNDNEXT) } == self.hwnd;
+        let moved = self.rect != Some(bounds);
+        if !moved && self.visible && below {
+            return false;
+        }
+        unsafe {
+            SetWindowPos(
+                self.hwnd,
+                self.target,
+                bounds.left,
+                bounds.top,
+                bounds.width(),
+                bounds.height(),
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            if moved && attach == Attach::Screen {
+                InvalidateRect(self.hwnd, null(), 0);
+            }
+        }
+        self.rect = Some(bounds);
+        self.visible = true;
+        true
+    }
+
+    /// Убирает подложку и возвращает окну Проводника прежний вид.
+    fn release(self) {
+        if unsafe { IsWindow(self.target) } != 0 {
+            blur_behind_empty(self.target, false);
+            extend_frame(self.target, false);
+            dwm_set(self.target, DWMWA_SYSTEMBACKDROP_TYPE, self.saved_backdrop);
+            repaint(self.target);
+        }
+        unsafe { DestroyWindow(self.hwnd) };
+    }
+}
+
+// ---- подготовка кадров в фоне --------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PrepKey {
+    /// Пустой путь означает сплошной цвет.
+    path: String,
+    stamp: (u64, u64),
+    look: Look,
+}
+
+struct JobResult {
+    key: PrepKey,
+    media: Option<Arc<Media>>,
+    outcome: Result<Prepared, String>,
+}
+
+struct Job {
+    slot: Arc<Mutex<Option<JobResult>>>,
+}
+
+pub(crate) fn file_stamp(path: &str) -> (u64, u64) {
+    fs::metadata(Path::new(path))
+        .map(|meta| {
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map_or(0, |elapsed| elapsed.as_nanos() as u64);
+            (meta.len(), modified)
+        })
+        .unwrap_or((0, 0))
+}
+
+/// Состояние подложек для интерфейса.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Status {
+    pub surfaces: usize,
+    pub visible: usize,
+    pub frames: usize,
+    pub preparing: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct Manager {
+    surfaces: HashMap<isize, Surface>,
+    media: Option<(String, (u64, u64), Arc<Media>)>,
+    wanted: Option<PrepKey>,
+    ready: Option<PrepKey>,
+    job: Option<Job>,
+    error: Option<String>,
+    hook: Vec<HWINEVENTHOOK>,
+    frame_due: Option<Instant>,
+    animate: bool,
+    attach: Attach,
+    /// Где хранятся исходные типы подложки окон на случай аварийного завершения.
+    state_path: Option<PathBuf>,
+    /// Исходные типы подложки окон, которые мы меняли: `окно -> тип`.
+    originals: Option<HashMap<isize, i32>>,
+}
+
+/// Файл с исходными типами подложки: после аварийного завершения Такта окна
+/// остаются прозрачными, и без него исходное значение было бы потеряно.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct GlassState {
+    version: u8,
+    windows: HashMap<String, i32>,
+}
+
+fn load_originals(path: &Path) -> HashMap<isize, i32> {
+    let Ok(bytes) = fs::read(path) else {
+        return HashMap::new();
+    };
+    let state: GlassState = serde_json::from_slice(&bytes).unwrap_or_default();
+    state
+        .windows
+        .into_iter()
+        // Закрывшиеся окна отбрасываем. Номер могли занять другие окна, но искать запись
+        // мы будем только для окон Проводника из текущего списка.
+        .filter_map(|(key, value)| key.parse::<isize>().ok().map(|handle| (handle, value)))
+        .filter(|(handle, _)| unsafe { IsWindow(*handle as HWND) } != 0)
+        .collect()
+}
+
+impl Manager {
+    /// Включает запись исходных значений в `dir`. Без вызова файл не создаётся.
+    pub fn persist_in(&mut self, dir: &Path) {
+        self.state_path = Some(dir.join("explorer-glass.v1.json"));
+    }
+
+    fn originals(&mut self) -> &mut HashMap<isize, i32> {
+        let path = self.state_path.clone();
+        self.originals
+            .get_or_insert_with(|| path.as_deref().map(load_originals).unwrap_or_default())
+    }
+
+    fn save_originals(&mut self) {
+        let Some(path) = self.state_path.clone() else {
+            return;
+        };
+        let windows = self.originals().clone();
+        if windows.is_empty() {
+            let _ = fs::remove_file(&path);
+            return;
+        }
+        let state = GlassState {
+            version: 1,
+            windows: windows
+                .into_iter()
+                .map(|(handle, value)| (handle.to_string(), value))
+                .collect(),
+        };
+        if let Ok(mut bytes) = serde_json::to_vec(&state) {
+            bytes.push(b'\n');
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = profiles::write_atomic(&path, &bytes);
+        }
+    }
+
+    pub fn status(&self) -> Status {
+        Status {
+            surfaces: self.surfaces.len(),
+            visible: self.surfaces.values().filter(|s| s.visible).count(),
+            frames: PAINT.with(|state| {
+                state
+                    .borrow()
+                    .canvas
+                    .as_ref()
+                    .map_or(0, |canvas| canvas.frames.len())
+            }),
+            preparing: self.job.is_some(),
+            error: self.error.clone(),
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        !self.surfaces.is_empty() || self.job.is_some()
+    }
+
+    /// Нужен ли таймер смены кадров.
+    pub fn wants_animation(&self) -> bool {
+        self.animate
+            && self.surfaces.values().any(|surface| surface.visible)
+            && PAINT.with(|state| {
+                state
+                    .borrow()
+                    .canvas
+                    .as_ref()
+                    .is_some_and(|canvas| canvas.frames.len() > 1)
+            })
+    }
+
+    /// Один проход: приводит подложки в соответствие с настройками и списком окон.
+    pub fn sync(&mut self, cfg: &Settings, windows: &[HWND], notify: HWND) {
+        if !cfg.enabled {
+            self.restore_all();
+            return;
+        }
+        NOTIFY.store(notify as isize, Ordering::Relaxed);
+        self.animate = cfg.animate;
+        self.attach = cfg.attach;
+        if self.hook.is_empty() && !notify.is_null() {
+            self.install_hooks();
+        }
+        self.poll();
+        self.request_media(cfg);
+        PAINT.with(|state| {
+            let mut state = state.borrow_mut();
+            state.fit = cfg.fit;
+            state.attach = cfg.attach;
+            state.base = cfg.color;
+            if !cfg.animate {
+                state.frame = 0;
+            }
+        });
+
+        let live: HashSet<isize> = windows.iter().map(|&hwnd| hwnd as isize).collect();
+        let gone: Vec<isize> = self
+            .surfaces
+            .keys()
+            .copied()
+            .filter(|handle| !live.contains(handle) || unsafe { IsWindow(*handle as HWND) } == 0)
+            .collect();
+        for handle in gone {
+            if let Some(surface) = self.surfaces.remove(&handle) {
+                surface.release();
+            }
+            self.originals().remove(&handle);
+        }
+        self.save_originals();
+        for &hwnd in windows {
+            let handle = hwnd as isize;
+            if !self.surfaces.contains_key(&handle) {
+                let known = self.originals().get(&handle).copied();
+                let Some(mut surface) = Surface::create(hwnd, cfg.header, known) else {
+                    continue;
+                };
+                if known.is_none() {
+                    self.originals().insert(handle, surface.saved_backdrop);
+                    self.save_originals();
+                }
+                // Сначала ставим подложку под окно, затем делаем окно прозрачным:
+                // иначе на кадр-другой сквозь окно мелькнёт рабочий стол.
+                surface.set_alpha(cfg.surface_alpha());
+                surface.place(cfg.attach);
+                surface.apply_glass(cfg.header);
+                self.surfaces.insert(handle, surface);
+            }
+            if let Some(surface) = self.surfaces.get_mut(&handle) {
+                surface.set_alpha(cfg.surface_alpha());
+                if surface.header != cfg.header || !surface.glass_intact() {
+                    surface.apply_glass(cfg.header);
+                }
+                surface.follow_activity();
+                surface.place(cfg.attach);
+                surface.settle();
+            }
+        }
+        TRACKED.with(|set| *set.borrow_mut() = self.surfaces.keys().copied().collect());
+    }
+
+    /// Подгоняет подложки под положение окон. Дёшево: вызывается по событиям.
+    pub fn follow(&mut self) {
+        follow_handled();
+        for surface in self.surfaces.values_mut() {
+            surface.follow_activity();
+            surface.place(self.attach);
+        }
+    }
+
+    /// Меняет кадр GIF, если подошло время. Возвращает `true`, если кадр сменился.
+    pub fn animate(&mut self) -> bool {
+        if !self.wants_animation() {
+            self.frame_due = None;
+            return false;
+        }
+        let now = Instant::now();
+        if self.frame_due.is_some_and(|due| now < due) {
+            return false;
+        }
+        let delay = PAINT.with(|state| {
+            let mut state = state.borrow_mut();
+            let Some(canvas) = &state.canvas else {
+                return 0;
+            };
+            let count = canvas.frames.len();
+            let next = (state.frame + 1) % count;
+            let delay = canvas.delays.get(next).copied().unwrap_or(100);
+            state.frame = next;
+            delay
+        });
+        self.frame_due =
+            Some(now + Duration::from_millis(u64::from(delay.max(media::MIN_DELAY_MS))));
+        self.invalidate_visible();
+        true
+    }
+
+    fn invalidate_visible(&self) {
+        for surface in self.surfaces.values().filter(|surface| surface.visible) {
+            unsafe { InvalidateRect(surface.hwnd, null(), 0) };
+        }
+    }
+
+    /// Какой набор кадров нужен сейчас, и запуск подготовки, если он ещё не готов.
+    fn request_media(&mut self, cfg: &Settings) {
+        let use_image = cfg.source == Source::Image && !cfg.image.is_empty();
+        let key = PrepKey {
+            path: if use_image {
+                cfg.image.clone()
+            } else {
+                String::new()
+            },
+            stamp: if use_image {
+                file_stamp(&cfg.image)
+            } else {
+                (0, 0)
+            },
+            look: cfg.look(),
+        };
+        self.wanted = Some(key.clone());
+        if self.ready.as_ref() == Some(&key) || self.job.is_some() {
+            return;
+        }
+        if !use_image {
+            self.error = None;
+            self.apply_prepared(media::prepare_color(&key.look), key);
+            return;
+        }
+        let cached = self
+            .media
+            .as_ref()
+            .filter(|(path, stamp, _)| *path == key.path && *stamp == key.stamp)
+            .map(|(_, _, media)| Arc::clone(media));
+        let slot = Arc::new(Mutex::new(None));
+        let worker_slot = Arc::clone(&slot);
+        std::thread::spawn(move || {
+            let (media, outcome) = match cached {
+                Some(media) => (Some(Arc::clone(&media)), Ok(media)),
+                None => match Media::load(Path::new(&key.path)) {
+                    Ok(media) => {
+                        let media = Arc::new(media);
+                        (Some(Arc::clone(&media)), Ok(media))
+                    }
+                    Err(error) => (None, Err(error)),
+                },
+            };
+            let outcome = outcome.map(|media| media::prepare(&media, &key.look));
+            if let Ok(mut guard) = worker_slot.lock() {
+                *guard = Some(JobResult {
+                    key,
+                    media,
+                    outcome,
+                });
+            }
+            post_to_notify(MSG_JOB);
+        });
+        self.job = Some(Job { slot });
+    }
+
+    /// Забирает результат фоновой подготовки, если он готов.
+    pub fn poll(&mut self) {
+        let result = self
+            .job
+            .as_ref()
+            .and_then(|job| job.slot.lock().ok().and_then(|mut slot| slot.take()));
+        let Some(result) = result else {
+            return;
+        };
+        self.job = None;
+        let JobResult {
+            key,
+            media,
+            outcome,
+        } = result;
+        if let Some(media) = media {
+            self.media = Some((key.path.clone(), key.stamp, media));
+        }
+        match outcome {
+            Ok(prepared) => {
+                self.error = None;
+                self.apply_prepared(prepared, key);
+            }
+            Err(error) => {
+                // Вместо картинки показываем цвет, чтобы окна не оставались пустыми.
+                self.error = Some(error);
+                let fallback = media::prepare_color(&key.look);
+                self.apply_prepared(fallback, key);
+            }
+        }
+    }
+
+    fn apply_prepared(&mut self, prepared: Prepared, key: PrepKey) {
+        let canvas = make_canvas(prepared);
+        self.frame_due = None;
+        PAINT.with(|state| {
+            let mut state = state.borrow_mut();
+            state.canvas = canvas;
+            state.frame = 0;
+        });
+        self.ready = Some(key);
+        self.invalidate_visible();
+    }
+
+    fn install_hooks(&mut self) {
+        // Порядок, фокус и сворачивание.
+        let first = unsafe {
+            SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_MINIMIZEEND,
+                null_mut(),
+                Some(win_event),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        // Показ окон и перемещение.
+        let second = unsafe {
+            SetWinEventHook(
+                EVENT_OBJECT_SHOW,
+                EVENT_OBJECT_LOCATIONCHANGE,
+                null_mut(),
+                Some(win_event),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        self.hook = [first, second]
+            .into_iter()
+            .filter(|hook| !hook.is_null())
+            .collect();
+    }
+
+    /// Убирает все подложки и возвращает окна Проводника в исходный вид.
+    pub fn restore_all(&mut self) {
+        for (handle, surface) in self.surfaces.drain() {
+            surface.release();
+            if let Some(originals) = self.originals.as_mut() {
+                originals.remove(&handle);
+            }
+        }
+        if self.originals.is_some() {
+            self.save_originals();
+        }
+        for hook in self.hook.drain(..) {
+            unsafe { UnhookWinEvent(hook) };
+        }
+        TRACKED.with(|set| set.borrow_mut().clear());
+        NOTIFY.store(0, Ordering::Relaxed);
+        self.frame_due = None;
+        self.ready = None;
+        self.wanted = None;
+        self.error = None;
+        // Подготовку, которая ещё идёт, доведёт до конца поток, а результат выбросим.
+        self.job = None;
+        self.media = None;
+        PAINT.with(|state| {
+            let mut state = state.borrow_mut();
+            state.canvas = None;
+            state.frame = 0;
+        });
+    }
+
+    /// Явный сброс по просьбе пользователя: делает прозрачность окон прежней, даже
+    /// если её оставил прошлый запуск Такта, не успевший вернуть состояние.
+    pub fn force_reset(&mut self, windows: &[HWND]) {
+        // Записи прошлого запуска: по ним окнам возвращается их настоящий исходный тип.
+        let stale = self.originals().clone();
+        self.restore_all();
+        for &hwnd in windows {
+            blur_behind_empty(hwnd, false);
+            extend_frame(hwnd, false);
+            let current = dwm_get(hwnd, DWMWA_SYSTEMBACKDROP_TYPE);
+            let target = stale.get(&(hwnd as isize)).copied().or(matches!(
+                current,
+                Some(DWMSBT_NONE | DWMSBT_AUTO)
+            )
+            .then_some(EXPLORER_DEFAULT_BACKDROP));
+            if let Some(target) = target {
+                dwm_set(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, target);
+            }
+            self.originals().remove(&(hwnd as isize));
+        }
+        self.save_originals();
+    }
+}
+
+impl Drop for Manager {
+    fn drop(&mut self) {
+        self.restore_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+
+    struct Window(HWND);
+
+    impl Drop for Window {
+        fn drop(&mut self) {
+            unsafe { DestroyWindow(self.0) };
+        }
+    }
+
+    /// Окно с рамкой, как у Проводника, вне видимой области экрана.
+    fn target() -> Window {
+        let name: Vec<u16> = format!(
+            "TaktTestTarget_{}_{}",
+            std::process::id(),
+            NEXT.fetch_add(1, AtomicOrdering::Relaxed)
+        )
+        .encode_utf16()
+        .chain([0])
+        .collect();
+        unsafe {
+            let instance = GetModuleHandleW(null());
+            let class = WNDCLASSW {
+                hInstance: instance,
+                lpszClassName: name.as_ptr(),
+                lpfnWndProc: Some(DefWindowProcW),
+                ..std::mem::zeroed()
+            };
+            RegisterClassW(&class);
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                name.as_ptr(),
+                name.as_ptr(),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                -4000,
+                -4000,
+                300,
+                200,
+                null_mut(),
+                null_mut(),
+                instance,
+                null(),
+            );
+            assert!(!hwnd.is_null());
+            Window(hwnd)
+        }
+    }
+
+    fn enabled() -> Settings {
+        Settings {
+            enabled: true,
+            ..Settings::default()
+        }
+    }
+
+    fn class_of(hwnd: HWND) -> String {
+        let mut buffer = [0u16; 64];
+        let len = unsafe { GetClassNameW(hwnd, buffer.as_mut_ptr(), 64) };
+        String::from_utf16_lossy(&buffer[..len.max(0) as usize])
+    }
+
+    #[test]
+    fn disabled_settings_create_nothing() {
+        let window = target();
+        let mut manager = Manager::default();
+        manager.sync(&Settings::default(), &[window.0], null_mut());
+        assert!(!manager.is_active());
+        assert_eq!(manager.status().surfaces, 0);
+    }
+
+    #[test]
+    fn a_surface_sits_directly_below_the_window_and_glass_is_restored() {
+        let window = target();
+        let original = dwm_get(window.0, DWMWA_SYSTEMBACKDROP_TYPE).expect("атрибут читается");
+        let mut manager = Manager::default();
+        manager.sync(&enabled(), &[window.0], null_mut());
+
+        let status = manager.status();
+        assert_eq!(status.surfaces, 1);
+        assert_eq!(status.visible, 1);
+        let below = unsafe { GetWindow(window.0, GW_HWNDNEXT) };
+        assert_eq!(class_of(below), SURFACE_CLASS, "подложка сразу под окном");
+        assert_eq!(
+            dwm_get(window.0, DWMWA_SYSTEMBACKDROP_TYPE),
+            Some(DWMSBT_NONE),
+            "заголовок прозрачный"
+        );
+
+        let mut surface = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        unsafe { GetWindowRect(below, &mut surface) };
+        let bounds = frame_bounds(window.0).unwrap();
+        assert_eq!(
+            (surface.left, surface.top, surface.right, surface.bottom),
+            (bounds.left, bounds.top, bounds.right, bounds.bottom)
+        );
+
+        manager.restore_all();
+        assert_eq!(dwm_get(window.0, DWMWA_SYSTEMBACKDROP_TYPE), Some(original));
+        assert_ne!(
+            class_of(unsafe { GetWindow(window.0, GW_HWNDNEXT) }),
+            SURFACE_CLASS
+        );
+        assert!(!manager.is_active());
+    }
+
+    #[test]
+    fn the_surface_follows_a_moved_window_and_hides_with_it() {
+        let window = target();
+        let mut manager = Manager::default();
+        manager.sync(&enabled(), &[window.0], null_mut());
+        unsafe {
+            SetWindowPos(
+                window.0,
+                null_mut(),
+                -3500,
+                -3600,
+                420,
+                260,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+        }
+        manager.follow();
+        let below = unsafe { GetWindow(window.0, GW_HWNDNEXT) };
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        unsafe { GetWindowRect(below, &mut rect) };
+        let bounds = frame_bounds(window.0).unwrap();
+        assert_eq!(rect.left, bounds.left);
+        assert_eq!(rect.bottom - rect.top, bounds.height());
+
+        unsafe { ShowWindow(window.0, SW_HIDE) };
+        manager.follow();
+        assert_eq!(manager.status().visible, 0, "скрытое окно прячет подложку");
+    }
+
+    #[test]
+    fn a_vanished_window_loses_its_surface() {
+        let window = target();
+        let mut manager = Manager::default();
+        manager.sync(&enabled(), &[window.0], null_mut());
+        assert_eq!(manager.status().surfaces, 1);
+        manager.sync(&enabled(), &[], null_mut());
+        assert_eq!(manager.status().surfaces, 0);
+    }
+
+    #[test]
+    fn turning_the_feature_off_restores_everything() {
+        let window = target();
+        let original = dwm_get(window.0, DWMWA_SYSTEMBACKDROP_TYPE).unwrap();
+        let mut manager = Manager::default();
+        let mut cfg = enabled();
+        manager.sync(&cfg, &[window.0], null_mut());
+        cfg.enabled = false;
+        manager.sync(&cfg, &[window.0], null_mut());
+        assert_eq!(manager.status().surfaces, 0);
+        assert_eq!(dwm_get(window.0, DWMWA_SYSTEMBACKDROP_TYPE), Some(original));
+    }
+
+    #[test]
+    fn the_original_backdrop_survives_a_crash_of_the_previous_run() {
+        let dir = std::env::temp_dir().join(format!("takt-glass-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Окно с «Проводниковым» исходным типом: Tabbed.
+        let window = target();
+        assert!(dwm_set(window.0, DWMWA_SYSTEMBACKDROP_TYPE, 4));
+
+        let mut first = Manager::default();
+        first.persist_in(&dir);
+        first.sync(&enabled(), &[window.0], null_mut());
+        assert_eq!(
+            dwm_get(window.0, DWMWA_SYSTEMBACKDROP_TYPE),
+            Some(DWMSBT_NONE)
+        );
+        // Имитация аварийного завершения: подложки пропали, атрибуты остались.
+        for surface in std::mem::take(&mut first.surfaces).into_values() {
+            unsafe { DestroyWindow(surface.hwnd) };
+        }
+        first.originals = None;
+        first.state_path = None;
+        drop(first);
+        assert_eq!(
+            dwm_get(window.0, DWMWA_SYSTEMBACKDROP_TYPE),
+            Some(DWMSBT_NONE)
+        );
+
+        // Следующий запуск читает файл и возвращает окну настоящий исходный тип.
+        let mut second = Manager::default();
+        second.persist_in(&dir);
+        let mut cfg = enabled();
+        second.sync(&cfg, &[window.0], null_mut());
+        cfg.enabled = false;
+        second.sync(&cfg, &[window.0], null_mut());
+        assert_eq!(dwm_get(window.0, DWMWA_SYSTEMBACKDROP_TYPE), Some(4));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_surface_alpha_follows_the_see_through_setting() {
+        let window = target();
+        let mut manager = Manager::default();
+        let mut cfg = enabled();
+        manager.sync(&cfg, &[window.0], null_mut());
+        let alpha_of = |manager: &Manager| {
+            let surface = manager
+                .surfaces
+                .values()
+                .next()
+                .expect("подложка есть")
+                .hwnd;
+            let (mut key, mut alpha, mut flags) = (0u32, 0u8, 0u32);
+            let ok =
+                unsafe { GetLayeredWindowAttributes(surface, &mut key, &mut alpha, &mut flags) };
+            assert_ne!(ok, 0, "у подложки есть слой");
+            alpha
+        };
+        assert_eq!(alpha_of(&manager), 255, "по умолчанию подложка непрозрачна");
+
+        cfg.see_through = 40;
+        manager.sync(&cfg, &[window.0], null_mut());
+        assert_eq!(
+            alpha_of(&manager),
+            153,
+            "40% прозрачности = 60% непрозрачности"
+        );
+
+        // Слишком большое значение ограничивается: на 100% подложки не видно совсем.
+        cfg.see_through = 100;
+        cfg.sanitize();
+        assert_eq!(cfg.see_through, Settings::MAX_SEE_THROUGH);
+        manager.sync(&cfg, &[window.0], null_mut());
+        assert_eq!(alpha_of(&manager), 12);
+        manager.restore_all();
+    }
+
+    #[test]
+    fn the_header_choice_changes_the_window_backdrop() {
+        let window = target();
+        let mut manager = Manager::default();
+        let mut cfg = enabled();
+        manager.sync(&cfg, &[window.0], null_mut());
+        assert_eq!(
+            dwm_get(window.0, DWMWA_SYSTEMBACKDROP_TYPE),
+            Some(DWMSBT_NONE)
+        );
+        cfg.header = Header::System;
+        manager.sync(&cfg, &[window.0], null_mut());
+        assert_eq!(
+            dwm_get(window.0, DWMWA_SYSTEMBACKDROP_TYPE),
+            Some(DWMSBT_AUTO)
+        );
+    }
+
+    #[test]
+    fn a_picture_is_prepared_in_the_background_and_a_broken_one_falls_back() {
+        let dir = std::env::temp_dir().join(format!("takt-backdrop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("pic.png");
+        image::RgbaImage::from_pixel(16, 9, image::Rgba([10, 200, 30, 255]))
+            .save(&png)
+            .unwrap();
+        let window = target();
+        let mut manager = Manager::default();
+        let mut cfg = enabled();
+        cfg.source = Source::Image;
+        cfg.image = png.display().to_string();
+        cfg.blur = 20;
+
+        manager.sync(&cfg, &[window.0], null_mut());
+        for _ in 0..200 {
+            if !manager.status().preparing {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            manager.poll();
+        }
+        manager.poll();
+        let status = manager.status();
+        assert!(!status.preparing);
+        assert_eq!(status.frames, 1);
+        assert_eq!(status.error, None);
+
+        // Сломанный файл: ошибка видна, окна не остаются пустыми.
+        let broken = dir.join("broken.png");
+        std::fs::write(&broken, b"not an image").unwrap();
+        cfg.image = broken.display().to_string();
+        manager.sync(&cfg, &[window.0], null_mut());
+        for _ in 0..200 {
+            manager.poll();
+            if !manager.status().preparing {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let status = manager.status();
+        assert!(status.error.is_some(), "причина показана пользователю");
+        assert_eq!(status.frames, 1, "запасной цвет на месте картинки");
+        manager.restore_all();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn gif_animation_advances_frames() {
+        use image::codecs::gif::GifEncoder;
+        use image::{Delay, Frame, RgbaImage};
+        let dir = std::env::temp_dir().join(format!("takt-backdrop-gif-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("anim.gif");
+        {
+            let mut encoder = GifEncoder::new(std::fs::File::create(&path).unwrap());
+            for color in [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]] {
+                encoder
+                    .encode_frame(Frame::from_parts(
+                        RgbaImage::from_pixel(8, 8, image::Rgba(color)),
+                        0,
+                        0,
+                        Delay::from_numer_denom_ms(40, 1),
+                    ))
+                    .unwrap();
+            }
+        }
+        let window = target();
+        let mut manager = Manager::default();
+        let mut cfg = enabled();
+        cfg.source = Source::Image;
+        cfg.image = path.display().to_string();
+        manager.sync(&cfg, &[window.0], null_mut());
+        for _ in 0..300 {
+            manager.poll();
+            if !manager.status().preparing {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(manager.status().frames, 3);
+        assert!(manager.wants_animation());
+        assert!(manager.animate(), "первый вызов сразу меняет кадр");
+        assert!(!manager.animate(), "до следующего кадра ещё рано");
+        cfg.animate = false;
+        manager.sync(&cfg, &[window.0], null_mut());
+        assert!(!manager.wants_animation());
+        manager.restore_all();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn settings_are_clamped_and_unknown_fields_rejected() {
+        let mut settings = Settings {
+            blur: 250,
+            dim: 200,
+            image_opacity: 180,
+            color: 0xff12_3456,
+            image: "  \"C:\\a b.png\"  ".into(),
+            ..Settings::default()
+        };
+        settings.sanitize();
+        assert_eq!(
+            (settings.blur, settings.dim, settings.image_opacity),
+            (100, 100, 100)
+        );
+        assert_eq!(settings.color, 0x0012_3456);
+        assert_eq!(settings.image, "C:\\a b.png");
+        assert!(serde_json::from_str::<Settings>(r#"{"unknown": 1}"#).is_err());
+        assert_eq!(
+            serde_json::from_str::<Settings>("{}").unwrap(),
+            Settings::default()
+        );
+    }
+}

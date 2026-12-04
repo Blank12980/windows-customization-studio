@@ -1,0 +1,23 @@
+[package]
+name = "takt-tap"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Наблюдатель XAML для панели задач: загружается в explorer.exe через XAML Diagnostics."
+
+[lib]
+name = "takt_tap"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+windows-core = "0.62"
+windows = { version = "0.62", features = [
+    "Foundation",
+    "UI_Core",
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Threading",
+] }

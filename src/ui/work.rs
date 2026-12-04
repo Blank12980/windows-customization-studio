@@ -1,0 +1,2351 @@
+use super::kit::TextInput;
+use super::*;
+use crate::{ai, diag, dns, http, integrations, killswitch, network, profiles, proxy, transfer};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub(super) const WORK_DONE: u32 = WM_APP + 4;
+pub(super) const DOWNLOAD_TIMER: usize = 2;
+pub(super) const NETWORK_TIMER: usize = 3;
+pub(super) const KILLSWITCH_TIMER: usize = 6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Field {
+    Url,
+    Sha,
+    Base,
+    Model,
+    Key,
+    Release,
+    Domains,
+    Scenario,
+    DnsName,
+    DnsServer,
+    ProxyUrl,
+    ProxyDomains,
+    BenchUrl,
+    SqmRouter,
+    SqmPass,
+    KsVpnEndpoint,
+    DpiListItem,
+    TgProxyHost,
+    TgProxyPort,
+    TgProxySecret,
+    MenuLabel,
+    MenuCommand,
+    MenuIcon,
+    MenuExt,
+    MenuFilter,
+    TrayFilter,
+}
+
+impl Field {
+    pub(super) const ALL: [Self; 26] = [
+        Self::Url,
+        Self::Sha,
+        Self::Base,
+        Self::Model,
+        Self::Key,
+        Self::Release,
+        Self::Domains,
+        Self::Scenario,
+        Self::DnsName,
+        Self::DnsServer,
+        Self::ProxyUrl,
+        Self::ProxyDomains,
+        Self::BenchUrl,
+        Self::SqmRouter,
+        Self::SqmPass,
+        Self::KsVpnEndpoint,
+        Self::DpiListItem,
+        Self::TgProxyHost,
+        Self::TgProxyPort,
+        Self::TgProxySecret,
+        Self::MenuLabel,
+        Self::MenuCommand,
+        Self::MenuIcon,
+        Self::MenuExt,
+        Self::MenuFilter,
+        Self::TrayFilter,
+    ];
+
+    /// Поле со скрытым вводом.
+    pub(super) fn password(self) -> bool {
+        matches!(self, Self::Key | Self::SqmPass)
+    }
+
+    pub(super) fn hint(self) -> &'static str {
+        match self {
+            Self::Url => "HTTPS-адрес файла",
+            Self::Sha => "Необязательный опубликованный SHA-256",
+            Self::Base => "https://api.openai.com/v1",
+            Self::Model => "ID модели",
+            Self::Key => "Ключ API",
+            Self::Release => "Версия выбранной сборки",
+            Self::Domains => "example.org, example.net",
+            Self::Scenario => "Сценарий (игры, видео, звонки)",
+            Self::DnsName => "example.org",
+            Self::DnsServer => "IPv4 или IPv6 адрес DNS",
+            Self::ProxyUrl => "http://хост:порт или socks5://хост:порт",
+            Self::ProxyDomains => "Все сайты, если список пуст",
+            Self::BenchUrl => "HTTPS-адрес тестового файла для замера (3 повтора)",
+            Self::SqmRouter => "Адрес OpenWrt (например http://192.168.1.1)",
+            Self::SqmPass => "Пароль root роутера OpenWrt",
+            Self::KsVpnEndpoint => "vless://… , ss://… , trojan://… , vmess://… или IP:порт",
+            Self::DpiListItem => "Домен (youtube.com) или IP/CIDR для ipset-exclude",
+            Self::TgProxyHost => "127.0.0.1 или 0.0.0.0",
+            Self::TgProxyPort => "1443",
+            Self::TgProxySecret => "32 hex-символа (или нажмите «Новый secret»)",
+            Self::MenuLabel => "Например: Открыть в Блокноте",
+            Self::MenuCommand => "Например: notepad.exe \"%1\"",
+            Self::MenuIcon => r"Необязательно: C:\путь\программа.exe,0 или файл .ico",
+            Self::MenuFilter | Self::TrayFilter => "Часть названия или пути",
+            Self::MenuExt => "Только для файлов: .txt; .md (пусто — все файлы)",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum ChannelChoice {
+    #[default]
+    Auto,
+    MultiWan,
+    Adapter(u64),
+}
+
+#[derive(Default)]
+pub(super) struct KillSwitchUi {
+    pub state: killswitch::KillSwitchState,
+    pub config: killswitch::KillSwitchConfig,
+    pub external_ip: String,
+    pub external_country: String,
+    pub last_ip_key: String,
+    pub last_ip_fetch: Option<Instant>,
+    pub last_idle_scan: Option<Instant>,
+    pub last_self_test: Option<killswitch::SelfTestReport>,
+    pub was_breached: bool,
+    pub has_initial_state: bool,
+    pub poll_job: Option<Receiver<io::Result<killswitch::KillSwitchState>>>,
+    pub cmd_job: Option<Receiver<io::Result<KsCmdWork>>>,
+    pub test_job: Option<Receiver<io::Result<killswitch::SelfTestReport>>>,
+    pub ip_job: Option<Receiver<io::Result<Option<killswitch::GeoIpInfo>>>>,
+}
+
+pub(super) struct KsCmdWork {
+    pub message: String,
+    pub error: bool,
+    pub state: Option<killswitch::KillSwitchState>,
+    pub sync_vpn_field: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Tools {
+    inputs: [TextInput; Field::ALL.len()],
+    ai_initialized: bool,
+    pub adapters: Vec<network::Adapter>,
+    adapter_sample: Option<Instant>,
+    pub channel_store: network::ChannelStore,
+    pub channel_choice: ChannelChoice,
+    pub speed_limit_mib: u64,
+    pub download: Option<Download>,
+    pub last_download: Option<transfer::Report>,
+    pub template: Option<ai::Template>,
+    pub draft: Option<ai::Draft>,
+    pub active_zapret: Option<ai::ActiveZapretProfile>,
+    pub use_vault_key: bool,
+    pub include_diag_in_ai: bool,
+    pub ai_test_report: Option<ai::TestReport>,
+    pub ai_job: Option<Receiver<io::Result<AiWork>>>,
+    pub dns_job: Option<Receiver<io::Result<DnsWork>>>,
+    pub dns_review: Option<dns::Review>,
+    pub dns_audit: Option<dns::DnsAudit>,
+    pub takt_dns_rules: Vec<(String, std::net::IpAddr)>,
+    pub browser: proxy::Browser,
+    pub socks5_remote_dns: bool,
+    pub disable_quic: bool,
+    pub proxy_apps: Vec<proxy::AppSupport>,
+    pub bench_job: Option<Receiver<io::Result<BenchWork>>>,
+    pub benchmarks: diag::BenchmarkStore,
+    pub tcp_diag: Option<network::TcpDiagnostics>,
+    pub sqm_job: Option<Receiver<io::Result<SqmWork>>>,
+    pub sqm_state: Option<diag::SqmSettings>,
+    pub explorer_job: Option<Receiver<io::Result<()>>>,
+    pub ks: KillSwitchUi,
+    pub integrations: Option<integrations::IntegrationSnapshot>,
+    pub integrations_checked_at: Option<Instant>,
+    pub integrations_job: Option<Receiver<io::Result<integrations::IntegrationSnapshot>>>,
+    pub integration_action_job: Option<Receiver<io::Result<IntegrationActionWork>>>,
+    pub pending_auto_install: Option<(usize, usize)>,
+    pub github_latest: HashMap<&'static str, String>,
+    pub custom_selected: usize,
+}
+
+pub(super) struct IntegrationActionWork {
+    pub message: String,
+    pub error: bool,
+    pub refresh_integrations: bool,
+    pub refresh_disk: bool,
+    pub updated_github_tag: Option<(&'static str, String)>,
+}
+
+pub(super) enum AiWork {
+    Tested(ai::TestReport),
+    Drafted(ai::Draft),
+}
+
+pub(super) struct DnsWork {
+    review: dns::Review,
+    rules: Vec<(String, std::net::IpAddr)>,
+    audit: dns::DnsAudit,
+    status: &'static str,
+}
+
+pub(super) struct BenchWork {
+    after: bool,
+    report: diag::BenchmarkReport,
+}
+
+pub(super) struct SqmWork {
+    settings: diag::SqmSettings,
+    status: &'static str,
+}
+
+pub(super) struct Download {
+    pub control: Arc<transfer::Control>,
+    pub started: Instant,
+    status: Receiver<io::Result<transfer::Report>>,
+    pub canceling: bool,
+}
+
+impl Tools {
+    pub fn init(&mut self) {
+        self.socks5_remote_dns = true;
+        self.channel_store = network::ChannelStore::load().unwrap_or_default();
+        self.benchmarks = diag::BenchmarkStore::load();
+        let ks_cfg = killswitch::KillSwitchConfig::load();
+        if let Some(host) = &ks_cfg.custom_vpn_endpoint {
+            self.set(Field::KsVpnEndpoint, host);
+        }
+        self.ks.external_ip = if ks_cfg.show_external_ip {
+            "…".into()
+        } else {
+            "IP скрыт".into()
+        };
+        self.ks.external_country = if ks_cfg.show_external_ip {
+            "определение…".into()
+        } else {
+            "проверка IP отключена".into()
+        };
+        self.ks.state.enabled_services = ks_cfg.services.clone();
+        self.ks.state.auto_freeze = ks_cfg.auto_freeze;
+        self.ks.state.prevented_leak_count = ks_cfg.prevented_leak_count;
+        self.ks.state.custom_vpn_endpoint = ks_cfg.custom_vpn_endpoint.clone();
+        self.ks.state.vpn_endpoint_ips = ks_cfg.custom_vpn_ips.clone();
+        self.ks.config = ks_cfg;
+    }
+
+    /// Поле изменено пользователем. `true`, если от этого устарел черновик или фильтр.
+    pub fn input_edited(&mut self, field: Field) -> bool {
+        let draft = matches!(field, Field::Release | Field::Domains | Field::Scenario);
+        let dns = matches!(field, Field::DnsName | Field::DnsServer);
+        let filter = matches!(field, Field::MenuFilter | Field::TrayFilter);
+        (draft && self.draft.take().is_some())
+            || (dns && self.dns_review.take().is_some())
+            || filter
+    }
+
+    pub(super) fn input(&self, field: Field) -> &TextInput {
+        &self.inputs[field as usize]
+    }
+
+    pub(super) fn input_mut(&mut self, field: Field) -> &mut TextInput {
+        &mut self.inputs[field as usize]
+    }
+
+    pub(super) fn get(&self, field: Field) -> String {
+        self.inputs[field as usize].text.trim().to_owned()
+    }
+
+    pub(super) fn set(&mut self, field: Field, value: &str) {
+        self.inputs[field as usize].set(value);
+    }
+
+    pub(super) fn channel_label(&self) -> String {
+        match self.channel_choice {
+            ChannelChoice::Auto => "Канал: Авто ▾".into(),
+            ChannelChoice::MultiWan => "Канал: Мульти-WAN ▾".into(),
+            ChannelChoice::Adapter(id) => self
+                .adapters
+                .iter()
+                .find(|a| a.id == id)
+                .map_or_else(|| "Канал: Авто ▾".into(), |a| format!("{} ▾", a.name)),
+        }
+    }
+}
+
+pub(super) fn spawn<T: Send + 'static>(
+    hwnd: HWND,
+    index: WPARAM,
+    job: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<Receiver<io::Result<T>>> {
+    let (send, receive) = mpsc::channel();
+    let hwnd = hwnd as usize;
+    std::thread::Builder::new()
+        .name("takt-work".into())
+        .spawn(move || {
+            if send.send(job()).is_ok() {
+                unsafe {
+                    PostMessageW(hwnd as HWND, WORK_DONE, index, 0);
+                }
+            }
+        })?;
+    Ok(receive)
+}
+
+impl App {
+    pub(super) fn refresh_network(&mut self) {
+        match network::adapters() {
+            Ok(mut adapters) => {
+                let now = Instant::now();
+                if let Some(previous) = self.tools.adapter_sample.replace(now) {
+                    let elapsed = now.duration_since(previous);
+                    for adapter in &mut adapters {
+                        if let Some(prior) = self
+                            .tools
+                            .adapters
+                            .iter()
+                            .find(|prior| prior.id == adapter.id)
+                        {
+                            adapter.update_rates(prior, elapsed);
+                        }
+                    }
+                }
+                self.tools.adapters = adapters;
+            }
+            Err(error) => self.report(Err(error), ""),
+        }
+    }
+
+    pub(super) fn refresh_net_diag(&mut self) {
+        self.refresh_network();
+        self.tools.tcp_diag = Some(network::read_tcp_diagnostics());
+        if self.tools.get(Field::SqmPass).is_empty()
+            && let Ok(Some(pw)) = diag::load_sqm_password()
+        {
+            self.tools.set(Field::SqmPass, &pw);
+        }
+    }
+
+    pub(super) fn refresh_ai(&mut self) {
+        self.tools.active_zapret = ai::ActiveZapretProfile::load();
+        if self.tools.ai_initialized {
+            return;
+        }
+        self.tools.ai_initialized = true;
+        match ai::Settings::load() {
+            Ok(settings) => {
+                self.tools.set(Field::Base, &settings.base_url);
+                self.tools.set(Field::Model, &settings.model_id);
+                self.tools.use_vault_key = settings.use_windows_vault;
+                if settings.use_windows_vault
+                    && let Ok(Some(key)) = ai::Settings::load_vault_key()
+                {
+                    self.tools.set(Field::Key, &key);
+                }
+            }
+            Err(error) => self.report(Err(error), ""),
+        }
+    }
+
+    fn ai_settings(&self) -> ai::Settings {
+        ai::Settings {
+            base_url: self.tools.get(Field::Base),
+            model_id: self.tools.get(Field::Model),
+            use_windows_vault: self.tools.use_vault_key,
+        }
+    }
+
+    pub(super) fn command_tools(&mut self, action: Action) -> io::Result<()> {
+        match action {
+            Action::RunTransfer => self.run_transfer()?,
+            Action::PauseTransfer => {
+                if let Some(job) = &self.tools.download {
+                    let (_, _, paused, _) = job.control.snapshot();
+                    job.control.manual(!paused);
+                }
+            }
+            Action::CancelTransfer => {
+                if let Some(job) = &mut self.tools.download {
+                    job.control.cancel();
+                    job.canceling = true;
+                }
+            }
+            Action::SelectChannel => {
+                let mut labels: Vec<(String, ChannelChoice)> = vec![
+                    ("Системный маршрут (авто)".into(), ChannelChoice::Auto),
+                    (
+                        "Мульти-WAN (подтверждённые каналы)".into(),
+                        ChannelChoice::MultiWan,
+                    ),
+                ];
+                for adapter in &self.tools.adapters {
+                    if !adapter.ipv4.is_empty() {
+                        labels.push((
+                            format!("{} · {}", adapter.name, adapter.kind),
+                            ChannelChoice::Adapter(adapter.id),
+                        ));
+                    }
+                }
+                let opts = labels
+                    .iter()
+                    .map(|(text, ch)| (text.as_str(), *ch == self.tools.channel_choice));
+                if let Some(idx) = select_popup(self.hwnd, self.button(action), opts) {
+                    self.tools.channel_choice = labels[idx].1;
+                }
+            }
+            Action::SpeedLimit => {
+                let speeds = [0u64, 2, 5, 10, 25];
+                let labels = ["Без лимита", "2 МиБ/с", "5 МиБ/с", "10 МиБ/с", "25 МиБ/с"];
+                let opts = speeds
+                    .iter()
+                    .zip(labels)
+                    .map(|(&s, label)| (label, s == self.tools.speed_limit_mib));
+                if let Some(idx) = select_popup(self.hwnd, self.button(action), opts) {
+                    self.tools.speed_limit_mib = speeds[idx];
+                    if let Some(job) = &self.tools.download {
+                        job.control.set_limit_bps(speeds[idx] * 1024 * 1024);
+                    }
+                }
+            }
+            Action::BenchBefore | Action::BenchAfter => {
+                if self.tools.bench_job.is_some() {
+                    return Ok(());
+                }
+                let url = http::endpoint(&self.tools.get(Field::BenchUrl))?;
+                let after = action == Action::BenchAfter;
+                self.tools.bench_job = Some(spawn(self.hwnd, 4, move || {
+                    Ok(BenchWork {
+                        after,
+                        report: diag::run_benchmark(&url, 3)?,
+                    })
+                })?);
+                self.feedback = Some((false, "Выполняется серия замеров (3×)…".into()));
+            }
+            Action::ConfigureChannel => {
+                if self.tools.adapters.is_empty() {
+                    return Err(io::Error::other("Активные адаптеры не обнаружены."));
+                }
+                let choices: Vec<(String, u64)> = self
+                    .tools
+                    .adapters
+                    .iter()
+                    .map(|a| {
+                        let cfg = self.tools.channel_store.get(a.id);
+                        let wan = cfg.is_some_and(|c| c.independent_wan);
+                        let metered = cfg.is_some_and(|c| c.metered);
+                        (
+                            format!(
+                                "{} · WAN:{} · Лимит:{}",
+                                a.name,
+                                if wan { "да" } else { "нет" },
+                                if metered { "моб" } else { "без" }
+                            ),
+                            a.id,
+                        )
+                    })
+                    .collect();
+                let opts = choices.iter().map(|(label, _)| (label.as_str(), false));
+                if let Some(idx) = select_popup(self.hwnd, self.button(action), opts) {
+                    let adapter = &self.tools.adapters[idx];
+                    let prev = self.tools.channel_store.get(adapter.id).cloned();
+                    let next_wan = !prev.as_ref().is_some_and(|c| c.independent_wan);
+                    let next_metered = adapter.kind == "Мобильный";
+                    self.tools.channel_store.upsert(network::ChannelConfig {
+                        luid: adapter.id,
+                        name: adapter.name.clone(),
+                        independent_wan: next_wan,
+                        metered: next_metered,
+                        quota_mib: if next_metered { Some(500) } else { None },
+                        used_bytes: prev.map_or(0, |c| c.used_bytes),
+                        enabled: true,
+                    });
+                    self.tools.channel_store.save()?;
+                    self.feedback = Some((
+                        false,
+                        format!(
+                            "{}: независимый WAN {}.",
+                            adapter.name,
+                            if next_wan {
+                                "подтверждён"
+                            } else {
+                                "снят"
+                            }
+                        ),
+                    ));
+                }
+            }
+            Action::SqmCheck | Action::SqmApply | Action::SqmRollback => {
+                if self.tools.sqm_job.is_some() {
+                    return Ok(());
+                }
+                let router = self.tools.get(Field::SqmRouter);
+                let pass = self.tools.get(Field::SqmPass);
+                if !pass.is_empty() {
+                    let _ = diag::save_sqm_password("root", &pass);
+                }
+                let op = if action == Action::SqmCheck {
+                    0
+                } else if action == Action::SqmRollback {
+                    3
+                } else {
+                    let opts = [
+                        (diag::SqmProfile::Cake.label(), false),
+                        (diag::SqmProfile::FqCodel.label(), false),
+                    ];
+                    match select_popup(self.hwnd, self.button(action), opts.into_iter()) {
+                        Some(0) => 1,
+                        Some(1) => 2,
+                        _ => return Ok(()),
+                    }
+                };
+                self.tools.sqm_job = Some(spawn(self.hwnd, 5, move || {
+                    let (settings, status) = match op {
+                        0 => (
+                            diag::read_sqm(&router, "root", &pass)?,
+                            "Настройки SQM прочитаны с роутера.",
+                        ),
+                        1 => (
+                            diag::apply_sqm_profile(
+                                &router,
+                                "root",
+                                &pass,
+                                diag::SqmProfile::Cake,
+                            )?,
+                            "Профиль SQM CAKE применён и подтверждён.",
+                        ),
+                        2 => (
+                            diag::apply_sqm_profile(
+                                &router,
+                                "root",
+                                &pass,
+                                diag::SqmProfile::FqCodel,
+                            )?,
+                            "Профиль SQM fq_codel применён и подтверждён.",
+                        ),
+                        _ => (
+                            diag::rollback_sqm("root", &pass)?,
+                            "Предыдущий профиль SQM восстановлен.",
+                        ),
+                    };
+                    Ok(SqmWork { settings, status })
+                })?);
+                self.feedback = Some((false, "Обращаемся к OpenWrt ubus…".into()));
+            }
+            Action::TcpEcnToggle => {
+                let msg = diag::toggle_tcp_ecn(self.hwnd)?;
+                self.tools.tcp_diag = Some(network::read_tcp_diagnostics());
+                self.feedback = Some((false, msg));
+            }
+            Action::TcpEcnUndo => {
+                let msg = diag::rollback_tcp_ecn(self.hwnd)?;
+                self.tools.tcp_diag = Some(network::read_tcp_diagnostics());
+                self.feedback = Some((false, msg));
+            }
+            Action::AiSave => {
+                let settings = self.ai_settings();
+                settings.save()?;
+                if self.tools.use_vault_key {
+                    ai::Settings::save_vault_key(&self.tools.get(Field::Key))?;
+                }
+                self.feedback = Some((false, "Настройки провайдера ИИ сохранены.".into()));
+            }
+            Action::AiVaultToggle => {
+                self.tools.use_vault_key = !self.tools.use_vault_key;
+                if self.tools.use_vault_key {
+                    let key = self.tools.get(Field::Key);
+                    if !key.is_empty() {
+                        ai::Settings::save_vault_key(&key)?;
+                    }
+                } else {
+                    ai::Settings::delete_vault_key()?;
+                }
+                let settings = self.ai_settings();
+                if settings.save().is_ok() {
+                    self.feedback = Some((
+                        false,
+                        if self.tools.use_vault_key {
+                            "Ключ будет храниться в локальном хранилище Windows."
+                        } else {
+                            "Ключ удалён из хранилища и остаётся только в памяти сеанса."
+                        }
+                        .into(),
+                    ));
+                }
+            }
+            Action::AiImport | Action::AiExport => {
+                let export = action == Action::AiExport;
+                if let Some(path) = profiles::pick_ai_settings(self.hwnd, export)? {
+                    if export {
+                        self.ai_settings().export_to(&path)?;
+                        self.feedback = Some((
+                            false,
+                            "Адрес и модель ИИ экспортированы без ключа API.".into(),
+                        ));
+                    } else {
+                        let imported = ai::Settings::import_from(&path)?;
+                        self.tools.set(Field::Base, &imported.base_url);
+                        self.tools.set(Field::Model, &imported.model_id);
+                        self.tools.set(Field::Key, "");
+                        self.tools.use_vault_key = false;
+                        self.feedback = Some((
+                            false,
+                            "Настройки ИИ загружены. Введите ключ API заново.".into(),
+                        ));
+                    }
+                }
+            }
+            Action::AiCheck | Action::SuggestDraft => {
+                self.run_ai(action == Action::SuggestDraft)?
+            }
+            Action::DetectZapret => {
+                let installs = ai::detect_installs();
+                if installs.is_empty() {
+                    return Err(io::Error::other(
+                        "Локальные сборки zapret не найдены. Выберите .bat/.cmd вручную.",
+                    ));
+                }
+                let mut choices = Vec::new();
+                for inst in &installs {
+                    let folder = inst
+                        .root
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("zapret");
+                    for tpl in &inst.templates {
+                        choices.push((
+                            format!(
+                                "{} · {} ({}, {})",
+                                tpl.file_name().unwrap_or_default().to_string_lossy(),
+                                inst.engine.label(),
+                                inst.release,
+                                folder
+                            ),
+                            inst.release.clone(),
+                            tpl.clone(),
+                        ));
+                    }
+                }
+                if choices.is_empty() {
+                    return Err(io::Error::other(
+                        "В папке zapret не найдено BAT/CMD-шаблонов.",
+                    ));
+                }
+                let opts = choices.iter().map(|(label, _, _)| (label.as_str(), false));
+                if let Some(idx) = select_popup(self.hwnd, self.button(action), opts) {
+                    let (_, release, path) = &choices[idx];
+                    self.tools.set(Field::Release, release);
+                    self.tools.template = Some(ai::Template::read(path, release)?);
+                    self.tools.draft = None;
+                    self.feedback = Some((
+                        false,
+                        format!("Выбран шаблон {} ({release}).", path.display()),
+                    ));
+                }
+            }
+            Action::PickTemplate => {
+                if let Some(path) = profiles::pick_template(self.hwnd)? {
+                    self.tools.template =
+                        Some(ai::Template::read(&path, &self.tools.get(Field::Release))?);
+                    self.tools.draft = None;
+                }
+            }
+            Action::StrategyDiagConsent => {
+                self.tools.include_diag_in_ai = !self.tools.include_diag_in_ai;
+            }
+            Action::ExportDraft => {
+                if let Some(draft) = self.tools.draft.as_ref()
+                    && let Some(path) = profiles::pick_draft(self.hwnd)?
+                {
+                    draft.export(&path)?;
+                    self.feedback = Some((false, "Черновик экспортирован в JSON.".into()));
+                }
+            }
+            Action::ApplyDraft => {
+                let draft = self
+                    .tools
+                    .draft
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("Сначала соберите черновик."))?;
+                let tpl = self
+                    .tools
+                    .template
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("Выберите шаблон профиля."))?;
+                ai::apply_draft(draft, &tpl.path)?;
+                self.tools.active_zapret = ai::ActiveZapretProfile::load();
+                self.feedback = Some((
+                    false,
+                    "Списки доменов профиля применены с сохранением отката.".into(),
+                ));
+            }
+            Action::RollbackDraft => {
+                ai::rollback_draft()?;
+                self.tools.active_zapret = ai::ActiveZapretProfile::load();
+                self.feedback = Some((false, "Предыдущие списки zapret восстановлены.".into()));
+            }
+            Action::DnsReview => self.review_dns()?,
+            Action::DnsApply => self.change_dns(dns::Change::Apply)?,
+            Action::DnsRemove => self.change_dns(dns::Change::Remove)?,
+            Action::DnsAuditBtn => {
+                self.tools.dns_audit = Some(dns::audit_dns());
+                self.feedback = Some((
+                    false,
+                    "Выполнена сверка системного DNS и браузерного DoH.".into(),
+                ));
+            }
+            Action::DnsBrowserSys => {
+                let b = if matches!(self.tools.browser, proxy::Browser::Edge) {
+                    proxy::Browser::Edge
+                } else {
+                    proxy::Browser::Chrome
+                };
+                dns::launch_browser_system_dns(b)?;
+                self.feedback = Some((
+                    false,
+                    format!("{} запущен без DoH для работы правил NRPT.", b.label()),
+                ));
+            }
+            Action::ProxyBrowser => {
+                let options = proxy::Browser::ALL
+                    .iter()
+                    .map(|&browser| (browser.label(), browser == self.tools.browser));
+                if let Some(index) = select_popup(self.hwnd, self.button(action), options) {
+                    self.tools.browser = proxy::Browser::ALL[index];
+                }
+            }
+            Action::ProxySocksDns => {
+                self.tools.socks5_remote_dns = !self.tools.socks5_remote_dns;
+            }
+            Action::ProxyAuth => {
+                if proxy::has_local_auth() {
+                    proxy::clear_local_auth()?;
+                    self.feedback = Some((
+                        false,
+                        "Локальные учётные данные прокси удалены из хранилища Windows.".into(),
+                    ));
+                } else {
+                    let ep = self.tools.get(Field::ProxyUrl);
+                    let host = ep.split("://").nth(1).unwrap_or("proxy");
+                    proxy::save_local_auth(host, "session-local")?;
+                    self.feedback = Some((
+                        false,
+                        "Маркер локальных данных прокси сохранён в Windows (не экспортируется)."
+                            .into(),
+                    ));
+                }
+            }
+            Action::ProxyProcesses => {
+                self.tools.proxy_apps = proxy::inspect_running_apps()?;
+                self.feedback = Some((
+                    false,
+                    format!(
+                        "Проверено процессов: {} (поддержка адаптеров показана ниже).",
+                        self.tools.proxy_apps.len()
+                    ),
+                ));
+            }
+            Action::ProxyLaunch => {
+                self.proxy_profile()?.launch()?;
+                self.feedback = Some((false, "Приложение запущено с параметрами профиля.".into()));
+            }
+            Action::ProxyImport | Action::ProxyExport => {
+                let export = action == Action::ProxyExport;
+                if let Some(path) = profiles::pick_proxy(self.hwnd, export)? {
+                    if export {
+                        self.proxy_profile()?.export(&path)?;
+                        self.feedback = Some((false, "Профиль прокси экспортирован.".into()));
+                    } else {
+                        let profile = proxy::Profile::import(&path)?;
+                        self.tools.browser = profile.browser;
+                        self.tools.socks5_remote_dns = profile.socks5_remote_dns;
+                        self.tools.disable_quic = profile.disable_quic_for_http;
+                        self.tools.set(Field::ProxyUrl, &profile.endpoint);
+                        self.tools
+                            .set(Field::ProxyDomains, &profile.domains.join(", "));
+                        self.feedback = Some((
+                            false,
+                            "Профиль загружен. Для применения откройте приложение.".into(),
+                        ));
+                    }
+                }
+            }
+            Action::KsToggleGuard
+            | Action::KsPause
+            | Action::KsUnpause
+            | Action::KsSelfTest
+            | Action::KsSaveVpn
+            | Action::KsClearVpn
+            | Action::KsAutoFreeze
+            | Action::KsSoundAlerts
+            | Action::KsShowExternalIp
+            | Action::KsFreezeNow
+            | Action::KsResumeNow
+            | Action::KsResetStats => self.command_killswitch(action)?,
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    pub(super) fn killswitch_timer(&self) {
+        unsafe {
+            let need = self.page == Page::KillSwitch || self.tools.ks.state.is_guard_active;
+            if need && IsIconic(self.hwnd) == 0 {
+                SetTimer(self.hwnd, KILLSWITCH_TIMER, 1000, None);
+            } else if !self.tools.ks.state.is_guard_active {
+                KillTimer(self.hwnd, KILLSWITCH_TIMER);
+            } else {
+                // Защита активна, даже если окно свёрнуто — отслеживаем обрывы VPN для уведомлений.
+                SetTimer(self.hwnd, KILLSWITCH_TIMER, 1500, None);
+            }
+        }
+    }
+
+    pub(super) fn refresh_killswitch(&mut self, force: bool) {
+        if self.tools.ks.poll_job.is_some() || self.tools.ks.cmd_job.is_some() {
+            return;
+        }
+        let Ok(data_dir) = profiles::data_dir() else {
+            return;
+        };
+        if !force
+            && !killswitch::is_daemon_alive(&data_dir)
+            && self
+                .tools
+                .ks
+                .last_idle_scan
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+        {
+            return;
+        }
+        if !killswitch::is_daemon_alive(&data_dir) {
+            self.tools.ks.last_idle_scan = Some(Instant::now());
+        }
+        let cfg = self.tools.ks.config.clone();
+        if let Ok(rx) = spawn(self.hwnd, 7, move || {
+            if killswitch::is_daemon_alive(&data_dir)
+                && let Ok(resp) = killswitch::send_command(
+                    &data_dir,
+                    killswitch::Command::Status,
+                    Duration::from_secs(2),
+                )
+                && let Some(st) = resp.state
+            {
+                return Ok(st);
+            }
+            Ok(killswitch::local_idle_snapshot(&cfg))
+        }) {
+            self.tools.ks.poll_job = Some(rx);
+        }
+    }
+
+    pub(super) fn poll_killswitch_tick(&mut self) {
+        self.refresh_killswitch(false);
+    }
+
+    fn apply_ks_state(&mut self, state: killswitch::KillSwitchState) {
+        let was_breached = self.tools.ks.was_breached;
+        if self.tools.ks.has_initial_state {
+            if state.is_breached && !was_breached {
+                self.notify_balloon(
+                    "Такт Kill Switch: VPN упал",
+                    &format!(
+                        "Прямой трафик к ИИ закрыт фаерволом WFP. Заморожено процессов: {}.",
+                        state.frozen_pids.len()
+                    ),
+                    true,
+                    self.tools.ks.config.sound_alerts,
+                );
+            } else if !state.is_breached && was_breached && state.is_vpn {
+                self.notify_balloon(
+                    "Такт Kill Switch: туннель восстановлен",
+                    "Процессы ИИ возобновляют работу.",
+                    false,
+                    self.tools.ks.config.sound_alerts,
+                );
+            }
+        }
+        self.tools.ks.has_initial_state = true;
+        self.tools.ks.was_breached = state.is_breached;
+        self.tools.ks.config.services = state.enabled_services.clone();
+        self.tools.ks.config.auto_freeze = state.auto_freeze;
+        self.tools.ks.config.prevented_leak_count = state.prevented_leak_count;
+        self.tools.ks.config.custom_vpn_endpoint = state.custom_vpn_endpoint.clone();
+        self.tools.ks.state = state;
+        self.killswitch_timer();
+        self.refresh_ks_external_ip();
+    }
+
+    fn refresh_ks_external_ip(&mut self) {
+        if !self.tools.ks.config.show_external_ip {
+            self.tools.ks.external_ip = "IP скрыт".into();
+            self.tools.ks.external_country = "проверка IP отключена".into();
+            return;
+        }
+        if self.tools.ks.ip_job.is_some() {
+            return;
+        }
+        let key = format!(
+            "{}|{}|{}",
+            self.tools.ks.state.current_interface,
+            self.tools.ks.state.is_vpn,
+            self.tools.ks.state.is_breached
+        );
+        let ready = self
+            .tools
+            .ks
+            .last_ip_fetch
+            .is_none_or(|t| t.elapsed() > Duration::from_secs(3));
+        if key == self.tools.ks.last_ip_key || !ready {
+            return;
+        }
+        self.tools.ks.last_ip_key = key;
+        self.tools.ks.last_ip_fetch = Some(Instant::now());
+        if let Ok(rx) = spawn(self.hwnd, 10, || Ok(killswitch::net::fetch_public_ip())) {
+            self.tools.ks.ip_job = Some(rx);
+        }
+    }
+
+    pub(super) fn toggle_ks_service(&mut self, idx: usize) -> io::Result<()> {
+        let Some(svc) = killswitch::domains::SERVICES.get(idx) else {
+            return Ok(());
+        };
+        let mut active: Vec<String> = self.tools.ks.config.services.clone();
+        if let Some(pos) = active.iter().position(|k| k == svc.key) {
+            active.remove(pos);
+        } else {
+            active.push(svc.key.to_owned());
+        }
+        let normalized = killswitch::domains::normalize_service_keys(&active);
+        self.tools.ks.config.services = normalized.clone();
+        self.tools.ks.state.enabled_services = normalized.clone();
+        self.tools.ks.config.save()?;
+
+        let data_dir = profiles::data_dir()?;
+        if killswitch::is_daemon_alive(&data_dir) && self.tools.ks.cmd_job.is_none() {
+            self.tools.ks.cmd_job = Some(spawn(self.hwnd, 8, move || {
+                let resp = killswitch::send_command(
+                    &data_dir,
+                    killswitch::Command::Configure {
+                        services: Some(normalized),
+                        auto_freeze: None,
+                        custom_vpn_endpoint: None,
+                    },
+                    Duration::from_secs(20),
+                )?;
+                Ok(KsCmdWork {
+                    message: resp.message,
+                    error: !resp.success,
+                    state: resp.state,
+                    sync_vpn_field: false,
+                })
+            })?);
+        }
+        Ok(())
+    }
+
+    pub(super) fn disable_ks_sync(&mut self) -> io::Result<()> {
+        let data_dir = profiles::data_dir()?;
+        if killswitch::is_daemon_alive(&data_dir) {
+            let resp = killswitch::send_command(
+                &data_dir,
+                killswitch::Command::DisableGuard,
+                Duration::from_secs(10),
+            )?;
+            if let Some(st) = resp.state {
+                self.apply_ks_state(st);
+            }
+        }
+        Ok(())
+    }
+
+    fn command_killswitch(&mut self, action: Action) -> io::Result<()> {
+        let data_dir = profiles::data_dir()?;
+        let hwnd = self.hwnd as usize;
+        match action {
+            Action::KsToggleGuard => {
+                if self.tools.ks.cmd_job.is_some() {
+                    return Ok(());
+                }
+                let turn_on = !self.tools.ks.state.is_guard_active;
+                let msg = if turn_on {
+                    "Запускаем службу защиты и применяем фильтры WFP…"
+                } else {
+                    "Выключаем защиту и снимаем правила WFP…"
+                };
+                self.tools.ks.cmd_job = Some(spawn(self.hwnd, 8, move || {
+                    if turn_on {
+                        killswitch::ensure_daemon(hwnd as HWND, &data_dir)?;
+                        let resp = killswitch::send_command(
+                            &data_dir,
+                            killswitch::Command::EnableGuard,
+                            Duration::from_secs(25),
+                        )?;
+                        Ok(KsCmdWork {
+                            message: resp.message,
+                            error: !resp.success,
+                            state: resp.state,
+                            sync_vpn_field: false,
+                        })
+                    } else if killswitch::is_daemon_alive(&data_dir) {
+                        let resp = killswitch::send_command(
+                            &data_dir,
+                            killswitch::Command::DisableGuard,
+                            Duration::from_secs(10),
+                        )?;
+                        Ok(KsCmdWork {
+                            message: resp.message,
+                            error: !resp.success,
+                            state: resp.state,
+                            sync_vpn_field: false,
+                        })
+                    } else {
+                        Ok(KsCmdWork {
+                            message: "Защита уже выключена.".into(),
+                            error: false,
+                            state: None,
+                            sync_vpn_field: false,
+                        })
+                    }
+                })?);
+                self.feedback = Some((false, msg.into()));
+            }
+            Action::KsPause => {
+                if self.tools.ks.cmd_job.is_some() || !self.tools.ks.state.is_guard_active {
+                    return Ok(());
+                }
+                let opts = [
+                    ("5 минут", 300u32),
+                    ("15 минут (по умолчанию)", 900),
+                    ("30 минут", 1800),
+                    ("1 час", 3600),
+                ];
+                let labels = opts.iter().map(|(l, _)| (*l, false));
+                let Some(idx) = select_popup(self.hwnd, self.button(action), labels) else {
+                    return Ok(());
+                };
+                let seconds = opts[idx].1;
+                self.tools.ks.cmd_job = Some(spawn(self.hwnd, 8, move || {
+                    let resp = killswitch::send_command(
+                        &data_dir,
+                        killswitch::Command::Pause { seconds },
+                        Duration::from_secs(10),
+                    )?;
+                    Ok(KsCmdWork {
+                        message: resp.message,
+                        error: !resp.success,
+                        state: resp.state,
+                        sync_vpn_field: false,
+                    })
+                })?);
+                self.feedback = Some((false, "Ставим защиту на паузу…".into()));
+            }
+            Action::KsUnpause => {
+                if self.tools.ks.cmd_job.is_some() {
+                    return Ok(());
+                }
+                self.tools.ks.cmd_job = Some(spawn(self.hwnd, 8, move || {
+                    let resp = killswitch::send_command(
+                        &data_dir,
+                        killswitch::Command::Unpause,
+                        Duration::from_secs(20),
+                    )?;
+                    Ok(KsCmdWork {
+                        message: resp.message,
+                        error: !resp.success,
+                        state: resp.state,
+                        sync_vpn_field: false,
+                    })
+                })?);
+                self.feedback = Some((false, "Возобновляем защиту WFP…".into()));
+            }
+            Action::KsSelfTest => {
+                if self.tools.ks.test_job.is_some() {
+                    return Ok(());
+                }
+                let cfg = self.tools.ks.config.clone();
+                self.tools.ks.test_job = Some(spawn(self.hwnd, 9, move || {
+                    Ok(killswitch::run_full_self_test(&data_dir, &cfg))
+                })?);
+                self.feedback = Some((
+                    false,
+                    "Проверяем фильтры WFP в ядре и зонд прямого соединения…".into(),
+                ));
+            }
+            Action::KsSaveVpn | Action::KsClearVpn => {
+                if self.tools.ks.cmd_job.is_some() {
+                    return Ok(());
+                }
+                let raw = if action == Action::KsClearVpn {
+                    self.tools.set(Field::KsVpnEndpoint, "");
+                    String::new()
+                } else {
+                    self.tools.get(Field::KsVpnEndpoint)
+                };
+                if killswitch::is_daemon_alive(&data_dir) {
+                    self.tools.ks.cmd_job = Some(spawn(self.hwnd, 8, move || {
+                        let resp = killswitch::send_command(
+                            &data_dir,
+                            killswitch::Command::Configure {
+                                services: None,
+                                auto_freeze: None,
+                                custom_vpn_endpoint: Some(raw),
+                            },
+                            Duration::from_secs(20),
+                        )?;
+                        Ok(KsCmdWork {
+                            message: resp.message,
+                            error: !resp.success,
+                            state: resp.state,
+                            sync_vpn_field: true,
+                        })
+                    })?);
+                    self.feedback = Some((false, "Обновляем белый список VPN-сервера…".into()));
+                } else {
+                    let mut cfg = self.tools.ks.config.clone();
+                    if raw.trim().is_empty() {
+                        cfg.custom_vpn_endpoint = None;
+                        cfg.custom_vpn_ips.clear();
+                        cfg.save_to(&data_dir)?;
+                        self.tools.ks.config = cfg;
+                        self.tools.ks.state.custom_vpn_endpoint = None;
+                        self.tools.ks.state.vpn_endpoint_ips.clear();
+                        self.feedback = Some((false, "Пользовательский VPN-сервер удалён.".into()));
+                    } else {
+                        let host =
+                            killswitch::domains::parse_endpoint_host(&raw).ok_or_else(|| {
+                                io::Error::other(
+                                    "Не удалось распознать адрес VPN-сервера в этой строке.",
+                                )
+                            })?;
+                        if killswitch::domains::is_protected_ai_host(&host) {
+                            return Err(io::Error::other(format!(
+                                "{host} — адрес ИИ-сервиса, его нельзя добавить в белый список."
+                            )));
+                        }
+                        self.tools.set(Field::KsVpnEndpoint, &host);
+                        self.tools.ks.cmd_job = Some(spawn(self.hwnd, 8, move || {
+                            let (_, ips) = killswitch::domains::resolve_endpoint_ips(&host);
+                            let list: Vec<String> = ips.into_iter().collect();
+                            cfg.custom_vpn_endpoint = Some(host.clone());
+                            cfg.custom_vpn_ips = list.clone();
+                            cfg.save_to(&data_dir)?;
+                            let msg = if list.is_empty() {
+                                format!("Сервер {host} сохранён, но его адрес пока не резолвится.")
+                            } else {
+                                format!("Сервер {host} сохранён: {}.", list.join(", "))
+                            };
+                            Ok(KsCmdWork {
+                                message: msg,
+                                error: false,
+                                state: Some(killswitch::local_idle_snapshot(&cfg)),
+                                sync_vpn_field: true,
+                            })
+                        })?);
+                        self.feedback = Some((false, "Определяем IP-адреса VPN-сервера…".into()));
+                    }
+                }
+            }
+            Action::KsAutoFreeze => {
+                let next = !self.tools.ks.config.auto_freeze;
+                self.tools.ks.config.auto_freeze = next;
+                self.tools.ks.state.auto_freeze = next;
+                self.tools.ks.config.save()?;
+                if killswitch::is_daemon_alive(&data_dir) && self.tools.ks.cmd_job.is_none() {
+                    self.tools.ks.cmd_job = Some(spawn(self.hwnd, 8, move || {
+                        let resp = killswitch::send_command(
+                            &data_dir,
+                            killswitch::Command::Configure {
+                                services: None,
+                                auto_freeze: Some(next),
+                                custom_vpn_endpoint: None,
+                            },
+                            Duration::from_secs(10),
+                        )?;
+                        Ok(KsCmdWork {
+                            message: resp.message,
+                            error: !resp.success,
+                            state: resp.state,
+                            sync_vpn_field: false,
+                        })
+                    })?);
+                }
+            }
+            Action::KsSoundAlerts => {
+                self.tools.ks.config.sound_alerts = !self.tools.ks.config.sound_alerts;
+                self.tools.ks.config.save()?;
+            }
+            Action::KsShowExternalIp => {
+                let next = !self.tools.ks.config.show_external_ip;
+                self.tools.ks.config.show_external_ip = next;
+                self.tools.ks.last_ip_key.clear();
+                self.tools.ks.last_ip_fetch = None;
+                self.tools.ks.config.save()?;
+                self.refresh_ks_external_ip();
+            }
+            Action::KsFreezeNow => {
+                if self.tools.ks.cmd_job.is_some() {
+                    return Ok(());
+                }
+                let caller = std::process::id();
+                self.tools.ks.cmd_job = Some(spawn(self.hwnd, 8, move || {
+                    killswitch::ensure_daemon(hwnd as HWND, &data_dir)?;
+                    let resp = killswitch::send_command(
+                        &data_dir,
+                        killswitch::Command::Freeze { caller_pid: caller },
+                        Duration::from_secs(10),
+                    )?;
+                    Ok(KsCmdWork {
+                        message: resp.message,
+                        error: !resp.success,
+                        state: resp.state,
+                        sync_vpn_field: false,
+                    })
+                })?);
+                self.feedback = Some((false, "Приостанавливаем процессы ИИ…".into()));
+            }
+            Action::KsResumeNow => {
+                if self.tools.ks.cmd_job.is_some() {
+                    return Ok(());
+                }
+                if killswitch::is_daemon_alive(&data_dir) {
+                    self.tools.ks.cmd_job = Some(spawn(self.hwnd, 8, move || {
+                        let resp = killswitch::send_command(
+                            &data_dir,
+                            killswitch::Command::Resume,
+                            Duration::from_secs(10),
+                        )?;
+                        Ok(KsCmdWork {
+                            message: resp.message,
+                            error: !resp.success,
+                            state: resp.state,
+                            sync_vpn_field: false,
+                        })
+                    })?);
+                    self.feedback = Some((false, "Возобновляем процессы ИИ…".into()));
+                } else {
+                    let thawed = killswitch::procs::resume_all_frozen_local(
+                        &killswitch::KillSwitchConfig::frozen_path_in(&data_dir),
+                    );
+                    self.tools.ks.state.frozen_pids.clear();
+                    self.tools.ks.state.is_breached = false;
+                    self.refresh_killswitch(true);
+                    self.feedback = Some((false, format!("Разморожено процессов: {thawed}.")));
+                }
+            }
+            Action::KsResetStats => {
+                let count = self.tools.ks.state.prevented_leak_count;
+                let prompt = wide(format!(
+                    "Обнулить счётчик перехваченных обрывов VPN (сейчас {count})? Вернуть прежнее значение будет нельзя."
+                ));
+                let confirm = unsafe {
+                    MessageBoxW(
+                        self.hwnd,
+                        prompt.as_ptr(),
+                        w!("Сброс статистики"),
+                        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+                    )
+                };
+                if confirm != IDYES {
+                    return Ok(());
+                }
+                self.tools.ks.config.prevented_leak_count = 0;
+                self.tools.ks.state.prevented_leak_count = 0;
+                self.tools.ks.state.last_breach_epoch = None;
+                self.tools.ks.config.save()?;
+                if killswitch::is_daemon_alive(&data_dir) && self.tools.ks.cmd_job.is_none() {
+                    self.tools.ks.cmd_job = Some(spawn(self.hwnd, 8, move || {
+                        let resp = killswitch::send_command(
+                            &data_dir,
+                            killswitch::Command::ResetStats,
+                            Duration::from_secs(5),
+                        )?;
+                        Ok(KsCmdWork {
+                            message: resp.message,
+                            error: !resp.success,
+                            state: resp.state,
+                            sync_vpn_field: false,
+                        })
+                    })?);
+                } else {
+                    self.feedback = Some((false, "Счётчик обрывов VPN сброшен.".into()));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn proxy_profile(&self) -> io::Result<proxy::Profile> {
+        proxy::Profile::with_options(
+            self.tools.browser,
+            &self.tools.get(Field::ProxyUrl),
+            &self.tools.get(Field::ProxyDomains),
+            self.tools.socks5_remote_dns,
+            self.tools.disable_quic,
+        )
+    }
+
+    fn review_dns(&mut self) -> io::Result<()> {
+        if self.tools.dns_job.is_some() {
+            return Ok(());
+        }
+        let name = dns::domain(&self.tools.get(Field::DnsName))?;
+        let server = self.tools.get(Field::DnsServer);
+        let proposed = (!server.is_empty())
+            .then(|| dns::server(&server))
+            .transpose()?;
+        self.tools.dns_review = None;
+        self.tools.dns_job = Some(spawn(self.hwnd, 3, move || {
+            Ok(DnsWork {
+                review: dns::review(name, proposed)?,
+                rules: dns::list_takt_rules().unwrap_or_default(),
+                audit: dns::audit_dns(),
+                status: "Состояние DNS перечитано.",
+            })
+        })?);
+        self.feedback = Some((
+            false,
+            "Читаем локальные и действующие правила Windows…".into(),
+        ));
+        Ok(())
+    }
+
+    fn change_dns(&mut self, change: dns::Change) -> io::Result<()> {
+        let review = self
+            .tools
+            .dns_review
+            .take()
+            .ok_or_else(|| io::Error::other("Сначала проверьте правило."))?;
+        let hwnd = self.hwnd as usize;
+        self.tools.dns_job = Some(spawn(self.hwnd, 3, move || {
+            dns::elevate(hwnd as HWND, change, &review)?;
+            let status = match change {
+                dns::Change::Apply => "Windows подтвердила применение DNS.",
+                dns::Change::Remove => "Локальное правило Такта удалено.",
+            };
+            Ok(DnsWork {
+                review: dns::review(review.name, review.proposed)?,
+                rules: dns::list_takt_rules().unwrap_or_default(),
+                audit: dns::audit_dns(),
+                status,
+            })
+        })?);
+        self.feedback = Some((false, "Ожидаем подтверждение Windows…".into()));
+        Ok(())
+    }
+
+    fn run_ai(&mut self, draft: bool) -> io::Result<()> {
+        let settings = self.ai_settings();
+        let key = self.tools.get(Field::Key);
+        let scenario = self.tools.get(Field::Scenario);
+        let diag_summary = if draft && self.tools.include_diag_in_ai {
+            self.tools.benchmarks.before.as_ref().map(|b| {
+                format!(
+                    "goodput={:.1}Mbps idle_p95={:.1}ms loaded_p95={:.1}ms loss={:.1}%",
+                    b.goodput_mbps, b.idle_p95_ms, b.loaded_p95_ms, b.loss_percent
+                )
+            })
+        } else {
+            None
+        };
+        let proposed = if draft {
+            let template = self
+                .tools
+                .template
+                .clone()
+                .ok_or_else(|| io::Error::other("Выберите локальный шаблон."))?;
+            let release = self.tools.get(Field::Release);
+            if release != template.engine_release {
+                return Err(io::Error::other(
+                    "Версия шаблона изменилась. Выберите его снова.",
+                ));
+            }
+            Some((template, self.tools.get(Field::Domains)))
+        } else {
+            None
+        };
+        if draft {
+            self.tools.draft = None;
+        } else {
+            self.tools.ai_test_report = None;
+        }
+        self.tools.ai_job = Some(spawn(self.hwnd, 2, move || {
+            if let Some((template, scope)) = proposed {
+                settings
+                    .propose_with_context(
+                        &key,
+                        &template,
+                        &scope,
+                        &scenario,
+                        diag_summary.as_deref(),
+                    )
+                    .map(AiWork::Drafted)
+            } else {
+                settings.test(&key).map(AiWork::Tested)
+            }
+        })?);
+        self.feedback = Some((false, "Ожидаем ответ провайдера…".into()));
+        Ok(())
+    }
+
+    fn build_route(&self) -> io::Result<transfer::RouteOptions> {
+        match self.tools.channel_choice {
+            ChannelChoice::Auto => Ok(transfer::RouteOptions::SystemDefault),
+            ChannelChoice::Adapter(luid) => {
+                let adapter = self
+                    .tools
+                    .adapters
+                    .iter()
+                    .find(|a| a.id == luid)
+                    .ok_or_else(|| io::Error::other("Выбранный адаптер больше недоступен."))?;
+                Ok(transfer::RouteOptions::SingleAdapter(
+                    transfer::ChannelTarget {
+                        luid: adapter.id,
+                        name: adapter.name.clone(),
+                        index: Some(adapter.index),
+                        bind_ip: adapter.ipv4.first().copied(),
+                        quota_remaining: self.tools.channel_store.remaining_quota(adapter.id),
+                    },
+                ))
+            }
+            ChannelChoice::MultiWan => {
+                let eligible = self
+                    .tools
+                    .channel_store
+                    .eligible_multi_wan(&self.tools.adapters);
+                if eligible.is_empty() {
+                    return Err(io::Error::other(
+                        "Нет подтверждённых каналов WAN. Настройте их в «Диагностике и SQM».",
+                    ));
+                }
+                Ok(transfer::RouteOptions::MultiWan(
+                    eligible
+                        .into_iter()
+                        .map(|a| transfer::ChannelTarget {
+                            luid: a.id,
+                            name: a.name.clone(),
+                            index: Some(a.index),
+                            bind_ip: a.ipv4.first().copied(),
+                            quota_remaining: self.tools.channel_store.remaining_quota(a.id),
+                        })
+                        .collect(),
+                ))
+            }
+        }
+    }
+
+    fn run_transfer(&mut self) -> io::Result<()> {
+        let url = http::endpoint(&self.tools.get(Field::Url))?;
+        let checksum = self.tools.get(Field::Sha);
+        let checksum = (!checksum.is_empty()).then_some(checksum);
+        let name = url
+            .path_segments()
+            .and_then(|mut parts| parts.next_back())
+            .filter(|name| {
+                !name.is_empty()
+                    && name.len() < 90
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            })
+            .unwrap_or("download.bin");
+        let Some(path) = profiles::pick_download(self.hwnd, name)? else {
+            return Ok(());
+        };
+        let route = self.build_route()?;
+        self.start_transfer(move |control| {
+            transfer::download_with_route(&url, &path, checksum.as_deref(), control, &route)
+        })
+    }
+
+    pub(super) fn run_release(&mut self, source: catalogue::ReleaseSource) -> io::Result<()> {
+        self.navigate(Page::Network);
+        self.run_release_stay(source)
+    }
+
+    pub(super) fn run_release_stay(&mut self, source: catalogue::ReleaseSource) -> io::Result<()> {
+        self.start_transfer(move |control| source.download(control))?;
+        self.feedback = Some((
+            false,
+            "Проверяем и загружаем релиз издателя с GitHub…".into(),
+        ));
+        Ok(())
+    }
+
+    fn start_transfer(
+        &mut self,
+        job: impl FnOnce(&transfer::Control) -> io::Result<transfer::Report> + Send + 'static,
+    ) -> io::Result<()> {
+        let control = Arc::new(transfer::Control::default());
+        control.set_limit_bps(self.tools.speed_limit_mib * 1024 * 1024);
+        control.set_game_limit_bps(self.game_limit_kib * 1024);
+        let worker = Arc::clone(&control);
+        control.game(self.fullscreen || self.manual_pause);
+        let status = spawn(self.hwnd, 1, move || job(&worker))?;
+        self.tools.last_download = None;
+        self.tools.download = Some(Download {
+            control,
+            status,
+            started: Instant::now(),
+            canceling: false,
+        });
+        self.feedback = None;
+        self.transfer_timer();
+        Ok(())
+    }
+
+    pub(super) fn transfer_timer(&self) {
+        unsafe {
+            if matches!(self.page, Page::Network | Page::Catalogue)
+                && self.tools.download.is_some()
+                && !self.fullscreen
+                && IsIconic(self.hwnd) == 0
+            {
+                SetTimer(self.hwnd, DOWNLOAD_TIMER, 400, None);
+            } else {
+                KillTimer(self.hwnd, DOWNLOAD_TIMER);
+            }
+        }
+    }
+
+    pub(super) fn network_timer(&mut self) {
+        unsafe {
+            if self.page == Page::Network
+                && !self.fullscreen
+                && !self.manual_pause
+                && IsIconic(self.hwnd) == 0
+            {
+                if self.tools.adapter_sample.is_none() {
+                    self.refresh_network();
+                }
+                SetTimer(self.hwnd, NETWORK_TIMER, 1500, None);
+            } else {
+                KillTimer(self.hwnd, NETWORK_TIMER);
+                self.tools.adapter_sample = None;
+            }
+        }
+    }
+
+    pub(super) fn work_finished(&mut self, which: WPARAM) {
+        match which {
+            1 => {
+                if let Some(job) = self.tools.download.take() {
+                    match job.status.try_recv() {
+                        Ok(Ok(report)) => {
+                            if !report.per_channel_bytes.is_empty() {
+                                for (luid, name, used) in &report.per_channel_bytes {
+                                    self.tools.channel_store.record_usage(*luid, name, *used);
+                                }
+                                let _ = self.tools.channel_store.save();
+                            }
+                            if let Some((g, i)) = self.tools.pending_auto_install.take()
+                                && let Some(entry) =
+                                    catalogue::GROUPS.get(g).and_then(|(_, items)| items.get(i))
+                            {
+                                let path = report.path.clone();
+                                let hwnd = self.hwnd as usize;
+                                self.tools.last_download = Some(report);
+                                if let Ok(rx) = spawn(self.hwnd, 12, move || {
+                                    let out = catalogue::run_artifact_adapter(
+                                        entry,
+                                        &path,
+                                        hwnd as HWND,
+                                    )?;
+                                    Ok(IntegrationActionWork {
+                                        message: format!(
+                                            "{}: {} · SHA-256 {}",
+                                            entry.name,
+                                            out.message,
+                                            &out.sha256[..12]
+                                        ),
+                                        error: matches!(
+                                            out.status,
+                                            catalogue::InstallStatus::PartialFailure(_)
+                                        ),
+                                        refresh_integrations: true,
+                                        refresh_disk: false,
+                                        updated_github_tag: None,
+                                    })
+                                }) {
+                                    self.tools.integration_action_job = Some(rx);
+                                    self.feedback = Some((
+                                        false,
+                                        format!("Загружено, устанавливаем {}…", entry.name),
+                                    ));
+                                }
+                            } else {
+                                self.feedback =
+                                    Some((false, format!("Сохранено в {}", report.path.display())));
+                                self.tools.last_download = Some(report);
+                            }
+                        }
+                        Ok(Err(error)) => {
+                            self.tools.pending_auto_install = None;
+                            self.report(Err(error), "");
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            self.tools.pending_auto_install = None;
+                            self.report(Err(io::Error::other("Загрузка прервана.")), "")
+                        }
+                        Err(mpsc::TryRecvError::Empty) => self.tools.download = Some(job),
+                    }
+                    self.transfer_timer();
+                }
+            }
+            2 => {
+                if let Some(job) = self.tools.ai_job.take() {
+                    match job.try_recv() {
+                        Ok(Ok(AiWork::Drafted(draft))) => {
+                            self.tools.draft = Some(draft);
+                            self.feedback = Some((
+                                false,
+                                "Черновик проверен. Можно применить или экспортировать JSON."
+                                    .into(),
+                            ));
+                        }
+                        Ok(Ok(AiWork::Tested(report))) => {
+                            self.feedback = Some((
+                                false,
+                                format!(
+                                    "HTTP {} · {} мс · модель {} ответила: {}",
+                                    report.status, report.elapsed_ms, report.model, report.reply
+                                ),
+                            ));
+                            self.tools.ai_test_report = Some(report);
+                        }
+                        Ok(Err(error)) => self.report(Err(error), ""),
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            self.report(Err(io::Error::other("Запрос прерван.")), "")
+                        }
+                        Err(mpsc::TryRecvError::Empty) => self.tools.ai_job = Some(job),
+                    }
+                }
+            }
+            3 => {
+                if let Some(job) = self.tools.dns_job.take() {
+                    match job.try_recv() {
+                        Ok(Ok(work)) => {
+                            self.tools.dns_review = Some(work.review);
+                            self.tools.takt_dns_rules = work.rules;
+                            self.tools.dns_audit = Some(work.audit);
+                            self.feedback = Some((false, work.status.into()));
+                        }
+                        Ok(Err(error)) => self.report(Err(error), ""),
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            self.report(Err(io::Error::other("Чтение DNS прервано.")), "")
+                        }
+                        Err(mpsc::TryRecvError::Empty) => self.tools.dns_job = Some(job),
+                    }
+                }
+            }
+            4 => {
+                if let Some(job) = self.tools.bench_job.take() {
+                    match job.try_recv() {
+                        Ok(Ok(work)) => {
+                            let msg = format!(
+                                "Замер завершён: {:.1} Мбит/с · задержка под нагрузкой p95 {:.1} мс.",
+                                work.report.goodput_mbps, work.report.loaded_p95_ms
+                            );
+                            if work.after {
+                                self.tools.benchmarks.after = Some(work.report);
+                            } else {
+                                self.tools.benchmarks.before = Some(work.report);
+                            }
+                            let _ = self.tools.benchmarks.save();
+                            self.feedback = Some((false, msg));
+                        }
+                        Ok(Err(error)) => self.report(Err(error), ""),
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            self.report(Err(io::Error::other("Замер прерван.")), "")
+                        }
+                        Err(mpsc::TryRecvError::Empty) => self.tools.bench_job = Some(job),
+                    }
+                }
+            }
+            5 => {
+                if let Some(job) = self.tools.sqm_job.take() {
+                    match job.try_recv() {
+                        Ok(Ok(work)) => {
+                            self.tools.sqm_state = Some(work.settings);
+                            self.feedback = Some((false, work.status.into()));
+                        }
+                        Ok(Err(error)) => self.report(Err(error), ""),
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            self.report(Err(io::Error::other("Запрос SQM прерван.")), "")
+                        }
+                        Err(mpsc::TryRecvError::Empty) => self.tools.sqm_job = Some(job),
+                    }
+                }
+            }
+            6 => {
+                if let Some(job) = self.tools.explorer_job.take() {
+                    match job.try_recv() {
+                        Ok(Ok(())) => {
+                            self.feedback = Some((
+                                false,
+                                "Проводник перезапущен. Параметры меню перечитаны.".into(),
+                            ));
+                            self.after_explorer_restart();
+                        }
+                        Ok(Err(error)) => self.report(Err(error), ""),
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            self.report(Err(io::Error::other("Перезапуск Проводника прерван.")), "")
+                        }
+                        Err(mpsc::TryRecvError::Empty) => self.tools.explorer_job = Some(job),
+                    }
+                }
+            }
+            7 => {
+                if let Some(job) = self.tools.ks.poll_job.take() {
+                    match job.try_recv() {
+                        Ok(Ok(state)) => self.apply_ks_state(state),
+                        Ok(Err(_)) => {}
+                        Err(mpsc::TryRecvError::Disconnected) => {}
+                        Err(mpsc::TryRecvError::Empty) => self.tools.ks.poll_job = Some(job),
+                    }
+                }
+            }
+            8 => {
+                if let Some(job) = self.tools.ks.cmd_job.take() {
+                    match job.try_recv() {
+                        Ok(Ok(work)) => {
+                            if let Some(st) = work.state {
+                                if work.sync_vpn_field {
+                                    let host = st.custom_vpn_endpoint.as_deref().unwrap_or("");
+                                    self.tools.set(Field::KsVpnEndpoint, host);
+                                }
+                                self.apply_ks_state(st);
+                            }
+                            self.feedback = Some((work.error, work.message));
+                        }
+                        Ok(Err(error)) => self.report(Err(error), ""),
+                        Err(mpsc::TryRecvError::Disconnected) => self
+                            .report(Err(io::Error::other("Команда службы защиты прервана.")), ""),
+                        Err(mpsc::TryRecvError::Empty) => self.tools.ks.cmd_job = Some(job),
+                    }
+                }
+            }
+            9 => {
+                if let Some(job) = self.tools.ks.test_job.take() {
+                    match job.try_recv() {
+                        Ok(Ok(report)) => {
+                            if let Some(st) = report.state.clone() {
+                                self.apply_ks_state(st);
+                            }
+                            self.feedback = Some((!report.passed, report.verdict.clone()));
+                            self.tools.ks.last_self_test = Some(report);
+                        }
+                        Ok(Err(error)) => self.report(Err(error), ""),
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            self.report(Err(io::Error::other("Самопроверка прервана.")), "")
+                        }
+                        Err(mpsc::TryRecvError::Empty) => self.tools.ks.test_job = Some(job),
+                    }
+                }
+            }
+            10 => {
+                if let Some(job) = self.tools.ks.ip_job.take() {
+                    match job.try_recv() {
+                        Ok(Ok(Some(info))) => {
+                            self.tools.ks.external_ip = info.ip;
+                            self.tools.ks.external_country = info.label;
+                        }
+                        Ok(Ok(None)) | Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {
+                            self.tools.ks.external_ip = "IP не определён".into();
+                            self.tools.ks.external_country = "страна не определена".into();
+                        }
+                        Err(mpsc::TryRecvError::Empty) => self.tools.ks.ip_job = Some(job),
+                    }
+                }
+            }
+            11 => {
+                if let Some(job) = self.tools.integrations_job.take() {
+                    match job.try_recv() {
+                        Ok(Ok(snap)) => {
+                            if let Some(cfg) = &snap.tg_proxy.config {
+                                if self.tools.get(Field::TgProxyHost).is_empty() {
+                                    self.tools.set(Field::TgProxyHost, &cfg.host);
+                                }
+                                if self.tools.get(Field::TgProxyPort).is_empty() {
+                                    self.tools.set(Field::TgProxyPort, &cfg.port.to_string());
+                                }
+                                if self.tools.get(Field::TgProxySecret).is_empty() {
+                                    self.tools.set(Field::TgProxySecret, &cfg.secret);
+                                }
+                            } else {
+                                if self.tools.get(Field::TgProxyHost).is_empty() {
+                                    self.tools.set(Field::TgProxyHost, "127.0.0.1");
+                                }
+                                if self.tools.get(Field::TgProxyPort).is_empty() {
+                                    self.tools.set(Field::TgProxyPort, "1443");
+                                }
+                            }
+                            if self.tools.custom_selected >= snap.custom.len() {
+                                self.tools.custom_selected = 0;
+                            }
+                            self.tools.integrations = Some(snap);
+                            self.tools.integrations_checked_at = Some(Instant::now());
+                            self.ledger_flags.dpi_lists =
+                                integrations::dpi::can_rollback_user_lists();
+                        }
+                        Ok(Err(error)) => self.report(Err(error), ""),
+                        Err(mpsc::TryRecvError::Disconnected) => {}
+                        Err(mpsc::TryRecvError::Empty) => {
+                            self.tools.integrations_job = Some(job);
+                        }
+                    }
+                }
+            }
+            12 => {
+                if let Some(job) = self.tools.integration_action_job.take() {
+                    match job.try_recv() {
+                        Ok(Ok(work)) => {
+                            if let Some((repo, tag)) = work.updated_github_tag {
+                                self.tools.github_latest.insert(repo, tag);
+                            }
+                            if work.refresh_disk {
+                                self.disk = system::system_disk().ok();
+                            }
+                            if work.refresh_integrations {
+                                self.refresh_integrations(true, false);
+                            }
+                            self.read_ledger();
+                            self.feedback = Some((work.error, work.message));
+                        }
+                        Ok(Err(error)) => self.report(Err(error), ""),
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            self.report(Err(io::Error::other("Задача интеграции прервана.")), "")
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {
+                            self.tools.integration_action_job = Some(job);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.update_ui();
+    }
+
+    pub(super) fn refresh_integrations(&mut self, force: bool, refresh_license: bool) {
+        if self.tools.integrations_job.is_some() {
+            return;
+        }
+        if !force
+            && self
+                .tools
+                .integrations_checked_at
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(10))
+        {
+            return;
+        }
+        let ks_active = self.tools.ks.state.is_guard_active;
+        let ks_services = self.tools.ks.config.services.clone();
+        let dns_rules = self.tools.takt_dns_rules.clone();
+        let cached_license = if refresh_license {
+            None
+        } else {
+            self.tools.integrations.as_ref().map(|s| s.license.clone())
+        };
+        if let Ok(rx) = spawn(self.hwnd, 11, move || {
+            Ok(integrations::collect_all(
+                ks_active,
+                &ks_services,
+                &dns_rules,
+                cached_license,
+            ))
+        }) {
+            self.tools.integrations_job = Some(rx);
+        }
+    }
+
+    pub(super) fn command_integrations(&mut self, action: Action) -> io::Result<()> {
+        let hwnd = self.hwnd as usize;
+        match action {
+            Action::RefreshIntegrations => {
+                self.refresh_integrations(true, true);
+                self.feedback = Some((false, "Обновляем статус программ и служб…".into()));
+            }
+            Action::ActivationRefresh => {
+                self.refresh_integrations(true, true);
+                self.feedback = Some((false, "Проверяем статус лицензии Windows…".into()));
+            }
+            Action::ActivationKeyDialog => {
+                integrations::activation::open_product_key_dialog(self.hwnd)?;
+                self.feedback = Some((false, "Открыт штатный диалог ввода ключа Windows.".into()));
+            }
+            Action::CheckGithubUpdate => {
+                let entry = self.catalogue_entry();
+                let repo = entry
+                    .github_repo()
+                    .ok_or_else(|| io::Error::other("У этой записи нет GitHub-репозитория."))?;
+                let allow_pre = entry.release().is_some_and(|r| r.allow_prerelease);
+                let name = entry.name;
+                self.tools.integration_action_job = Some(spawn(self.hwnd, 12, move || {
+                    let tag = catalogue::github_latest_tag(repo, allow_pre)?;
+                    Ok(IntegrationActionWork {
+                        message: format!("{name}: последний релиз на GitHub — {tag}"),
+                        error: false,
+                        refresh_integrations: false,
+                        refresh_disk: false,
+                        updated_github_tag: Some((repo, tag)),
+                    })
+                })?);
+                self.feedback = Some((false, format!("Запрашиваем релиз {repo} на GitHub…")));
+            }
+            Action::ImportManifest => {
+                if let Some(src) = profiles::pick_integration_manifest(self.hwnd)? {
+                    let imported = integrations::custom::import_manifest(&src)?;
+                    self.refresh_integrations(true, false);
+                    self.feedback =
+                        Some((false, format!("Манифест «{}» подключён.", imported.name)));
+                }
+            }
+            Action::OpenManifestsDir => {
+                let dir = integrations::custom::manifests_dir()?;
+                let _ = integrations::custom::ensure_example_manifest(&dir)?;
+                system::open_settings(self.hwnd, &dir.to_string_lossy())?;
+                self.feedback = Some((false, "Открыта папка пользовательских манифестов.".into()));
+            }
+            Action::CustomLaunch => {
+                let status = self
+                    .tools
+                    .integrations
+                    .as_ref()
+                    .and_then(|s| s.custom.get(self.tools.custom_selected))
+                    .ok_or_else(|| io::Error::other("Пользовательская интеграция не выбрана."))?;
+                let name = status.manifest.name.clone();
+                integrations::custom::launch_custom(status)?;
+                self.refresh_integrations(true, false);
+                self.feedback = Some((false, format!("Запущено: {name}")));
+            }
+            Action::CustomOpenConfig => {
+                let status = self
+                    .tools
+                    .integrations
+                    .as_ref()
+                    .and_then(|s| s.custom.get(self.tools.custom_selected))
+                    .ok_or_else(|| io::Error::other("Пользовательская интеграция не выбрана."))?;
+                integrations::custom::open_config(self.hwnd, status)?;
+                self.feedback = Some((false, "Открыт файл конфигурации интеграции.".into()));
+            }
+            Action::CustomCheckUpdate => {
+                let manifest = self
+                    .tools
+                    .integrations
+                    .as_ref()
+                    .and_then(|s| s.custom.get(self.tools.custom_selected))
+                    .map(|s| s.manifest.clone())
+                    .ok_or_else(|| io::Error::other("Пользовательская интеграция не выбрана."))?;
+                self.tools.integration_action_job = Some(spawn(self.hwnd, 12, move || {
+                    let tag = integrations::custom::check_github_update(&manifest)?;
+                    Ok(IntegrationActionWork {
+                        message: format!("{}: последний релиз на GitHub — {tag}", manifest.name),
+                        error: false,
+                        refresh_integrations: false,
+                        refresh_disk: false,
+                        updated_github_tag: None,
+                    })
+                })?);
+                self.feedback = Some((false, "Проверяем релиз на GitHub…".into()));
+            }
+            Action::JumpToIntegration => match self.catalogue_entry().name {
+                "Flowseal zapret" | "bol-van zapret2 (winws2)" | "GoodbyeDPI" => {
+                    self.go(Page::Strategy);
+                }
+                "Telegram fix · tg-ws-proxy" => self.go(Page::Proxy),
+                "FluentCleaner" => self.go(Page::Storage),
+                "Filee" | "QuickLook" | "ShareX" => self.go(Page::ExplorerFx),
+                "Активация Windows" => self.go(Page::Appearance),
+                "Antigravity Unlocker · confeden" => self.go(Page::Dns),
+                _ => {}
+            },
+            Action::DpiZapretStart
+            | Action::DpiZapretStop
+            | Action::DpiZapretRestart
+            | Action::DpiGoodbyeStart
+            | Action::DpiGoodbyeStop => {
+                let (svc_name, op) = match action {
+                    Action::DpiZapretStart => ("zapret", "start"),
+                    Action::DpiZapretStop => ("zapret", "stop"),
+                    Action::DpiZapretRestart => ("zapret", "restart"),
+                    Action::DpiGoodbyeStart => ("GoodbyeDPI", "start"),
+                    Action::DpiGoodbyeStop => ("GoodbyeDPI", "stop"),
+                    _ => unreachable!(),
+                };
+                self.tools.integration_action_job = Some(spawn(self.hwnd, 12, move || {
+                    integrations::svc::control_service_elevated(hwnd as HWND, svc_name, op)?;
+                    let after = integrations::svc::query_service(svc_name);
+                    Ok(IntegrationActionWork {
+                        message: format!(
+                            "Служба {svc_name}: {}.",
+                            after.state.label().to_lowercase()
+                        ),
+                        error: false,
+                        refresh_integrations: true,
+                        refresh_disk: false,
+                        updated_github_tag: None,
+                    })
+                })?);
+                self.feedback = Some((false, format!("Выполняем {op} для службы {svc_name}…")));
+            }
+            Action::DpiToggleGameFilter => {
+                let root = self
+                    .tools
+                    .integrations
+                    .as_ref()
+                    .and_then(|s| {
+                        s.dpi
+                            .installs
+                            .iter()
+                            .find(|i| i.kind == integrations::dpi::DpiKind::FlowsealZapret)
+                    })
+                    .map(|i| i.root.clone())
+                    .ok_or_else(|| io::Error::other("Сборка Flowseal zapret не найдена."))?;
+                let enabled = integrations::dpi::toggle_game_filter(&root)?;
+                self.refresh_integrations(true, false);
+                self.feedback = Some((
+                    false,
+                    if enabled {
+                        "Game Filter включён (перезапустите службу zapret, если она активна)."
+                    } else {
+                        "Game Filter выключен."
+                    }
+                    .into(),
+                ));
+            }
+            Action::DpiOpenServiceBat => {
+                let script = self
+                    .tools
+                    .integrations
+                    .as_ref()
+                    .and_then(|s| {
+                        s.dpi
+                            .primary_zapret()
+                            .or_else(|| s.dpi.primary_goodbyedpi())
+                    })
+                    .and_then(|i| i.service_bat.clone())
+                    .ok_or_else(|| io::Error::other("Скрипт службы не найден."))?;
+                self.tools.integration_action_job = Some(spawn(self.hwnd, 12, move || {
+                    integrations::dpi::launch_service_script(hwnd as HWND, &script)?;
+                    Ok(IntegrationActionWork {
+                        message: "Скрипт службы завершён, состояние перечитано.".into(),
+                        error: false,
+                        refresh_integrations: true,
+                        refresh_disk: false,
+                        updated_github_tag: None,
+                    })
+                })?);
+                self.feedback = Some((false, "Открыт скрипт управления службой DPI…".into()));
+            }
+            Action::DpiOpenFolder => {
+                let root = self
+                    .tools
+                    .integrations
+                    .as_ref()
+                    .and_then(|s| {
+                        s.dpi
+                            .primary_zapret()
+                            .or_else(|| s.dpi.primary_goodbyedpi())
+                    })
+                    .map(|i| i.root.clone())
+                    .ok_or_else(|| io::Error::other("Папка DPI-сборки не найдена."))?;
+                system::open_settings(self.hwnd, &root.to_string_lossy())?;
+            }
+            Action::DpiAddInclude | Action::DpiAddExclude | Action::DpiAddIpset => {
+                let (root, kind) = self
+                    .tools
+                    .integrations
+                    .as_ref()
+                    .and_then(|s| {
+                        s.dpi
+                            .lists
+                            .root
+                            .as_ref()
+                            .zip(s.dpi.lists.kind)
+                            .map(|(r, k)| (r.clone(), k))
+                    })
+                    .ok_or_else(|| {
+                        io::Error::other("Сначала найдите сборку zapret или GoodbyeDPI.")
+                    })?;
+                let target = match action {
+                    Action::DpiAddInclude => integrations::dpi::DpiListTarget::Include,
+                    Action::DpiAddExclude => integrations::dpi::DpiListTarget::Exclude,
+                    Action::DpiAddIpset => integrations::dpi::DpiListTarget::IpsetExclude,
+                    _ => unreachable!(),
+                };
+                let value = self.tools.get(Field::DpiListItem);
+                let msg = integrations::dpi::add_list_entry(&root, kind, target, &value)?;
+                self.tools.set(Field::DpiListItem, "");
+                self.refresh_integrations(true, false);
+                self.read_ledger();
+                self.feedback = Some((false, msg));
+            }
+            Action::DpiRollbackLists => {
+                integrations::dpi::rollback_user_lists()?;
+                self.refresh_integrations(true, false);
+                self.read_ledger();
+                self.feedback = Some((false, "Предыдущий список DPI восстановлен.".into()));
+            }
+            Action::TgProxyStartStop => {
+                let snap = self
+                    .tools
+                    .integrations
+                    .as_ref()
+                    .map(|s| s.tg_proxy.clone())
+                    .ok_or_else(|| io::Error::other("Состояние tg-ws-proxy ещё не прочитано."))?;
+                if !snap.running_pids.is_empty() {
+                    let count = integrations::tg_proxy::stop_proxy(&snap.running_pids)?;
+                    self.refresh_integrations(true, false);
+                    self.feedback = Some((
+                        false,
+                        format!("Остановлено процессов tg-ws-proxy: {count}."),
+                    ));
+                } else if let Some(exe) = &snap.executable {
+                    integrations::tg_proxy::start_proxy(exe)?;
+                    self.refresh_integrations(true, false);
+                    self.feedback = Some((false, "tg-ws-proxy запущен.".into()));
+                } else {
+                    return Err(io::Error::other("Исполняемый файл tg-ws-proxy не найден."));
+                }
+            }
+            Action::TgProxyGenSecret => {
+                let sec = integrations::tg_proxy::generate_secret();
+                self.tools.set(Field::TgProxySecret, &sec);
+                self.feedback = Some((false, "Сгенерирован новый 32-символьный secret.".into()));
+            }
+            Action::TgProxySaveConfig | Action::TgProxyApplyTelegram => {
+                let snap = self
+                    .tools
+                    .integrations
+                    .as_ref()
+                    .map(|s| s.tg_proxy.clone())
+                    .unwrap_or_default();
+                let cfg_path = snap
+                    .config_path
+                    .clone()
+                    .or_else(|| {
+                        integrations::tg_proxy::resolve_config_path(snap.executable.as_deref())
+                    })
+                    .ok_or_else(|| io::Error::other("Путь к config.json недоступен."))?;
+                let port: u16 =
+                    self.tools.get(Field::TgProxyPort).parse().map_err(|_| {
+                        io::Error::other("Укажите корректный номер порта (1..65535).")
+                    })?;
+                let mut cfg = snap.config.unwrap_or_default();
+                cfg.host = self.tools.get(Field::TgProxyHost);
+                cfg.port = port;
+                cfg.secret = self.tools.get(Field::TgProxySecret);
+                let saved = integrations::tg_proxy::save_config(&cfg_path, &cfg)?;
+                self.tools.set(Field::TgProxyHost, &saved.host);
+                self.tools.set(Field::TgProxyPort, &saved.port.to_string());
+                self.tools.set(Field::TgProxySecret, &saved.secret);
+                self.refresh_integrations(true, false);
+                if action == Action::TgProxyApplyTelegram {
+                    let uri = integrations::tg_proxy::open_in_telegram(self.hwnd, &saved)?;
+                    self.feedback = Some((false, format!("Открыто в Telegram: {uri}")));
+                } else {
+                    self.feedback =
+                        Some((false, format!("Сохранено без BOM: {}", cfg_path.display())));
+                }
+            }
+            Action::TgProxyOpenFolder => {
+                let dir = self
+                    .tools
+                    .integrations
+                    .as_ref()
+                    .and_then(|s| s.tg_proxy.install_dir.clone())
+                    .ok_or_else(|| io::Error::other("Папка tg-ws-proxy не найдена."))?;
+                system::open_settings(self.hwnd, &dir.to_string_lossy())?;
+            }
+            Action::CleanerLaunch => {
+                let snap = self
+                    .tools
+                    .integrations
+                    .as_ref()
+                    .map(|s| s.cleaner.clone())
+                    .ok_or_else(|| io::Error::other("FluentCleaner не найден."))?;
+                integrations::cleaner::launch_gui(self.hwnd, &snap)?;
+                self.feedback = Some((false, "Запущен FluentCleaner.".into()));
+            }
+            Action::CleanerAutoRun => {
+                let classic = self
+                    .tools
+                    .integrations
+                    .as_ref()
+                    .and_then(|s| s.cleaner.classic_exe.clone())
+                    .ok_or_else(|| io::Error::other("FluentCleaner.Classic.exe не найден."))?;
+                let prompt = wide(
+                    "Запустить тихую очистку FluentCleaner (/AUTO) по сохранённому профилю? Результаты запишутся в auto.log.",
+                );
+                let confirm = unsafe {
+                    MessageBoxW(
+                        self.hwnd,
+                        prompt.as_ptr(),
+                        w!("FluentCleaner /AUTO"),
+                        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+                    )
+                };
+                if confirm != IDYES {
+                    return Ok(());
+                }
+                self.tools.integration_action_job = Some(spawn(self.hwnd, 12, move || {
+                    let (code, log) = integrations::cleaner::run_silent_auto(&classic)?;
+                    let reclaimed = log
+                        .and_then(|l| l.last_reclaimed)
+                        .unwrap_or_else(|| "см. auto.log".into());
+                    Ok(IntegrationActionWork {
+                        message: format!("FluentCleaner /AUTO завершён (код {code}). {reclaimed}"),
+                        error: code != 0,
+                        refresh_integrations: true,
+                        refresh_disk: true,
+                        updated_github_tag: None,
+                    })
+                })?);
+                self.feedback = Some((
+                    false,
+                    "Выполняется тихая очистка FluentCleaner /AUTO…".into(),
+                ));
+            }
+            Action::CleanerOpenLog => {
+                let path = self
+                    .tools
+                    .integrations
+                    .as_ref()
+                    .and_then(|s| s.cleaner.auto_log.as_ref())
+                    .map(|l| l.log_path.clone())
+                    .ok_or_else(|| io::Error::other("Журнал auto.log не найден."))?;
+                system::open_settings(self.hwnd, &path.to_string_lossy())?;
+            }
+            Action::FileeLaunch => {
+                let exe = self
+                    .tools
+                    .integrations
+                    .as_ref()
+                    .and_then(|s| s.filee.gui_exe.clone())
+                    .ok_or_else(|| io::Error::other("Filee.exe не найден."))?;
+                system::open_settings(self.hwnd, &exe.to_string_lossy())?;
+                self.feedback = Some((false, "Запущен Filee.".into()));
+            }
+            Action::FileeConvert => {
+                let cli = self
+                    .tools
+                    .integrations
+                    .as_ref()
+                    .and_then(|s| s.filee.cli_exe.clone())
+                    .ok_or_else(|| io::Error::other("CLI filee не найден."))?;
+                let Some(input) = profiles::pick_any_file(self.hwnd)? else {
+                    return Ok(());
+                };
+                let src_ext = input.extension().and_then(|e| e.to_str()).unwrap_or("png");
+                let formats = integrations::filee::query_formats(Some(&cli), src_ext);
+                let labels: Vec<(String, bool)> = formats
+                    .iter()
+                    .map(|f| (format!("Конвертировать в .{f}"), false))
+                    .collect();
+                let Some(idx) = select_popup(
+                    self.hwnd,
+                    self.button(action),
+                    labels.iter().map(|(l, b)| (l.as_str(), *b)),
+                ) else {
+                    return Ok(());
+                };
+                let target_ext = formats[idx].clone();
+                self.tools.integration_action_job = Some(spawn(self.hwnd, 12, move || {
+                    let msg = integrations::filee::convert_file(&cli, &input, &target_ext)?;
+                    Ok(IntegrationActionWork {
+                        message: msg,
+                        error: false,
+                        refresh_integrations: false,
+                        refresh_disk: false,
+                        updated_github_tag: None,
+                    })
+                })?);
+                self.feedback = Some((false, "Конвертируем файл через Filee CLI…".into()));
+            }
+            Action::FileeAddMenu => {
+                let cli = self
+                    .tools
+                    .integrations
+                    .as_ref()
+                    .and_then(|s| s.filee.cli_exe.clone())
+                    .ok_or_else(|| io::Error::other("CLI filee не найден."))?;
+                let targets = ["pdf", "png", "jpg", "webp"];
+                let labels: Vec<(String, bool)> = targets
+                    .iter()
+                    .map(|ext| {
+                        (
+                            format!("Добавить «Конвертировать в {}»", ext.to_uppercase()),
+                            false,
+                        )
+                    })
+                    .collect();
+                let Some(idx) = select_popup(
+                    self.hwnd,
+                    self.button(action),
+                    labels.iter().map(|(l, b)| (l.as_str(), *b)),
+                ) else {
+                    return Ok(());
+                };
+                integrations::filee::install_context_menu_preset(
+                    &self.menu_hive,
+                    &cli,
+                    targets[idx],
+                )?;
+                self.read_menu();
+                self.read_ledger();
+                self.feedback = Some((
+                    false,
+                    format!(
+                        "Команда Filee (→ .{}) добавлена в контекстное меню.",
+                        targets[idx]
+                    ),
+                ));
+            }
+            Action::QuickLookLaunch => {
+                let exe = self
+                    .tools
+                    .integrations
+                    .as_ref()
+                    .and_then(|s| s.desktop.quicklook_exe.clone())
+                    .ok_or_else(|| io::Error::other("QuickLook.exe не найден."))?;
+                system::open_settings(self.hwnd, &exe.to_string_lossy())?;
+                self.refresh_integrations(true, false);
+                self.feedback = Some((false, "Запущен QuickLook.".into()));
+            }
+            Action::AgLaunch => {
+                let snap = self
+                    .tools
+                    .integrations
+                    .as_ref()
+                    .map(|s| s.ag_unlocker.clone())
+                    .ok_or_else(|| io::Error::other("AI Unlocker не найден."))?;
+                integrations::ag_unlocker::launch(&snap)?;
+                self.refresh_integrations(true, false);
+                self.feedback = Some((false, "Запущен AI Unlocker.".into()));
+            }
+            Action::AgOpenFolder => {
+                let dir = self
+                    .tools
+                    .integrations
+                    .as_ref()
+                    .and_then(|s| s.ag_unlocker.unlocker_dir.clone())
+                    .ok_or_else(|| io::Error::other("Папка AI Unlocker не найдена."))?;
+                system::open_settings(self.hwnd, &dir.to_string_lossy())?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
