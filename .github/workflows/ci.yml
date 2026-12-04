@@ -9,7 +9,9 @@ on:
 jobs:
   verify:
     name: Build, Lint & Test (Windows x64)
-    runs-on: windows-latest
+    runs-on: windows-2025
+    env:
+      GIT_DEFAULT_HASH: sha256
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

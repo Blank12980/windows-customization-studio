@@ -32,7 +32,11 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::w;
 
-const STYLE: WINDOW_STYLE = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+/// Без `WS_CAPTION`: иначе в Windows 11 при материалах Mica/Акрил и расширенной
+/// рамке DWM рисует поверх/под прозрачным клиентом родную 30px-полосу заголовка
+/// и дублирующиеся системные кнопки `- □ ×`.
+const STYLE: WINDOW_STYLE =
+    WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_CLIPCHILDREN;
 /// Начальный размер клиентской области, DIP.
 const START_W: i32 = 1200;
 const START_H: i32 = 780;
@@ -2124,17 +2128,17 @@ pub(super) fn run() -> io::Result<()> {
             right: START_W * dpi as i32 / 96,
             bottom: START_H * dpi as i32 / 96,
         };
-        AdjustWindowRectExForDpi(&mut bounds, STYLE, 0, 0, dpi);
+        AdjustWindowRectExForDpi(&mut bounds, STYLE, 0, WS_EX_APPWINDOW, dpi);
         let state = RefCell::new(App::new(dpi)?);
         let hwnd = CreateWindowExW(
-            0,
+            WS_EX_APPWINDOW,
             class,
             title,
             STYLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             bounds.right - bounds.left,
-            START_H * dpi as i32 / 96,
+            START_H * dpi as i32 / 96 + frame_thickness(dpi),
             null_mut(),
             null_mut(),
             instance,
@@ -2222,18 +2226,34 @@ unsafe extern "system" fn window_message(
             WM_ERASEBKGND => return 1,
             WM_GETMINMAXINFO => {
                 let dpi = GetDpiForWindow(hwnd).max(96);
+                let frame = frame_thickness(dpi);
                 let mut area = RECT {
                     left: 0,
                     top: 0,
                     right: MIN_WIDTH * dpi as i32 / 96,
                     bottom: MIN_HEIGHT * dpi as i32 / 96,
                 };
-                AdjustWindowRectExForDpi(&mut area, STYLE, 0, 0, dpi);
+                AdjustWindowRectExForDpi(&mut area, STYLE, 0, WS_EX_APPWINDOW, dpi);
                 let info = &mut *(lparam as *mut MINMAXINFO);
                 info.ptMinTrackSize = POINT {
                     x: area.right - area.left,
-                    y: MIN_HEIGHT * dpi as i32 / 96,
+                    y: MIN_HEIGHT * dpi as i32 / 96 + frame,
                 };
+                let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut mi: MONITORINFO = zeroed();
+                mi.cbSize = size_of::<MONITORINFO>() as u32;
+                if GetMonitorInfoW(monitor, &mut mi) != 0 {
+                    let work = mi.rcWork;
+                    let mon = mi.rcMonitor;
+                    info.ptMaxPosition = POINT {
+                        x: work.left - mon.left - frame,
+                        y: work.top - mon.top - frame,
+                    };
+                    info.ptMaxSize = POINT {
+                        x: (work.right - work.left) + frame * 2,
+                        y: (work.bottom - work.top) + frame * 2,
+                    };
+                }
                 return 0;
             }
             WM_DPICHANGED => {
@@ -2820,5 +2840,19 @@ mod tests {
         })();
         let cleanup = reg::delete_tree(HKEY_CURRENT_USER, &root);
         result.and(cleanup)
+    }
+
+    #[test]
+    fn custom_frame_style_omits_native_caption_and_keeps_snap_controls() {
+        assert_eq!(STYLE & WS_CAPTION, 0);
+        for flag in [
+            WS_POPUP,
+            WS_THICKFRAME,
+            WS_MINIMIZEBOX,
+            WS_MAXIMIZEBOX,
+            WS_SYSMENU,
+        ] {
+            assert_ne!(STYLE & flag, 0, "missing style flag {flag:#x}");
+        }
     }
 }

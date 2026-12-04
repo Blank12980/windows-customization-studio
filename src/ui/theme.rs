@@ -613,6 +613,7 @@ const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
 const DWMWA_CAPTION_COLOR: u32 = 35;
 const DWMWA_TEXT_COLOR: u32 = 36;
 const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
+const DWMWA_COLOR_NONE: u32 = 0xffff_fffe;
 const DWMWA_COLOR_DEFAULT: u32 = 0xffff_ffff;
 
 static BLUR_BEHIND_ON: AtomicBool = AtomicBool::new(false);
@@ -694,9 +695,14 @@ fn set_attr(hwnd: HWND, attribute: u32, value: u32) -> bool {
 /// Применяет тему, углы и материал к окну. Возвращает, принял ли DWM материал.
 pub(super) fn apply_window(hwnd: HWND, style: &Style, tokens: &Tokens, active: bool) -> bool {
     set_attr(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, u32::from(tokens.dark));
-    // Сбрасываем цвет заголовка DWM в системное «по умолчанию», чтобы он не
-    // рисовал сплошную непрозрачную полосу поверх материала и своей строки заголовка.
-    set_attr(hwnd, DWMWA_CAPTION_COLOR, DWMWA_COLOR_DEFAULT);
+    // В прозрачных материалах подавляем фон заголовка DWM (NONE), чтобы он не
+    // рисовал непрозрачную полосу поверх материала и своей строки заголовка.
+    let caption_color = if tokens.solid {
+        DWMWA_COLOR_DEFAULT
+    } else {
+        DWMWA_COLOR_NONE
+    };
+    set_attr(hwnd, DWMWA_CAPTION_COLOR, caption_color);
     set_attr(hwnd, DWMWA_TEXT_COLOR, DWMWA_COLOR_DEFAULT);
     let corner = match style.corners {
         Corners::System => 0,
