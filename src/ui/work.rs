@@ -20,6 +20,7 @@ pub(super) enum Field {
     Release,
     Domains,
     Scenario,
+    StrategyGoal,
     DnsName,
     DnsServer,
     ProxyUrl,
@@ -41,7 +42,7 @@ pub(super) enum Field {
 }
 
 impl Field {
-    pub(super) const ALL: [Self; 26] = [
+    pub(super) const ALL: [Self; 27] = [
         Self::Url,
         Self::Sha,
         Self::Base,
@@ -50,6 +51,7 @@ impl Field {
         Self::Release,
         Self::Domains,
         Self::Scenario,
+        Self::StrategyGoal,
         Self::DnsName,
         Self::DnsServer,
         Self::ProxyUrl,
@@ -85,6 +87,7 @@ impl Field {
             Self::Release => "Версия выбранной сборки",
             Self::Domains => "example.org, example.net",
             Self::Scenario => "Сценарий (игры, видео, звонки)",
+            Self::StrategyGoal => "Например: YouTube (TLS+QUIC) и Discord, обход сброса соединения",
             Self::DnsName => "example.org",
             Self::DnsServer => "IPv4 или IPv6 адрес DNS",
             Self::ProxyUrl => "http://хост:порт или socks5://хост:порт",
@@ -153,6 +156,9 @@ pub(super) struct Tools {
     pub template: Option<ai::Template>,
     pub draft: Option<ai::Draft>,
     pub active_zapret: Option<ai::ActiveZapretProfile>,
+    pub strategy_target: ai::StrategyTarget,
+    pub generated_strategy: Option<ai::GeneratedStrategy>,
+    pub strategy_dry_run: Option<ai::DryRunReport>,
     pub use_vault_key: bool,
     pub include_diag_in_ai: bool,
     pub ai_test_report: Option<ai::TestReport>,
@@ -192,6 +198,8 @@ pub(super) struct IntegrationActionWork {
 pub(super) enum AiWork {
     Tested(ai::TestReport),
     Drafted(ai::Draft),
+    StrategyGenerated(ai::GeneratedStrategy),
+    StrategyDryRun(ai::DryRunReport),
 }
 
 pub(super) struct DnsWork {
@@ -693,6 +701,72 @@ impl App {
                 ai::rollback_draft()?;
                 self.tools.active_zapret = ai::ActiveZapretProfile::load();
                 self.feedback = Some((false, "Предыдущие списки zapret восстановлены.".into()));
+            }
+            Action::StrategyEngine => {
+                let options = [
+                    (
+                        ai::StrategyTarget::Auto.label(),
+                        self.tools.strategy_target == ai::StrategyTarget::Auto,
+                    ),
+                    (
+                        ai::StrategyTarget::ZapretV2.label(),
+                        self.tools.strategy_target == ai::StrategyTarget::ZapretV2,
+                    ),
+                    (
+                        ai::StrategyTarget::ZapretV1.label(),
+                        self.tools.strategy_target == ai::StrategyTarget::ZapretV1,
+                    ),
+                ];
+                if let Some(idx) = select_popup(self.hwnd, self.button(action), options.into_iter())
+                {
+                    self.tools.strategy_target = [
+                        ai::StrategyTarget::Auto,
+                        ai::StrategyTarget::ZapretV2,
+                        ai::StrategyTarget::ZapretV1,
+                    ][idx];
+                }
+            }
+            Action::GenerateStrategy => self.run_strategy_ai()?,
+            Action::CopyStrategy => {
+                let strat = self
+                    .tools
+                    .generated_strategy
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("Сначала создайте стратегию через ИИ."))?;
+                super::chrome::set_clipboard(&strat.to_command_line());
+                self.feedback = Some((
+                    false,
+                    "Командная строка стратегии скопирована в буфер обмена.".into(),
+                ));
+            }
+            Action::SaveStrategyBat => {
+                let strat = self
+                    .tools
+                    .generated_strategy
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("Сначала создайте стратегию через ИИ."))?;
+                if let Some(path) = profiles::pick_strategy_bat(self.hwnd)? {
+                    strat.save_bat(&path)?;
+                    self.feedback = Some((
+                        false,
+                        format!("Скрипт стратегии сохранён: {}", path.display()),
+                    ));
+                }
+            }
+            Action::DryRunStrategy => {
+                let strat = self
+                    .tools
+                    .generated_strategy
+                    .clone()
+                    .ok_or_else(|| io::Error::other("Сначала создайте стратегию через ИИ."))?;
+                let root = self.zapret_root_for(strat.engine).ok_or_else(|| {
+                    io::Error::other("Локальная папка zapret с winws/winws2 не найдена.")
+                })?;
+                self.tools.strategy_dry_run = None;
+                self.tools.ai_job = Some(spawn(self.hwnd, 2, move || {
+                    ai::dry_run_strategy(&strat, &root).map(AiWork::StrategyDryRun)
+                })?);
+                self.feedback = Some((false, "Проверяем стратегию через --dry-run…".into()));
             }
             Action::DnsReview => self.review_dns()?,
             Action::DnsApply => self.change_dns(dns::Change::Apply)?,
@@ -1399,6 +1473,108 @@ impl App {
         Ok(())
     }
 
+    pub(super) fn resolved_strategy_engine(&self) -> ai::EngineGen {
+        let detected = self.tools.template.as_ref().map(|t| t.engine).or_else(|| {
+            self.tools.integrations.as_ref().and_then(|s| {
+                if s.dpi
+                    .installs
+                    .iter()
+                    .any(|i| i.kind == integrations::dpi::DpiKind::Zapret2)
+                {
+                    Some(ai::EngineGen::ZapretV2)
+                } else if s
+                    .dpi
+                    .installs
+                    .iter()
+                    .any(|i| i.kind == integrations::dpi::DpiKind::FlowsealZapret)
+                {
+                    Some(ai::EngineGen::ZapretV1)
+                } else {
+                    None
+                }
+            })
+        });
+        self.tools.strategy_target.resolve(detected)
+    }
+
+    pub(super) fn zapret_root_cached(&self, engine: ai::EngineGen) -> Option<std::path::PathBuf> {
+        if let Some(tpl) = &self.tools.template
+            && let Some(dir) = tpl.path.parent()
+            && ai::find_winws_exe(dir, engine).is_some()
+        {
+            return Some(dir.to_path_buf());
+        }
+        let target_kind = match engine {
+            ai::EngineGen::ZapretV1 => integrations::dpi::DpiKind::FlowsealZapret,
+            ai::EngineGen::ZapretV2 | ai::EngineGen::Unknown => integrations::dpi::DpiKind::Zapret2,
+        };
+        if let Some(snap) = &self.tools.integrations {
+            for inst in &snap.dpi.installs {
+                if inst.kind == target_kind && ai::find_winws_exe(&inst.root, engine).is_some() {
+                    return Some(inst.root.clone());
+                }
+            }
+            for inst in &snap.dpi.installs {
+                if inst.kind != integrations::dpi::DpiKind::GoodbyeDpi
+                    && ai::find_winws_exe(&inst.root, engine).is_some()
+                {
+                    return Some(inst.root.clone());
+                }
+            }
+        }
+        None
+    }
+
+    fn zapret_root_for(&self, engine: ai::EngineGen) -> Option<std::path::PathBuf> {
+        if let Some(cached) = self.zapret_root_cached(engine) {
+            return Some(cached);
+        }
+        for inst in ai::detect_installs() {
+            if ai::find_winws_exe(&inst.root, engine).is_some() {
+                return Some(inst.root);
+            }
+        }
+        None
+    }
+
+    fn run_strategy_ai(&mut self) -> io::Result<()> {
+        let settings = self.ai_settings();
+        let key = self.tools.get(Field::Key);
+        let goal = self.tools.get(Field::StrategyGoal);
+        let domains_raw = self.tools.get(Field::Domains);
+        let engine = self.resolved_strategy_engine();
+        let zapret_root = self.zapret_root_for(engine);
+        let diag_summary = if self.tools.include_diag_in_ai {
+            self.tools.benchmarks.before.as_ref().map(|b| {
+                format!(
+                    "goodput={:.1}Mbps idle_p95={:.1}ms loaded_p95={:.1}ms loss={:.1}%",
+                    b.goodput_mbps, b.idle_p95_ms, b.loaded_p95_ms, b.loss_percent
+                )
+            })
+        } else {
+            None
+        };
+        self.tools.generated_strategy = None;
+        self.tools.strategy_dry_run = None;
+        self.tools.ai_job = Some(spawn(self.hwnd, 2, move || {
+            settings
+                .generate_strategy(
+                    &key,
+                    engine,
+                    &goal,
+                    &domains_raw,
+                    zapret_root.as_deref(),
+                    diag_summary.as_deref(),
+                )
+                .map(AiWork::StrategyGenerated)
+        })?);
+        self.feedback = Some((
+            false,
+            format!("Генерируем стратегию {} через ИИ…", engine.label()),
+        ));
+        Ok(())
+    }
+
     fn build_route(&self) -> io::Result<transfer::RouteOptions> {
         match self.tools.channel_choice {
             ChannelChoice::Auto => Ok(transfer::RouteOptions::SystemDefault),
@@ -1623,6 +1799,32 @@ impl App {
                                 ),
                             ));
                             self.tools.ai_test_report = Some(report);
+                        }
+                        Ok(Ok(AiWork::StrategyGenerated(strategy))) => {
+                            let count = strategy.profiles.len();
+                            let engine_label = strategy.engine.label();
+                            self.tools.generated_strategy = Some(strategy);
+                            self.tools.strategy_dry_run = None;
+                            self.feedback = Some((
+                                false,
+                                format!(
+                                    "Стратегия {engine_label} готова (профилей: {count}). Можно скопировать или сохранить в .bat."
+                                ),
+                            ));
+                        }
+                        Ok(Ok(AiWork::StrategyDryRun(report))) => {
+                            self.feedback = Some((
+                                !report.ok,
+                                if report.ok {
+                                    "Проверка --dry-run прошла успешно.".into()
+                                } else {
+                                    format!(
+                                        "--dry-run вернул код {}: {}",
+                                        report.exit_code, report.output
+                                    )
+                                },
+                            ));
+                            self.tools.strategy_dry_run = Some(report);
                         }
                         Ok(Err(error)) => self.report(Err(error), ""),
                         Err(mpsc::TryRecvError::Disconnected) => {

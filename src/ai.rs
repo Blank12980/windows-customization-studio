@@ -5,9 +5,12 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, Read};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::Instant;
 use url::Url;
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 const MAX_ANSWER: u64 = 64 * 1024;
 const AI_CRED_SLOT: &str = "ai-api-key";
@@ -218,19 +221,84 @@ impl Settings {
             {"role":"system","content":"Return only a JSON object with keys include, exclude, and optional rationale (short string). include and exclude must be lists of distinct domains from allowed, with no overlap or parent/subdomain conflicts. Assign at least one domain to include. Do not add other keys or commands."},
             {"role":"user","content":input.to_string()}
         ]))?;
-        let trimmed = output
-            .trim()
-            .strip_prefix("```json")
-            .or_else(|| output.trim().strip_prefix("```"))
-            .unwrap_or(output.trim())
-            .strip_suffix("```")
-            .unwrap_or(output.trim())
-            .trim();
+        let trimmed = strip_json_fence(&output);
         let selection: Selection = serde_json::from_str(trimmed).map_err(|_| {
             io::Error::other("Агент вернул ответ, не соответствующий схеме черновика.")
         })?;
         selection.draft(template, &allowed, clean_scenario)
     }
+
+    /// Generates a validated `zapret2` (`winws2`) or `zapret v1` (`winws`) strategy JSON.
+    pub fn generate_strategy(
+        &self,
+        key: &str,
+        engine: EngineGen,
+        goal: &str,
+        domains_raw: &str,
+        zapret_root: Option<&Path>,
+        diag_summary: Option<&str>,
+    ) -> io::Result<GeneratedStrategy> {
+        let engine = match engine {
+            EngineGen::ZapretV1 => EngineGen::ZapretV1,
+            EngineGen::ZapretV2 | EngineGen::Unknown => EngineGen::ZapretV2,
+        };
+        let clean_goal = goal.trim();
+        let parsed_domains = if domains_raw.trim().is_empty() {
+            Vec::new()
+        } else {
+            domains(domains_raw)?
+        };
+        let effective_goal = if !clean_goal.is_empty() {
+            clean_goal.chars().take(320).collect::<String>()
+        } else if !parsed_domains.is_empty() {
+            "Обход DPI для указанных доменов".to_owned()
+        } else {
+            return Err(io::Error::other(
+                "Опишите цель стратегии (например: YouTube TLS+QUIC, Discord, звонки) или укажите домены.",
+            ));
+        };
+
+        let assets = zapret_root.map(discover_zapret_assets).unwrap_or_default();
+        let mut input = json!({
+            "engine": engine.label(),
+            "goal": effective_goal,
+        });
+        if !parsed_domains.is_empty() {
+            input["domains"] = json!(parsed_domains);
+        }
+        if !assets.is_empty() {
+            input["available_files"] = json!(assets);
+        }
+        if let Some(diag) = diag_summary
+            && !diag.trim().is_empty()
+        {
+            input["diagnostic_summary"] = json!(diag.trim().chars().take(240).collect::<String>());
+        }
+
+        let sys_prompt = strategy_system_prompt(engine);
+        let (_, _, output) = self.complete(
+            key,
+            json!([
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": input.to_string()}
+            ]),
+        )?;
+        let trimmed = strip_json_fence(&output);
+        let raw: RawStrategy = serde_json::from_str(trimmed).map_err(|_| {
+            io::Error::other("Модель вернула ответ, не соответствующий схеме стратегии zapret.")
+        })?;
+        raw.into_validated(engine, zapret_root)
+    }
+}
+
+fn strip_json_fence(output: &str) -> &str {
+    let s = output.trim();
+    let s = s
+        .strip_prefix("```json")
+        .or_else(|| s.strip_prefix("```JSON"))
+        .or_else(|| s.strip_prefix("```"))
+        .unwrap_or(s);
+    s.strip_suffix("```").unwrap_or(s).trim()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -788,6 +856,658 @@ pub(crate) fn rollback_draft() -> io::Result<()> {
     rollback_draft_in(&profiles::data_dir()?)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum StrategyTarget {
+    #[default]
+    Auto,
+    ZapretV2,
+    ZapretV1,
+}
+
+impl StrategyTarget {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Авто (zapret2 / из сборки)",
+            Self::ZapretV2 => "zapret2 (winws2)",
+            Self::ZapretV1 => "zapret v1 (winws)",
+        }
+    }
+
+    pub fn resolve(self, detected: Option<EngineGen>) -> EngineGen {
+        match self {
+            Self::Auto => match detected {
+                Some(EngineGen::ZapretV1) => EngineGen::ZapretV1,
+                _ => EngineGen::ZapretV2,
+            },
+            Self::ZapretV2 => EngineGen::ZapretV2,
+            Self::ZapretV1 => EngineGen::ZapretV1,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StrategyProfile {
+    pub name: String,
+    pub filters: Vec<String>,
+    pub actions: Vec<String>,
+    pub note: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct GeneratedStrategy {
+    pub schema: &'static str,
+    pub engine: EngineGen,
+    pub title: String,
+    pub summary: String,
+    pub global_args: Vec<String>,
+    pub profiles: Vec<StrategyProfile>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DryRunReport {
+    pub ok: bool,
+    pub exit_code: i32,
+    pub output: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawStrategyProfile {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    filters: Vec<String>,
+    #[serde(default)]
+    actions: Vec<String>,
+    #[serde(default)]
+    note: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawStrategy {
+    title: String,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    global_args: Vec<String>,
+    profiles: Vec<RawStrategyProfile>,
+}
+
+const V2_GLOBAL_PREFIXES: &[&str] = &[
+    "--wf-tcp-in=",
+    "--wf-tcp-out=",
+    "--wf-udp-in=",
+    "--wf-udp-out=",
+    "--wf-tcp-empty=",
+    "--wf-l3=",
+    "--wf-iface=",
+    "--wf-filter-lan=",
+    "--wf-priority=",
+    "--wf-raw-part=",
+    "--wf-raw-filter=",
+    "--wf-icmp-in=",
+    "--wf-icmp-out=",
+    "--wf-ipp-in=",
+    "--wf-ipp-out=",
+    "--ctrack-timeouts=",
+    "--ctrack-disable=",
+    "--payload-disable=",
+    "--reasm-disable=",
+    "--ipcache-lifetime=",
+    "--ipcache-hostname=",
+    "--lua-init=",
+    "--blob=",
+    "--lua-gc=",
+    "--comment=",
+    "--ssid-filter=",
+    "--ssid-filter-neg=",
+    "--nlm-filter=",
+    "--nlm-filter-neg=",
+];
+
+const V2_GLOBAL_EXACT: &[&str] = &[
+    "--ipcache-hostname",
+    "--payload-disable",
+    "--reasm-disable",
+    "--ctrack-disable",
+];
+
+const V2_FILTER_PREFIXES: &[&str] = &[
+    "--filter-l3=",
+    "--filter-tcp=",
+    "--filter-udp=",
+    "--filter-icmp=",
+    "--filter-ipp=",
+    "--filter-l7=",
+    "--hostlist=",
+    "--hostlist-domains=",
+    "--hostlist-exclude=",
+    "--hostlist-exclude-domains=",
+    "--hostlist-auto=",
+    "--hostlist-auto-fail-threshold=",
+    "--hostlist-auto-fail-time=",
+    "--hostlist-auto-retrans-threshold=",
+    "--hostlist-auto-retrans-reset=",
+    "--hostlist-auto-retrans-maxseq=",
+    "--hostlist-auto-incoming-maxseq=",
+    "--hostlist-auto-udp-out=",
+    "--hostlist-auto-udp-in=",
+    "--ipset=",
+    "--ipset-ip=",
+    "--ipset-exclude=",
+    "--ipset-exclude-ip=",
+    "--cookie=",
+    "--template=",
+    "--import=",
+    "--name=",
+];
+
+const V2_ACTION_PREFIXES: &[&str] = &["--payload=", "--out-range=", "--in-range=", "--lua-desync="];
+
+const V2_LUA_FUNCS: &[&str] = &[
+    "fake",
+    "multisplit",
+    "multidisorder",
+    "multidisorder_legacy",
+    "fakedsplit",
+    "fakeddisorder",
+    "hostfakesplit",
+    "syndata",
+    "tcpseg",
+    "udplen",
+    "synack_split",
+    "http_hostcase",
+    "http_domcase",
+    "http_methodeol",
+    "http_unixeol",
+    "wsize",
+    "wssize",
+    "rst",
+    "send",
+    "drop",
+    "pktmod",
+    "circular",
+    "condition",
+    "pass",
+    "detect_payload_str",
+];
+
+const V1_GLOBAL_PREFIXES: &[&str] = &["--wf-tcp=", "--wf-udp=", "--wf-l3=", "--wf-raw-part="];
+
+const V1_FILTER_PREFIXES: &[&str] = &[
+    "--filter-tcp=",
+    "--filter-udp=",
+    "--filter-l3=",
+    "--filter-l7=",
+    "--hostlist=",
+    "--hostlist-domains=",
+    "--hostlist-exclude=",
+    "--hostlist-auto=",
+    "--ipset=",
+    "--ipset-exclude=",
+];
+
+const V1_ACTION_PREFIXES: &[&str] = &[
+    "--dpi-desync=",
+    "--dpi-desync-repeats=",
+    "--dpi-desync-fooling=",
+    "--dpi-desync-split-pos=",
+    "--dpi-desync-split-seqovl=",
+    "--dpi-desync-split-seqovl-pattern=",
+    "--dpi-desync-ttl=",
+    "--dpi-desync-autottl=",
+    "--dpi-desync-fake-tls=",
+    "--dpi-desync-fake-tls-mod=",
+    "--dpi-desync-fake-quic=",
+    "--dpi-desync-fake-http=",
+    "--dpi-desync-fake-unknown-udp=",
+    "--dpi-desync-any-protocol=",
+    "--dpi-desync-cutoff=",
+    "--dpi-desync-badseq-increment=",
+];
+
+fn is_safe_rel_path(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 140
+        && !raw.starts_with('/')
+        && !raw.starts_with('\\')
+        && !raw.contains("..")
+        && !raw.contains(':')
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/\\._-".contains(&b))
+}
+
+fn validate_strategy_arg(arg: &str, engine: EngineGen, is_global: bool) -> io::Result<()> {
+    if arg.is_empty()
+        || arg.len() > 240
+        || !arg.starts_with("--")
+        || arg.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(io::Error::other(format!(
+            "Недопустимый формат аргумента стратегии: {arg}"
+        )));
+    }
+    if arg.contains("..")
+        || arg.contains(":\\")
+        || arg.contains(":/")
+        || arg.contains("\\\\")
+        || arg.bytes().any(|b| b"&|;<>^%!$`\"'()".contains(&b))
+    {
+        return Err(io::Error::other(format!(
+            "Аргумент содержит запрещённые символы или путь: {arg}"
+        )));
+    }
+    for blocked in [
+        "--interpreter",
+        "--writable",
+        "--pidfile",
+        "--wf-save",
+        "--debug",
+        "--daemon",
+        "--chdir",
+    ] {
+        if arg == blocked || arg.starts_with(&format!("{blocked}=")) {
+            return Err(io::Error::other(format!(
+                "Аргумент {blocked} запрещён в стратегиях ИИ."
+            )));
+        }
+    }
+
+    match engine {
+        EngineGen::ZapretV2 => {
+            if is_global {
+                if let Some(val) = arg.strip_prefix("--lua-init=") {
+                    let Some(rel) = val.strip_prefix('@') else {
+                        return Err(io::Error::other(
+                            "В --lua-init разрешён только путь вида @lua/file.lua.",
+                        ));
+                    };
+                    let low = rel.to_ascii_lowercase();
+                    if !is_safe_rel_path(rel)
+                        || !(low.ends_with(".lua") || low.ends_with(".lua.gz"))
+                    {
+                        return Err(io::Error::other(format!(
+                            "Небезопасный путь Lua в --lua-init: {rel}"
+                        )));
+                    }
+                    return Ok(());
+                }
+                if let Some(val) = arg.strip_prefix("--blob=") {
+                    let Some((name, spec)) = val.split_once(':') else {
+                        return Err(io::Error::other(format!("Некорректный --blob: {arg}")));
+                    };
+                    if name.is_empty()
+                        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    {
+                        return Err(io::Error::other(format!("Некорректное имя blob: {name}")));
+                    }
+                    if let Some(hex) = spec.strip_prefix("0x") {
+                        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            return Err(io::Error::other(format!("Некорректный hex в {arg}")));
+                        }
+                        return Ok(());
+                    }
+                    let rest = if let Some(after_plus) = spec.strip_prefix('+') {
+                        let Some((_, at_rest)) = after_plus.split_once('@') else {
+                            return Err(io::Error::other(format!("Некорректный --blob: {arg}")));
+                        };
+                        at_rest
+                    } else if let Some(at_rest) = spec.strip_prefix('@') {
+                        at_rest
+                    } else {
+                        return Err(io::Error::other(format!("Некорректный --blob: {arg}")));
+                    };
+                    if !is_safe_rel_path(rest) {
+                        return Err(io::Error::other(format!(
+                            "Небезопасный путь в --blob: {rest}"
+                        )));
+                    }
+                    return Ok(());
+                }
+                if V2_GLOBAL_EXACT.contains(&arg)
+                    || V2_GLOBAL_PREFIXES.iter().any(|p| arg.starts_with(p))
+                {
+                    return Ok(());
+                }
+                Err(io::Error::other(format!(
+                    "Неразрешённый глобальный параметр winws2: {arg}"
+                )))
+            } else {
+                if let Some(spec) = arg.strip_prefix("--lua-desync=") {
+                    let func = spec.split(':').next().unwrap_or("");
+                    if !V2_LUA_FUNCS.contains(&func) {
+                        return Err(io::Error::other(format!(
+                            "Неизвестная или неразрешённая Lua-функция: {func}"
+                        )));
+                    }
+                    return Ok(());
+                }
+                if arg == "--skip"
+                    || V2_FILTER_PREFIXES.iter().any(|p| arg.starts_with(p))
+                    || V2_ACTION_PREFIXES.iter().any(|p| arg.starts_with(p))
+                {
+                    return Ok(());
+                }
+                Err(io::Error::other(format!(
+                    "Неразрешённый параметр профиля winws2: {arg}"
+                )))
+            }
+        }
+        EngineGen::ZapretV1 => {
+            let allowed = if is_global {
+                V1_GLOBAL_PREFIXES.iter().any(|p| arg.starts_with(p))
+            } else {
+                V1_FILTER_PREFIXES.iter().any(|p| arg.starts_with(p))
+                    || V1_ACTION_PREFIXES.iter().any(|p| arg.starts_with(p))
+            };
+            if allowed {
+                Ok(())
+            } else {
+                Err(io::Error::other(format!(
+                    "Неразрешённый параметр winws v1: {arg}"
+                )))
+            }
+        }
+        EngineGen::Unknown => Err(io::Error::other("Движок стратегии не определён.")),
+    }
+}
+
+fn check_referenced_file(arg: &str, root: &Path, warnings: &mut Vec<String>) {
+    let rel = if let Some(val) = arg.strip_prefix("--lua-init=@") {
+        Some(val)
+    } else if let Some(val) = arg.strip_prefix("--blob=") {
+        val.split_once('@').map(|(_, p)| p)
+    } else {
+        [
+            "--hostlist=",
+            "--hostlist-exclude=",
+            "--hostlist-auto=",
+            "--ipset=",
+            "--ipset-exclude=",
+            "--dpi-desync-fake-tls=",
+            "--dpi-desync-fake-quic=",
+            "--dpi-desync-fake-http=",
+            "--dpi-desync-fake-unknown-udp=",
+            "--dpi-desync-split-seqovl-pattern=",
+        ]
+        .iter()
+        .find_map(|p| arg.strip_prefix(p))
+    };
+    if let Some(rel) = rel
+        && is_safe_rel_path(rel)
+    {
+        let joined = root.join(rel);
+        let gz = root.join(format!("{rel}.gz"));
+        if !(joined.is_file() || (arg.starts_with("--lua-init=@") && gz.is_file())) {
+            let msg = format!("Локальный файл не найден: {rel}");
+            if !warnings.contains(&msg) {
+                warnings.push(msg);
+            }
+        }
+    }
+}
+
+impl RawStrategy {
+    fn into_validated(
+        self,
+        engine: EngineGen,
+        zapret_root: Option<&Path>,
+    ) -> io::Result<GeneratedStrategy> {
+        let title = self.title.trim();
+        if title.is_empty() || title.len() > 140 {
+            return Err(io::Error::other(
+                "Модель не указала корректное название стратегии.",
+            ));
+        }
+        if self.global_args.len() > 16 {
+            return Err(io::Error::other("Слишком много глобальных параметров."));
+        }
+        if self.profiles.is_empty() || self.profiles.len() > 8 {
+            return Err(io::Error::other(
+                "Стратегия должна содержать от 1 до 8 профилей.",
+            ));
+        }
+
+        let mut warnings = Vec::new();
+        let mut global_args = Vec::with_capacity(self.global_args.len());
+        for raw in self.global_args {
+            let arg = raw.trim().to_owned();
+            validate_strategy_arg(&arg, engine, true)?;
+            if let Some(root) = zapret_root {
+                check_referenced_file(&arg, root, &mut warnings);
+            }
+            global_args.push(arg);
+        }
+
+        let mut profiles = Vec::with_capacity(self.profiles.len());
+        for (idx, p) in self.profiles.into_iter().enumerate() {
+            if p.filters.len() > 12 || p.actions.len() > 12 || p.actions.is_empty() {
+                return Err(io::Error::other(format!(
+                    "Профиль #{} должен содержать хотя бы одно действие и не более 12 фильтров/действий.",
+                    idx + 1
+                )));
+            }
+            let mut filters = Vec::with_capacity(p.filters.len());
+            for raw in p.filters {
+                let arg = raw.trim().to_owned();
+                validate_strategy_arg(&arg, engine, false)?;
+                if let Some(root) = zapret_root {
+                    check_referenced_file(&arg, root, &mut warnings);
+                }
+                filters.push(arg);
+            }
+            let mut actions = Vec::with_capacity(p.actions.len());
+            for raw in p.actions {
+                let arg = raw.trim().to_owned();
+                validate_strategy_arg(&arg, engine, false)?;
+                if let Some(root) = zapret_root {
+                    check_referenced_file(&arg, root, &mut warnings);
+                }
+                actions.push(arg);
+            }
+            let name = if p.name.trim().is_empty() {
+                format!("Профиль {}", idx + 1)
+            } else {
+                p.name.trim().chars().take(60).collect()
+            };
+            profiles.push(StrategyProfile {
+                name,
+                filters,
+                actions,
+                note: p.note.trim().chars().take(180).collect(),
+            });
+        }
+
+        Ok(GeneratedStrategy {
+            schema: "takt.zapret.strategy.v1",
+            engine,
+            title: title.chars().take(140).collect(),
+            summary: self.summary.trim().chars().take(280).collect(),
+            global_args,
+            profiles,
+            warnings,
+        })
+    }
+}
+
+impl GeneratedStrategy {
+    pub fn to_args(&self) -> Vec<String> {
+        let mut args = self.global_args.clone();
+        for (idx, profile) in self.profiles.iter().enumerate() {
+            if idx > 0 {
+                args.push("--new".into());
+            }
+            args.extend(profile.filters.iter().cloned());
+            args.extend(profile.actions.iter().cloned());
+        }
+        args
+    }
+
+    pub fn to_command_line(&self) -> String {
+        let bin = match self.engine {
+            EngineGen::ZapretV1 => "winws.exe",
+            EngineGen::ZapretV2 | EngineGen::Unknown => "winws2.exe",
+        };
+        let mut parts = vec![bin.to_owned()];
+        parts.extend(self.to_args());
+        parts.join(" ")
+    }
+
+    pub fn to_bat(&self) -> String {
+        let (exe_rel1, exe_rel2, exe_rel3) = match self.engine {
+            EngineGen::ZapretV1 => (r"bin\winws.exe", r"zapret-winws\winws.exe", "winws.exe"),
+            EngineGen::ZapretV2 | EngineGen::Unknown => {
+                (r"bin\winws2.exe", r"zapret-winws\winws2.exe", "winws2.exe")
+            }
+        };
+        let mut lines = vec![
+            "@echo off".to_owned(),
+            "chcp 65001 >nul".to_owned(),
+            "cd /d \"%~dp0\"".to_owned(),
+            format!(
+                "rem Takt AI Strategy: {}",
+                self.title.replace(['\r', '\n'], " ")
+            ),
+            format!("set \"EXE={exe_rel1}\""),
+            format!("if not exist \"%EXE%\" set \"EXE={exe_rel2}\""),
+            format!("if not exist \"%EXE%\" set \"EXE={exe_rel3}\""),
+        ];
+        let mut cmd = String::from("\"%EXE%\"");
+        for arg in &self.global_args {
+            cmd.push(' ');
+            cmd.push_str(arg);
+        }
+        for (idx, p) in self.profiles.iter().enumerate() {
+            if idx > 0 {
+                cmd.push_str(" ^\r\n --new");
+            }
+            for f in &p.filters {
+                cmd.push(' ');
+                cmd.push_str(f);
+            }
+            for a in &p.actions {
+                cmd.push(' ');
+                cmd.push_str(a);
+            }
+        }
+        lines.push(cmd);
+        lines.join("\r\n") + "\r\n"
+    }
+
+    pub fn save_bat(&self, path: &Path) -> io::Result<()> {
+        profiles::write_atomic(path, self.to_bat().as_bytes())
+    }
+}
+
+pub(crate) fn find_winws_exe(root: &Path, engine: EngineGen) -> Option<PathBuf> {
+    let candidates: &[&str] = match engine {
+        EngineGen::ZapretV1 => &[r"bin\winws.exe", r"zapret-winws\winws.exe", "winws.exe"],
+        EngineGen::ZapretV2 | EngineGen::Unknown => {
+            &[r"bin\winws2.exe", r"zapret-winws\winws2.exe", "winws2.exe"]
+        }
+    };
+    candidates
+        .iter()
+        .map(|rel| root.join(rel))
+        .find(|p| p.is_file())
+}
+
+pub(crate) fn discover_zapret_assets(root: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    for sub in ["lua", r"files\fake", "files", "lists", "bin"] {
+        let dir = root.join(sub);
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && let Some(ext) = path.extension().and_then(|e| e.to_str())
+                && matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "lua" | "gz" | "bin" | "txt"
+                )
+                && let Ok(rel) = path.strip_prefix(root)
+            {
+                let norm = rel.to_string_lossy().replace('\\', "/");
+                if !found.contains(&norm) {
+                    found.push(norm);
+                }
+                if found.len() >= 40 {
+                    return found;
+                }
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+pub(crate) fn dry_run_strategy(
+    strategy: &GeneratedStrategy,
+    zapret_root: &Path,
+) -> io::Result<DryRunReport> {
+    let exe = find_winws_exe(zapret_root, strategy.engine).ok_or_else(|| {
+        io::Error::other(format!(
+            "Исполняемый файл {} не найден в {}.",
+            if strategy.engine == EngineGen::ZapretV1 {
+                "winws.exe"
+            } else {
+                "winws2.exe"
+            },
+            zapret_root.display()
+        ))
+    })?;
+    let out = Command::new(&exe)
+        .arg("--dry-run")
+        .args(strategy.to_args())
+        .current_dir(zapret_root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()?;
+    let code = out.status.code().unwrap_or(-1);
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let err = String::from_utf8_lossy(&out.stderr);
+    if !err.trim().is_empty() {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(err.trim());
+    }
+    let summary = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(4)
+        .collect::<Vec<_>>()
+        .join(" · ");
+    Ok(DryRunReport {
+        ok: out.status.success(),
+        exit_code: code,
+        output: if summary.is_empty() {
+            format!("Код выхода: {code}")
+        } else {
+            summary.chars().take(260).collect()
+        },
+    })
+}
+
+fn strategy_system_prompt(engine: EngineGen) -> &'static str {
+    match engine {
+        EngineGen::ZapretV1 => {
+            "Return ONLY valid JSON matching {\"title\":string,\"summary\":string,\"global_args\":string[],\"profiles\":[{\"name\":string,\"filters\":string[],\"actions\":string[],\"note\":string}]}. Target engine: zapret v1 (winws.exe). Allowed global_args: --wf-tcp=, --wf-udp=, --wf-l3=, --wf-raw-part=. Allowed filters: --filter-tcp=, --filter-udp=, --filter-l3=, --filter-l7=, --hostlist=, --hostlist-domains=, --hostlist-exclude=, --hostlist-auto=, --ipset=, --ipset-exclude=. Allowed actions: --dpi-desync=, --dpi-desync-repeats=, --dpi-desync-fooling=, --dpi-desync-split-pos=, --dpi-desync-split-seqovl=, --dpi-desync-split-seqovl-pattern=, --dpi-desync-ttl=, --dpi-desync-autottl=, --dpi-desync-fake-tls=, --dpi-desync-fake-tls-mod=, --dpi-desync-fake-quic=. Each item must be a single CLI token starting with -- with NO spaces or shell characters. Use available_files when referencing files, or --hostlist-domains= when no lists exist."
+        }
+        EngineGen::ZapretV2 | EngineGen::Unknown => {
+            "Return ONLY valid JSON matching {\"title\":string,\"summary\":string,\"global_args\":string[],\"profiles\":[{\"name\":string,\"filters\":string[],\"actions\":string[],\"note\":string}]}. Target engine: bol-van/zapret2 (winws2.exe, Lua desync). Reference options from docs/manual.md: global_args (--wf-tcp-out=80,443, --wf-udp-out=443, --wf-tcp-empty=0, --wf-l3=ipv4,ipv6, --lua-init=@lua/zapret-lib.lua, --lua-init=@lua/zapret-antidpi.lua, --blob=name:@file or --blob=name:0xHEX, --ctrack-timeouts=, --ipcache-hostname=1); per-profile filters (--filter-tcp=, --filter-udp=, --filter-l3=, --filter-l7=http,tls|quic|discord|stun, --hostlist=, --hostlist-domains=, --hostlist-exclude=, --ipset=, --name=); per-profile actions (--payload=tls_client_hello|http_req|quic_initial|known|all, --out-range=-d10, --in-range=..., --lua-desync=<fn>:k=v where <fn> is one of fake, multisplit, multidisorder, fakedsplit, fakeddisorder, hostfakesplit, syndata, tcpseg, udplen, http_hostcase, http_domcase, send, drop, circular, condition and standard fooling params include ip_ttl=, ip_autottl=, tcp_md5, tcp_seq=, tcp_ack=, tcp_ts_up, ip6_hopbyhop; markers like pos=2,midsld, host, endhost, sniext+1). Separate profiles implicitly (do not emit --new). Each array item MUST be one CLI flag starting with -- with NO whitespace, NO inline Lua code, and NO shell metacharacters. Use files from available_files when referencing @files, or --hostlist-domains= / 0xHEX blobs."
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -928,5 +1648,113 @@ mod tests {
             "old.org\n"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn zapret2_strategy_validates_renders_bat_and_blocks_unsafe_flags() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = server.local_addr().unwrap();
+        let thread = std::thread::spawn(move || {
+            let (mut socket, _) = server.accept().unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = socket.read(&mut buf).unwrap();
+                assert!(n != 0);
+                req.extend_from_slice(&buf[..n]);
+                if String::from_utf8_lossy(&req).contains("\"stream\":false}") {
+                    break;
+                }
+            }
+            let req_text = String::from_utf8_lossy(&req);
+            assert!(req_text.contains("winws2.exe"));
+            assert!(req_text.contains("--lua-desync"));
+            let payload = serde_json::json!({
+                "title": "YouTube TLS + QUIC (zapret2)",
+                "summary": "multisplit + fake QUIC для winws2",
+                "global_args": [
+                    "--wf-tcp-out=443",
+                    "--wf-udp-out=443",
+                    "--lua-init=@lua/zapret-lib.lua",
+                    "--lua-init=@lua/zapret-antidpi.lua"
+                ],
+                "profiles": [
+                    {
+                        "name": "TLS YouTube",
+                        "filters": ["--filter-tcp=443", "--filter-l7=tls", "--hostlist-domains=youtube.com,googlevideo.com"],
+                        "actions": ["--payload=tls_client_hello", "--out-range=-d10", "--lua-desync=multisplit:pos=2,midsld"],
+                        "note": "Режет ClientHello по midsld"
+                    },
+                    {
+                        "name": "QUIC",
+                        "filters": ["--filter-udp=443", "--filter-l7=quic"],
+                        "actions": ["--payload=quic_initial", "--lua-desync=fake:blob=fake_default_quic:repeats=4"],
+                        "note": "Фейковые QUIC Initial"
+                    }
+                ]
+            });
+            let body = serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "content": format!("```json\n{}\n```", payload)
+                    }
+                }]
+            })
+            .to_string();
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+
+        let root = std::env::temp_dir().join(format!("takt-z2-{}", std::process::id()));
+        let _ = fs::create_dir_all(root.join("lua"));
+        fs::write(root.join("lua").join("zapret-lib.lua"), "-- ok").unwrap();
+        fs::write(root.join("lua").join("zapret-antidpi.lua"), "-- ok").unwrap();
+
+        let connection = Settings {
+            base_url: format!("http://{address}/v1"),
+            model_id: "test-model".into(),
+            use_windows_vault: false,
+        };
+        let strat = connection
+            .generate_strategy(
+                "key",
+                EngineGen::ZapretV2,
+                "YouTube TLS + QUIC",
+                "youtube.com",
+                Some(&root),
+                None,
+            )
+            .unwrap();
+        assert_eq!(strat.engine, EngineGen::ZapretV2);
+        assert_eq!(strat.profiles.len(), 2);
+        assert!(strat.warnings.is_empty());
+        assert!(strat.to_args().contains(&"--new".to_owned()));
+        let bat = strat.to_bat();
+        assert!(bat.contains("winws2.exe"));
+        assert!(bat.contains("--lua-desync=multisplit:pos=2,midsld"));
+
+        // Отклоняем инъекции и опасные опции
+        assert!(
+            validate_strategy_arg("--lua-init=os.execute('calc')", EngineGen::ZapretV2, true)
+                .is_err()
+        );
+        assert!(validate_strategy_arg("--interpreter", EngineGen::ZapretV2, true).is_err());
+        assert!(
+            validate_strategy_arg("--filter-tcp=443&calc", EngineGen::ZapretV2, false).is_err()
+        );
+        assert!(
+            validate_strategy_arg("--lua-desync=evil_func:x=1", EngineGen::ZapretV2, false)
+                .is_err()
+        );
+        assert!(
+            validate_strategy_arg("--hostlist=..\\secret.txt", EngineGen::ZapretV2, false).is_err()
+        );
+
+        let _ = fs::remove_dir_all(&root);
+        thread.join().unwrap();
     }
 }

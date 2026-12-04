@@ -67,6 +67,7 @@ pub(super) mod icon {
     pub const COLOR: char = '\u{E790}';
     pub const HISTORY: char = '\u{E81C}';
     pub const SAVE: char = '\u{E74E}';
+    pub const COPY: char = '\u{E8C8}';
     pub const GAME: char = '\u{E7FC}';
     pub const BACKGROUND: char = '\u{E91B}';
     pub const WIN_MIN: char = '\u{E921}';

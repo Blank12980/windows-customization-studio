@@ -961,6 +961,90 @@ impl App {
         } else {
             ui.status(icon::INFO, "Сканируем службы и сборки DPI…", t.text2);
         }
+        ui.group("ИИ-генератор стратегий zapret2 (winws2)");
+        {
+            let form = self.form_begin(ui);
+            let resolved = self.resolved_strategy_engine();
+            let exe_ready = self.zapret_root_cached(resolved).is_some();
+            self.status_line(
+                ui,
+                &format!(
+                    "Целевой движок: {} · локальный бинарник: {}",
+                    resolved.label(),
+                    if exe_ready {
+                        "найден (доступен --dry-run)"
+                    } else {
+                        "не найден (будет сформирован CLI и .bat)"
+                    }
+                ),
+                t.text,
+            );
+            self.caption_line(
+                ui,
+                "ИИ формирует проверенный набор опций winws2 (--wf-*, --filter-l7, --payload, --lua-desync) по справочнику bol-van/zapret2 без произвольных команд.",
+            );
+            self.form_field(
+                ui,
+                "Цель стратегии (сервисы и симптомы)",
+                Field::StrategyGoal,
+            );
+            self.form_buttons(
+                ui,
+                &[
+                    self.act(Action::StrategyEngine, Some(icon::TUNE), Btn::Standard),
+                    self.act(Action::GenerateStrategy, Some(icon::AI), Btn::Accent),
+                    self.act(Action::CopyStrategy, Some(icon::COPY), Btn::Standard),
+                    self.act(Action::SaveStrategyBat, Some(icon::SAVE), Btn::Standard),
+                    self.act(Action::DryRunStrategy, Some(icon::PLAY), Btn::Standard),
+                ],
+            );
+            if self.tools.ai_job.is_some() && self.tools.generated_strategy.is_none() {
+                ui.progress(ui.x, ui.y + 4.0, ui.w, None);
+                ui.y += 14.0;
+            }
+            if let Some(strat) = &self.tools.generated_strategy {
+                self.status_line(
+                    ui,
+                    &format!("{} · {}", strat.title, strat.engine.label()),
+                    t.text,
+                );
+                if !strat.summary.is_empty() {
+                    self.caption_line(ui, &strat.summary);
+                }
+                if !strat.global_args.is_empty() {
+                    self.caption_line(
+                        ui,
+                        &format!("Глобальные параметры: {}", strat.global_args.join(" ")),
+                    );
+                }
+                for (idx, prof) in strat.profiles.iter().enumerate() {
+                    let mut line = format!("Профиль {}: {}", idx + 1, prof.name);
+                    if !prof.filters.is_empty() {
+                        line.push_str(&format!(" · фильтры: {}", prof.filters.join(" ")));
+                    }
+                    line.push_str(&format!(" · действия: {}", prof.actions.join(" ")));
+                    if !prof.note.is_empty() {
+                        line.push_str(&format!(" ({})", prof.note));
+                    }
+                    self.caption_line(ui, &line);
+                }
+                for warn in &strat.warnings {
+                    self.status_line(ui, &format!("Внимание: {warn}"), t.warn.0);
+                }
+                if let Some(dr) = &self.tools.strategy_dry_run {
+                    self.status_line(
+                        ui,
+                        &format!(
+                            "--dry-run ({}): {}",
+                            if dr.ok { "успех" } else { "ошибка" },
+                            dr.output
+                        ),
+                        if dr.ok { t.ok.0 } else { t.err.0 },
+                    );
+                }
+            }
+            self.form_end(ui, form);
+        }
         ui.group("ИИ-редактор черновика zapret");
         ui.space(4.0);
         let has_release = !self.tools.get(Field::Release).is_empty();

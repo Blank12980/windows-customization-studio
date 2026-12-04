@@ -137,6 +137,8 @@ enum Action {
     VisualSettings,
     RestrainedPreset,
     Scan,
+    StorageCopyPrompt,
+    StorageSavePrompt,
     Cleanup,
     StorageSense,
     StartupSettings,
@@ -256,6 +258,11 @@ enum Action {
     StrategyDiagConsent,
     ApplyDraft,
     RollbackDraft,
+    StrategyEngine,
+    GenerateStrategy,
+    CopyStrategy,
+    SaveStrategyBat,
+    DryRunStrategy,
     ExplorerReset,
     ExplorerPreset,
     TaskbarReset,
@@ -288,6 +295,8 @@ impl Action {
             VisualSettings => "Цвета и прозрачность ↗",
             RestrainedPreset => "Сдержанный интерфейс",
             Scan => "Сканировать",
+            StorageCopyPrompt => "Скопировать промпт",
+            StorageSavePrompt => "Сохранить в .txt…",
             Cleanup => "Рекомендации Windows ↗",
             StorageSense => "Контроль памяти ↗",
             StartupSettings => "Параметры автозагрузки ↗",
@@ -407,6 +416,11 @@ impl Action {
             StrategyDiagConsent => "Сводка сети: нет",
             ApplyDraft => "Применить профиль",
             RollbackDraft => "Откатить",
+            StrategyEngine => "Движок ИИ ▾",
+            GenerateStrategy => "Создать стратегию ИИ",
+            CopyStrategy => "Копировать",
+            SaveStrategyBat => "Сохранить .bat…",
+            DryRunStrategy => "Проверить --dry-run",
             ExplorerReset => "Вернуть как было",
             ExplorerPreset => "Пресет ▾",
             TaskbarReset => "Сбросить эффекты",
@@ -946,11 +960,22 @@ impl App {
             SqmCheck | SqmApply => self.tools.sqm_job.is_none(),
             SqmRollback => self.tools.sqm_job.is_none() && diag::has_sqm_rollback(),
             TcpEcnUndo => diag::has_tcp_rollback(),
-            AiCheck | AiSave | PickTemplate | DetectZapret => self.tools.ai_job.is_none(),
+            AiCheck | AiSave | PickTemplate | DetectZapret | GenerateStrategy => {
+                self.tools.ai_job.is_none()
+            }
             SuggestDraft => self.tools.ai_job.is_none() && self.tools.template.is_some(),
             ExportDraft => self.tools.draft.is_some(),
             ApplyDraft => self.tools.draft.is_some() && self.tools.template.is_some(),
             RollbackDraft => crate::ai::can_rollback_draft(),
+            CopyStrategy | SaveStrategyBat => self.tools.generated_strategy.is_some(),
+            DryRunStrategy => {
+                self.tools.ai_job.is_none()
+                    && self
+                        .tools
+                        .generated_strategy
+                        .as_ref()
+                        .is_some_and(|s| self.zapret_root_cached(s.engine).is_some())
+            }
             DnsReview => self.tools.dns_job.is_none(),
             DnsApply => {
                 self.tools.dns_job.is_none()
@@ -1055,6 +1080,7 @@ impl App {
                     "Сводка сети: нет".into()
                 }
             }
+            Action::StrategyEngine => format!("Движок: {} ▾", self.tools.strategy_target.label()),
             Action::Download if self.catalogue_entry().release().is_some() => {
                 "Скачать релиз".into()
             }
@@ -1912,12 +1938,13 @@ impl App {
                 | BenchBefore | BenchAfter | ConfigureChannel | SqmCheck | SqmApply
                 | SqmRollback | TcpEcnToggle | TcpEcnUndo | AiSave | AiCheck | AiVaultToggle
                 | AiImport | AiExport | DetectZapret | PickTemplate | SuggestDraft
-                | ExportDraft | StrategyDiagConsent | ApplyDraft | RollbackDraft | DnsReview
-                | DnsApply | DnsRemove | DnsAuditBtn | DnsBrowserSys | ProxyBrowser
-                | ProxySocksDns | ProxyAuth | ProxyProcesses | ProxyLaunch | ProxyImport
-                | ProxyExport | KsToggleGuard | KsPause | KsUnpause | KsSelfTest | KsSaveVpn
-                | KsClearVpn | KsAutoFreeze | KsSoundAlerts | KsShowExternalIp | KsFreezeNow
-                | KsResumeNow | KsResetStats => {
+                | ExportDraft | StrategyDiagConsent | ApplyDraft | RollbackDraft
+                | StrategyEngine | GenerateStrategy | CopyStrategy | SaveStrategyBat
+                | DryRunStrategy | DnsReview | DnsApply | DnsRemove | DnsAuditBtn
+                | DnsBrowserSys | ProxyBrowser | ProxySocksDns | ProxyAuth | ProxyProcesses
+                | ProxyLaunch | ProxyImport | ProxyExport | KsToggleGuard | KsPause | KsUnpause
+                | KsSelfTest | KsSaveVpn | KsClearVpn | KsAutoFreeze | KsSoundAlerts
+                | KsShowExternalIp | KsFreezeNow | KsResumeNow | KsResetStats => {
                     if let Err(error) = self.command_tools(action) {
                         self.report(Err(error), "");
                     }
@@ -1967,6 +1994,27 @@ impl App {
                     ));
                 }
                 Scan => self.start_scan(),
+                StorageCopyPrompt => {
+                    chrome::set_clipboard(system::AGENT_CLEANUP_PROMPT);
+                    self.feedback = Some((
+                        false,
+                        "Промпт для ИИ-агента скопирован в буфер обмена.".into(),
+                    ));
+                }
+                StorageSavePrompt => match profiles::pick_prompt_txt(self.hwnd) {
+                    Ok(Some(path)) => {
+                        match profiles::write_atomic(&path, system::AGENT_CLEANUP_PROMPT.as_bytes())
+                        {
+                            Ok(()) => {
+                                self.feedback =
+                                    Some((false, format!("Промпт сохранён: {}", path.display())));
+                            }
+                            Err(error) => self.feedback = Some((true, error.to_string())),
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => self.feedback = Some((true, error.to_string())),
+                },
                 Cleanup => self.link("ms-settings:storagerecommendations"),
                 StorageSense => self.link("ms-settings:storagepolicies"),
                 StartupSettings => self.link("ms-settings:startupapps"),

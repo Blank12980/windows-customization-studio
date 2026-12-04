@@ -3,7 +3,7 @@
 //! быстрая конвертация и добавление команды в контекстное меню Windows.
 
 use super::svc;
-use crate::killswitch::procs::RawProc;
+use crate::killswitch::procs::{RawProc, is_pe_console_subsystem};
 use crate::{menu, profiles};
 use std::collections::HashMap;
 use std::env;
@@ -28,27 +28,67 @@ impl FileeSnapshot {
     }
 }
 
-fn find_cli_in_path() -> Option<PathBuf> {
-    let out = Command::new("where.exe")
-        .arg("filee")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    if !out.status.success() {
+/// Проверяет, что бинарник является консольным `.exe` (подсистема PE CUI), чтобы
+/// регистронезависимая NTFS не запустила GUI `Filee.exe` вместо CLI.
+pub(crate) fn is_safe_cli_binary(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+        && is_pe_console_subsystem(path)
+}
+
+fn resolve_cli_from_wrapper(path: &Path) -> Option<PathBuf> {
+    let ext = path.extension().and_then(|e| e.to_str())?;
+    if !ext.eq_ignore_ascii_case("cmd") && !ext.eq_ignore_ascii_case("bat") {
         return None;
     }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
+    let dir = path.parent()?;
+    [
+        dir.join("filee-cli.exe"),
+        dir.parent()
+            .map_or_else(|| dir.join("filee-cli.exe"), |p| p.join("filee-cli.exe")),
+    ]
+    .into_iter()
+    .find(|candidate| is_safe_cli_binary(candidate))
+}
+
+fn find_cli_in_path() -> Option<PathBuf> {
+    for query in ["filee-cli", "filee"] {
+        let Ok(out) = Command::new("where.exe")
+            .arg(query)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        for line in String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+        {
+            let p = PathBuf::from(line);
+            if is_safe_cli_binary(&p) {
+                return Some(p);
+            }
+            if let Some(resolved) = resolve_cli_from_wrapper(&p) {
+                return Some(resolved);
+            }
+        }
+    }
+    None
 }
 
 fn query_cli_version(cli: &Path) -> Option<String> {
+    if !is_safe_cli_binary(cli) {
+        return None;
+    }
     let out = Command::new(cli)
         .arg("version")
         .stdin(Stdio::null())
@@ -67,31 +107,65 @@ fn query_cli_version(cli: &Path) -> Option<String> {
         .map(|l| l.chars().take(60).collect())
 }
 
-pub(crate) fn collect_snapshot(procs: &HashMap<u32, RawProc>) -> FileeSnapshot {
-    let mut gui_exe = None;
-    let mut cli_exe = None;
-
-    let mut candidate_dirs = Vec::new();
+fn candidate_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
     if let Some(local) = env::var_os("LOCALAPPDATA") {
         let local = PathBuf::from(local);
-        candidate_dirs.push(local.join("Programs").join("Filee"));
-        candidate_dirs.push(local.join("Filee"));
+        dirs.push(local.join("Programs").join("Filee"));
+        dirs.push(local.join("Filee"));
     }
     if let Some(pf) = env::var_os("ProgramFiles") {
-        candidate_dirs.push(PathBuf::from(pf).join("Filee"));
+        dirs.push(PathBuf::from(pf).join("Filee"));
     }
     if let Ok(data) = profiles::data_dir() {
         let port = data.join("portable").join("filee");
         if let Ok(entries) = fs::read_dir(&port) {
             for e in entries.flatten() {
                 if e.path().is_dir() {
-                    candidate_dirs.push(e.path());
+                    dirs.push(e.path());
                 }
             }
         }
     }
+    dirs
+}
 
-    for dir in candidate_dirs {
+fn find_cli_in_dir(dir: &Path, gui_exe: Option<&Path>) -> Option<PathBuf> {
+    for rel in [
+        dir.join("filee-cli.exe"),
+        dir.join("cli").join("filee-cli.exe"),
+        dir.join("cli").join("filee.exe"),
+    ] {
+        let same_as_gui = gui_exe.is_some_and(|g| {
+            g.to_string_lossy()
+                .eq_ignore_ascii_case(&rel.to_string_lossy())
+        });
+        if !same_as_gui && is_safe_cli_binary(&rel) {
+            return Some(rel);
+        }
+    }
+    None
+}
+
+pub(crate) fn probe_cli_version() -> Option<String> {
+    if let Some(cli) = find_cli_in_path() {
+        return query_cli_version(&cli);
+    }
+    for dir in candidate_dirs() {
+        let gui = dir.join("Filee.exe");
+        let gui_ref = gui.is_file().then_some(gui.as_path());
+        if let Some(cli) = find_cli_in_dir(&dir, gui_ref) {
+            return query_cli_version(&cli);
+        }
+    }
+    None
+}
+
+pub(crate) fn collect_snapshot(procs: &HashMap<u32, RawProc>) -> FileeSnapshot {
+    let mut gui_exe = None;
+    let mut cli_exe = None;
+
+    for dir in candidate_dirs() {
         if gui_exe.is_none() {
             let p = dir.join("Filee.exe");
             if p.is_file() {
@@ -99,17 +173,7 @@ pub(crate) fn collect_snapshot(procs: &HashMap<u32, RawProc>) -> FileeSnapshot {
             }
         }
         if cli_exe.is_none() {
-            for rel in [
-                dir.join("filee.exe"),
-                dir.join("filee-cli.exe"),
-                dir.join("cli").join("filee.exe"),
-                dir.join("cli").join("filee-cli.exe"),
-            ] {
-                if rel.is_file() {
-                    cli_exe = Some(rel);
-                    break;
-                }
-            }
+            cli_exe = find_cli_in_dir(&dir, gui_exe.as_deref());
         }
     }
 
@@ -187,6 +251,7 @@ pub(crate) fn query_formats(cli: Option<&Path>, source_ext: &str) -> Vec<String>
         return vec!["pdf".into(), "png".into(), "jpg".into()];
     };
     if let Some(cli_bin) = cli
+        && is_safe_cli_binary(cli_bin)
         && let Ok(out) = Command::new(cli_bin)
             .args(["formats", &clean])
             .stdin(Stdio::null())
@@ -202,6 +267,12 @@ pub(crate) fn query_formats(cli: Option<&Path>, source_ext: &str) -> Vec<String>
 }
 
 pub(crate) fn convert_file(cli: &Path, input: &Path, target_ext: &str) -> io::Result<String> {
+    if !is_safe_cli_binary(cli) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Указанный файл Filee не является консольным CLI.",
+        ));
+    }
     if !input.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -272,5 +343,25 @@ mod tests {
         let parsed =
             parse_formats_output("Supported formats for heic: jpg, png, webp, avif", "heic");
         assert_eq!(parsed, vec!["jpg", "png", "webp", "avif"]);
+    }
+
+    #[test]
+    fn rejects_non_console_and_gui_named_binaries_as_cli() {
+        let dir = env::temp_dir().join(format!("takt-filee-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let gui_named = dir.join("Filee.exe");
+        let _ = fs::write(&gui_named, b"not-a-pe");
+        assert!(!is_safe_cli_binary(&gui_named));
+        assert!(find_cli_in_dir(&dir, Some(&gui_named)).is_none());
+
+        // В C:\Windows\System32\notepad.exe подсистема GUI (2), а раннер тестов — CUI (3).
+        let notepad = Path::new(r"C:\Windows\System32\notepad.exe");
+        if notepad.is_file() {
+            assert!(!is_safe_cli_binary(notepad));
+        }
+        if let Ok(exe) = env::current_exe() {
+            assert!(is_safe_cli_binary(&exe));
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

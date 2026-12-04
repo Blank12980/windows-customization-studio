@@ -1067,6 +1067,37 @@ impl App {
             ui.progress(ui.x + 8.0, ui.y + 2.0, ui.w - 16.0, None);
             ui.y += 12.0;
         }
+        ui.group("Очистка через ИИ-агент (харнесс)");
+        let form = self.form_begin(ui);
+        self.status_line(
+            ui,
+            "Классические программы очистки часто уступают ИИ-агентам и харнессам",
+            t.text,
+        );
+        let note_h = ui.para(
+            ui.x,
+            ui.y,
+            ui.w,
+            "Утилиты очистки действуют по жёстким шаблонам и плохо различают проекты, кэши разработки, Docker, виртуальные среды и модели ИИ. Вместо слепой автоочистки Такт предлагает двухэтапный промпт для ИИ-агента (Claude Code, Codex, Antigravity, Cursor и др.): на первом этапе агент только читает диски и строит автономный report.html + manifest.json с массовым выбором и оценкой последствий, и только после вашего подтверждения удаляет выбранное.",
+            Font::CAPTION,
+            t.text2,
+        );
+        ui.y += note_h + 8.0;
+        self.caption_line(
+            ui,
+            &format!(
+                "Готовый промпт ({} символов): анализ дисков, отчёт HTML без сети и компактный второй этап с проверкой SHA-256.",
+                system::AGENT_CLEANUP_PROMPT.chars().count()
+            ),
+        );
+        self.form_buttons(
+            ui,
+            &[
+                self.act(Action::StorageCopyPrompt, Some(icon::COPY), Btn::Accent),
+                self.act(Action::StorageSavePrompt, Some(icon::SAVE), Btn::Standard),
+            ],
+        );
+        self.form_end(ui, form);
         ui.group("Очистка в Windows");
         ui.setting(
             Setting::new(

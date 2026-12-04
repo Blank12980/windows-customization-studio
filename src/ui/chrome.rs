@@ -87,7 +87,7 @@ pub(super) fn info(page: Page) -> PageInfo {
         ),
         Storage => p(
             "Хранилище",
-            "Свободное место и оценка объёма старых временных файлов. Сканирование только читает папку.",
+            "Свободное место, временные файлы и промпт для безопасной двухэтапной очистки ПК через ИИ-агент.",
             icon::DRIVE,
             Some(SecSystem),
         ),
@@ -222,6 +222,7 @@ const INDEX: &[(&str, Page)] = &[
     ("Прозрачность эффектов Windows", Page::Tuning),
     ("Сдержанный интерфейс", Page::Tuning),
     ("Временные файлы", Page::Storage),
+    ("Промпт для ИИ-агента по очистке ПК", Page::Storage),
     ("Свободное место на диске", Page::Storage),
     ("Записи автозагрузки", Page::Startup),
     ("Прозрачные окна Проводника", Page::ExplorerFx),
@@ -268,6 +269,7 @@ const INDEX: &[(&str, Page)] = &[
     ("Ключ API", Page::Ai),
     ("Проверить модель ИИ", Page::Ai),
     ("Шаблон zapret", Page::Strategy),
+    ("Создать стратегию zapret2 через ИИ", Page::Strategy),
     ("Служба zapret и GoodbyeDPI", Page::Strategy),
     ("zapret2 winws2", Page::Strategy),
     ("tg-ws-proxy и Telegram", Page::Proxy),
@@ -1168,6 +1170,7 @@ impl App {
             Field::BenchUrl => Some(Action::BenchBefore),
             Field::DnsName | Field::DnsServer => Some(Action::DnsReview),
             Field::Base | Field::Model | Field::Key => Some(Action::AiSave),
+            Field::StrategyGoal => Some(Action::GenerateStrategy),
             Field::KsVpnEndpoint => Some(Action::KsSaveVpn),
             Field::DpiListItem => Some(Action::DpiAddInclude),
             Field::TgProxyHost | Field::TgProxyPort | Field::TgProxySecret => {
@@ -1408,7 +1411,7 @@ fn clipboard() -> Option<String> {
     }
 }
 
-fn set_clipboard(text: &str) {
+pub(super) fn set_clipboard(text: &str) {
     if text.is_empty() {
         return;
     }

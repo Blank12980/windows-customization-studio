@@ -463,6 +463,28 @@ pub(crate) fn pick_integration_manifest(hwnd: HWND) -> io::Result<Option<PathBuf
     )
 }
 
+pub(crate) fn pick_prompt_txt(hwnd: HWND) -> io::Result<Option<PathBuf>> {
+    pick_dialog(
+        hwnd,
+        true,
+        w!("Текст (*.txt)\0*.txt\0Все файлы (*.*)\0*.*\0\0"),
+        w!("txt"),
+        w!("Сохранить промпт для ИИ-агента"),
+        "takt-pc-cleanup-prompt.txt",
+    )
+}
+
+pub(crate) fn pick_strategy_bat(hwnd: HWND) -> io::Result<Option<PathBuf>> {
+    pick_dialog(
+        hwnd,
+        true,
+        w!("Пакетный файл (*.bat)\0*.bat\0Все файлы (*.*)\0*.*\0\0"),
+        w!("bat"),
+        w!("Сохранить стратегию zapret в .bat"),
+        "takt-ai-strategy.bat",
+    )
+}
+
 fn pick_dialog(
     hwnd: HWND,
     export: bool,

@@ -1508,8 +1508,7 @@ pub(crate) fn parse_cli_version(probe: CliProbe) -> Option<String> {
         }
         CliProbe::Codex => run_cli_probe("codex", &["--version"]),
         CliProbe::Claude => run_cli_probe("claude", &["--version"]),
-        CliProbe::Filee => run_cli_probe("filee", &["version"])
-            .or_else(|| run_cli_probe("filee-cli", &["version"])),
+        CliProbe::Filee => crate::integrations::filee::probe_cli_version(),
     }
 }
 
