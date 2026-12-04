@@ -280,7 +280,12 @@ fn prepare_frame(rgba: &[u8], width: u32, height: u32, look: &Look) -> Vec<u8> {
     let base = channels(look.base);
     let opacity = u32::from(look.opacity.min(100));
     let mut out = vec![0u8; w * h * 4];
-    for (pixel, source) in out.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
+    for (pixel, source) in out
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(rgba.as_chunks::<4>().0)
+    {
         // Вес картинки: её собственная альфа, умноженная на заданную непрозрачность.
         let weight = u32::from(source[3]) * opacity / 100;
         let red = (u32::from(source[0]) * weight + base[0] * (255 - weight) + 127) / 255;
@@ -296,7 +301,7 @@ fn prepare_frame(rgba: &[u8], width: u32, height: u32, look: &Look) -> Vec<u8> {
     if percent > 0 {
         let dim = channels(look.dim_color);
         let (red, green, blue) = (dim[0], dim[1], dim[2]);
-        for pixel in out.chunks_exact_mut(4) {
+        for pixel in out.as_chunks_mut::<4>().0 {
             pixel[0] = mix(u32::from(pixel[0]), blue, percent) as u8;
             pixel[1] = mix(u32::from(pixel[1]), green, percent) as u8;
             pixel[2] = mix(u32::from(pixel[2]), red, percent) as u8;
@@ -632,11 +637,18 @@ mod tests {
     fn blur_keeps_a_flat_color_and_softens_an_edge() {
         let mut flat = rgba(32, 32, [80, 120, 160, 255]);
         let mut bgra: Vec<u8> = flat
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .flat_map(|p| [p[2], p[1], p[0], 255])
             .collect();
         gaussian_blur(&mut bgra, 32, 32, 4.0);
-        assert!(bgra.chunks_exact(4).all(|p| p == [160, 120, 80, 255]));
+        assert!(
+            bgra.as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| *p == [160, 120, 80, 255])
+        );
         flat.clear();
 
         // Левая половина чёрная, правая белая: после размытия у границы серые значения.
@@ -868,7 +880,12 @@ mod tests {
             .flatten()
             .collect();
         gaussian_blur_premul(&mut flat, 16, 16, 3.0);
-        assert!(flat.chunks_exact(4).all(|p| p == [80, 120, 160, 200]));
+        assert!(
+            flat.as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| *p == [80, 120, 160, 200])
+        );
 
         let mut edge = vec![0u8; 32 * 32 * 4];
         for y in 0..32 {

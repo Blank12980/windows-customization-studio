@@ -56,7 +56,12 @@ pub(super) struct AppBg {
 /// Переводит прямой RGBA в премультиплицированный BGRA для Direct2D.
 pub(super) fn rgba_to_premul_bgra(rgba: &[u8]) -> Vec<u8> {
     let mut out = vec![0u8; rgba.len()];
-    for (dst, src) in out.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
+    for (dst, src) in out
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(rgba.as_chunks::<4>().0)
+    {
         let a = u32::from(src[3]);
         dst[0] = ((u32::from(src[2]) * a + 127) / 255) as u8;
         dst[1] = ((u32::from(src[1]) * a + 127) / 255) as u8;

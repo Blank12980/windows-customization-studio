@@ -239,7 +239,7 @@ pub(crate) fn estimate_fill(capture: &[u8], cover: &[u8]) -> Option<Fill> {
     let sample = |min_alpha: u8| -> Option<Fill> {
         let mut histogram = [[0u32; 256]; 4];
         let mut counted = 0u32;
-        for (pixel, &c) in capture.chunks_exact(4).zip(cover) {
+        for (pixel, &c) in capture.as_chunks::<4>().0.iter().zip(cover) {
             if c == 255 && pixel[3] >= min_alpha {
                 histogram[0][usize::from(pixel[2])] += 1;
                 histogram[1][usize::from(pixel[1])] += 1;
@@ -1106,7 +1106,7 @@ impl Overlay {
         self.background.clear();
         self.background.extend_from_slice(canvas.bytes());
         // Обязательно непрозрачный: GDI оставляет в альфе нули.
-        for pixel in self.background.chunks_exact_mut(4) {
+        for pixel in self.background.as_chunks_mut::<4>().0 {
             pixel[3] = 255;
         }
     }
@@ -1968,7 +1968,7 @@ mod tests {
     fn the_fill_is_the_most_common_color_not_the_brightest_line() {
         let (w, h) = (16usize, 8usize);
         let mut capture = vec![0u8; w * h * 4];
-        for pixel in capture.chunks_exact_mut(4) {
+        for pixel in capture.as_chunks_mut::<4>().0 {
             pixel.copy_from_slice(&FILL_PIXEL);
         }
         // Верхняя линия светлее заливки, как на настоящей панели, и пара значков.
@@ -1983,7 +1983,7 @@ mod tests {
         assert_eq!(estimate_fill(&capture, &vec![0u8; w * h]), None);
         // Пиксели вне области окна (альфа 0) в оценке не участвуют.
         let mut outside = capture.clone();
-        for pixel in outside.chunks_exact_mut(4).skip(w * 4) {
+        for pixel in outside.as_chunks_mut::<4>().0.iter_mut().skip(w * 4) {
             pixel.copy_from_slice(&[0, 0, 0, 0]);
         }
         assert_eq!(estimate_fill(&outside, &cover), Some(FILL));
@@ -2089,7 +2089,7 @@ mod tests {
         for alpha in [0u8, 77, 255] {
             let mut out = vec![0u8; 256 * 4];
             compose(&capture, &cover, &background, alpha, FILL, &mut out);
-            for pixel in out.chunks_exact(4) {
+            for pixel in out.as_chunks::<4>().0 {
                 assert!(
                     pixel[0] <= pixel[3] && pixel[1] <= pixel[3] && pixel[2] <= pixel[3],
                     "цвет не больше альфы: {pixel:?}"
@@ -2288,7 +2288,7 @@ mod tests {
 
         // Только тень без плотной карточки: не считается карточкой.
         let mut shadow_only = vec![0u8; (w * h * 4) as usize];
-        for pixel in shadow_only.chunks_exact_mut(4) {
+        for pixel in shadow_only.as_chunks_mut::<4>().0 {
             pixel[3] = 40;
         }
         assert_eq!(card_bounds(&shadow_only, w, h), None);
