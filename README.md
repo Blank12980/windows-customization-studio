@@ -4,7 +4,7 @@
 
 **Нативная утилита настройки, оформления и сетевых инструментов для Windows 11 на Rust и Win32**
 
-Один исполняемый файл (`takt.exe`, ~5,4 МиБ) без Electron и WebView2 и без внедрения кода в `explorer.exe`.
+Один исполняемый файл (`takt.exe`, ~5,5 МиБ) без Electron и WebView2 и без внедрения кода в `explorer.exe`.
 
 [![Release](https://img.shields.io/github/v/release/Blank12980/windows-customization-studio?style=flat-square&color=83E0C1&label=Release)](https://github.com/Blank12980/windows-customization-studio/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D4?style=flat-square&logo=windows11&logoColor=white)](https://github.com/Blank12980/windows-customization-studio/releases/latest)
@@ -24,7 +24,7 @@
 
 ## Почему Такт
 
-- **Полностью нативный стек**: интерфейс Fluent 2 отрисовывается напрямую через Direct2D и DirectWrite поверх системного материала DWM (Mica, Mica Alt, Акрил) — быстрый старт и ~5,4 МиБ в одном `takt.exe`.
+- **Полностью нативный стек**: интерфейс Fluent 2 отрисовывается напрямую через Direct2D и DirectWrite поверх системного материала DWM (Mica, Mica Alt, Акрил) с собственной безрамочной строкой заголовка — быстрый старт и ~5,5 МиБ в одном `takt.exe`.
 - **Без внедрения в `explorer.exe`**: свой фон панели задач и классических меню строится через Windows Graphics Capture (`wgc.rs`) и прозрачное попиксельное наложение (`glass.rs`), а фон Проводника — через расширение рамки DWM и окно-подложку (`backdrop.rs`).
 - **Честный откат и страховка**: каждое системное изменение фиксируется в журнале на «Обзоре» и может быть отменено по одному или целиком; при аварийном завершении охранный процесс `takt.exe --takt-guard` возвращает видимость панели задач.
 - **Сетевые инструменты и защита ИИ**: сегментированные загрузки Multi-WAN, замеры с OpenWrt SQM (`CAKE` / `fq_codel`), правила DNS (NRPT), изолированный прокси для браузеров и IDE, а также фаервол Windows Filtering Platform (WFP) Kill Switch для ИИ-сервисов.
@@ -56,7 +56,7 @@
 
 ### Система
 - **Настройка Windows**: выбор схемы питания, управление анимацией окон, отображением содержимого при перетаскивании, прозрачностью эффектов Windows (`EnableTransparency`) и обратимый сценарий «Сдержанный интерфейс».
-- **Хранилище**: безопасная оценка логического объёма временных файлов старше 7 дней в профиле пользователя (только чтение) и быстрые переходы к «Контролю памяти» и рекомендациям Windows.
+- **Хранилище**: безопасная оценка логического объёма временных файлов старше 7 дней в профиле пользователя (только чтение), быстрые переходы к «Контролю памяти» и рекомендациям Windows, а также честный двухэтапный **промпт для ИИ-агента (харнесса)** по очистке ПК (сначала только чтение, автономный `report.html` + `manifest.json` и сверка `SHA-256`, затем удаление после подтверждения; кнопки копирования и сохранения в `.txt`).
 - **Автозагрузка**: просмотр записей `Run` текущего пользователя и локальной машины.
 
 ### Сеть и защита ИИ
@@ -70,50 +70,77 @@
 
 ### ИИ и DPI-обход
 - **Подключение ИИ**: настройка OpenAI-совместимого API (`Base URL`, ID модели, хранение ключа в памяти сеанса или в Windows Credential Manager), проверка модели с отчётом HTTP-статуса и задержки, экспорт/импорт конфигурации без ключа.
-- **Zapret и DPI-обход**: автообнаружение `Flowseal/zapret-discord-youtube`, `bol-van/zapret2` (`winws2`) и `GoodbyeDPI`, управление службами Win32 SCM и процессами/драйвером WinDivert, проверка шаблонов `BAT`/`CMD` и отсутствующих файлов, проверка конфликтов, сборка детерминированного JSON-черновика, сравнение и обратимое применение пользовательских списков доменов.
+- **Zapret и DPI-обход**: автообнаружение `Flowseal/zapret-discord-youtube`, `bol-van/zapret2` (`winws2`) и `GoodbyeDPI`, **ИИ-генератор стратегий `zapret2` (`winws2`) и `zapret v1`** со строгой валидацией флагов по справочнику `bol-van/zapret2` (`--wf-*`, `--filter-l7`, `--payload`, `--lua-desync`), копированием CLI, экспортом `.bat` и проверкой `--dry-run`, управление службами Win32 SCM и драйвером WinDivert, проверка шаблонов и обратимое применение пользовательских списков доменов.
 
 ### Программы и интеграции
 - 6 тематических групп каталога с многоисточниковой инвентаризацией (`WinGet`, реестр Uninstall 64/32-bit, `MSIX`, `portable`, CLI-пробы), адаптерами установки (`MSI`, `EXE`, `MSIX`, `portable ZIP`, standalone EXE), проверкой GitHub-релизов, хешей `SHA-256` и подписи Authenticode (`WinVerifyTrust`).
-- Живые интеграции и быстрое управление проектами: `zapret-discord-youtube`, `zapret2`, `GoodbyeDPI`, `tg-ws-proxy`, `FluentCleaner`, `Filee`, `QuickLook`, `Antigravity Unlocker`.
+- Живые интеграции и быстрое управление проектами: `zapret-discord-youtube`, `zapret2`, `GoodbyeDPI`, `tg-ws-proxy`, `FluentCleaner`, `Filee` (безопасное обнаружение только консольного CLI по PE-подсистеме без запуска GUI), `QuickLook`, `Antigravity Unlocker`.
 - Поддержка пользовательских JSON-манифестов и официальная read-only диагностика лицензии Windows.
 
 ### Персонализация окна Такта
-- Переключение светлой и тёмной темы (или «Как в Windows»), выбор материала окна (`Mica`, `Mica Alt`, `Акрил`, `Сплошной`), встроенные акцентные палитры («Как в Windows», «Такт», Оранжевый, Малиновый, Золотой, Графит, Свой цвет с проверкой контраста WCAG ≥ 4,5:1).
+- Переключение светлой и тёмной темы (или «Как в Windows»), выбор материала окна (`Mica`, `Mica Alt`, `Акрил`, `Сплошной`) с безрамочной строкой заголовка без двойных системных кнопок и тёмных полос DWM, встроенные акцентные палитры («Как в Windows», «Такт», Оранжевый, Малиновый, Золотой, Графит, Свой цвет с проверкой контраста WCAG ≥ 4,5:1).
 - Настройка скругления углов, плотности интерфейса, режима навигации, анимации и **собственного фона окна Такта** (изображение или `GIF`, размытие, затемнение, прозрачность активного и неактивного окна) с применением без перезапуска.
 
 ---
 
 ## Как это выглядит
 
+### Персонализация и оформление
+
 <table>
   <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/personalize-custom-bg.png" alt="Окно Такта со своим размытым фоном и акцентом" /><br />
+      <sub><b>Свой фон окна Такта</b>: изображение с размытием, затемнением, «Акрил» и оранжевым акцентом</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/personalize-light.png" alt="Светлая тема окна Такта" /><br />
+      <sub><b>Светлая тема</b>: чистый Fluent 2 на материале <code>Mica</code> и контрастный акцент «Такт»</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/personalize.png" alt="Персонализация окна Такта — тёмная тема" /><br />
+      <sub><b>Материалы и палитры</b>: выбор темы, <code>Mica</code> / <code>Mica Alt</code> / «Акрил», акцентов и живая схема окна</sub>
+    </td>
     <td width="50%" align="center">
       <img src="docs/screenshots/taskbar.png" alt="Панель задач — свой фон и режим Док" /><br />
       <sub><b>Панель задач</b>: свой фон, форма, «Док по значкам» и живая схема предпросмотра</sub>
     </td>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/explorer.png" alt="Проводник — прозрачность и свой фон окон" /><br />
-      <sub><b>Проводник</b>: прозрачность активных/неактивных окон и своя подложка</sub>
-    </td>
   </tr>
   <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/explorer.png" alt="Проводник — прозрачность и свой фон окон" /><br />
+      <sub><b>Проводник</b>: прозрачность активных/неактивных окон и своя подложка с размытием</sub>
+    </td>
     <td width="50%" align="center">
       <img src="docs/screenshots/context-menu.png" alt="Контекстное меню — свой фон и команды" /><br />
       <sub><b>Контекстное меню</b>: фон меню Windows 11, скрытие и конструктор команд</sub>
     </td>
+  </tr>
+</table>
+
+### Система, сеть и ИИ-инструменты
+
+<table>
+  <tr>
     <td width="50%" align="center">
-      <img src="docs/screenshots/killswitch.png" alt="Защита ИИ (WFP Kill Switch)" /><br />
-      <sub><b>Защита ИИ (Kill Switch)</b>: фаервол WFP, контроль туннеля и авто-заморозка</sub>
+      <img src="docs/screenshots/storage.png" alt="Хранилище и промпт для ИИ-агента очистки" /><br />
+      <sub><b>Хранилище</b>: оценка диска, временных файлов и двухэтапный промпт для ИИ-агента очистки</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/strategy.png" alt="ИИ-генератор стратегий zapret2 (winws2)" /><br />
+      <sub><b>ИИ-генератор <code>zapret2</code></b>: валидированные флаги <code>winws2</code>, копирование CLI, экспорт <code>.bat</code> и <code>--dry-run</code></sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/screenshots/catalogue.png" alt="Программы и интеграции" /><br />
-      <sub><b>Программы и интеграции</b>: каталог, WinGet/GitHub-релизы и JSON-манифесты</sub>
+      <img src="docs/screenshots/killswitch.png" alt="Защита ИИ (WFP Kill Switch)" /><br />
+      <sub><b>Защита ИИ (Kill Switch)</b>: фаервол WFP, контроль туннеля и автозаморозка процессов</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/screenshots/personalize.png" alt="Персонализация окна Такта" /><br />
-      <sub><b>Персонализация</b>: темы, материалы Mica / Акрил, акцентные палитры и фон окна</sub>
+      <img src="docs/screenshots/catalogue.png" alt="Программы и интеграции" /><br />
+      <sub><b>Программы и интеграции</b>: каталог, <code>WinGet</code>/GitHub-релизы и живое управление</sub>
     </td>
   </tr>
 </table>
