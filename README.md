@@ -178,6 +178,8 @@
 - `takt-v0.9.1-x86_64-windows.exe` — автономный исполняемый файл;
 - `takt-v0.9.1-x86_64-windows-portable.zip` — архив с `takt.exe` и документацией для портативного использования.
 
+Релизы с `takt-signing.cer` и `SHA256SUMS.txt` содержат подписанный EXE. Порядок проверки скачанного файла описан в [инструкции по релизам](docs/RELEASING.md#проверка-скачанного-релиза).
+
 Требуется **Windows 11 (x64)** (основная проверка проводилась на Windows 11 26H1, сборка `28000.1575`). Права администратора запрашиваются только при явном применении системных сетевых функций (WFP Kill Switch, правила DNS NRPT, TCP ECN, управление службами SCM).
 
 ### Флаги запуска
@@ -199,7 +201,7 @@
 
 ```powershell
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
+cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --release --locked
 .\target\release\takt.exe

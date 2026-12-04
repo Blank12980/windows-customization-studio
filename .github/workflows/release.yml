@@ -1,0 +1,79 @@
+name: Release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    uses: ./.github/workflows/ci.yml
+    with:
+      release-build: true
+
+  publish:
+    name: Sign and publish Windows x64 release
+    needs: build
+    runs-on: windows-2025
+    environment: release
+    permissions:
+      contents: write
+    env:
+      GIT_DEFAULT_HASH: sha256
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download the verified binary
+        uses: actions/download-artifact@v4
+        with:
+          name: takt-release-binary
+          path: ${{ runner.temp }}/takt-release-binary
+
+      - name: Sign, verify and package
+        shell: pwsh
+        env:
+          TAKT_SIGNING_PFX_BASE64: ${{ secrets.TAKT_SIGNING_PFX_BASE64 }}
+          TAKT_SIGNING_PFX_PASSWORD: ${{ secrets.TAKT_SIGNING_PFX_PASSWORD }}
+        run: |
+          if (-not $env:TAKT_SIGNING_PFX_BASE64 -or -not $env:TAKT_SIGNING_PFX_PASSWORD) {
+            throw 'Set TAKT_SIGNING_PFX_BASE64 and TAKT_SIGNING_PFX_PASSWORD in the release environment.'
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP "takt-$([guid]::NewGuid()).pfx"
+          $signers = @()
+          try {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:TAKT_SIGNING_PFX_BASE64))
+            $password = ConvertTo-SecureString $env:TAKT_SIGNING_PFX_PASSWORD -AsPlainText -Force
+            $signers = @(Import-PfxCertificate -FilePath $pfx -Password $password -CertStoreLocation Cert:\CurrentUser\My |
+              Where-Object HasPrivateKey)
+            if ($signers.Count -ne 1) { throw 'The PFX must contain exactly one signing key.' }
+            .\scripts\New-ReleaseAssets.ps1 -BinaryPath "$env:RUNNER_TEMP/takt-release-binary/takt.exe" `
+              -VersionTag $env:GITHUB_REF_NAME -CertificateThumbprint $signers[0].Thumbprint `
+              -OutputDirectory "$env:RUNNER_TEMP/takt-release-assets" -TrustSelfSigned
+          } finally {
+            if (Test-Path -LiteralPath $pfx) { Remove-Item -LiteralPath $pfx -Force }
+            foreach ($cert in $signers) {
+              Remove-Item -LiteralPath "Cert:\CurrentUser\My\$($cert.Thumbprint)" -DeleteKey
+            }
+          }
+
+      - name: Publish verified release assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $assets = Join-Path $env:RUNNER_TEMP 'takt-release-assets'
+          $base = Join-Path $assets "takt-$tag-x86_64-windows"
+          gh release create $tag "$base.exe" "$base-portable.zip" `
+            "$assets/takt-signing.cer" "$assets/SHA256SUMS.txt" `
+            --repo $env:GITHUB_REPOSITORY --verify-tag --title "Takt $tag" --generate-notes
+          if ($LASTEXITCODE -ne 0) { throw 'GitHub release publication failed.' }

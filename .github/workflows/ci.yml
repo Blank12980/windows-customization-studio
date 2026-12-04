@@ -5,6 +5,14 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_call:
+    inputs:
+      release-build:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 jobs:
   verify:
@@ -15,12 +23,28 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ !inputs.release-build && 1 || 0 }}
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
           components: rustfmt, clippy
+
+      - name: Validate release tag
+        if: inputs.release-build
+        shell: pwsh
+        run: |
+          git merge-base --is-ancestor HEAD origin/main
+          if ($LASTEXITCODE -ne 0) { throw 'The release tag must point to a commit in main.' }
+          $trackedDev = git ls-tree --name-only HEAD -- dev
+          if ($LASTEXITCODE -ne 0 -or $trackedDev) { throw 'The release tree must exclude dev/.' }
+          $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Could not read Cargo metadata.' }
+          $version = ($metadata.packages | Where-Object name -eq 'takt').version
+          if ($env:GITHUB_REF_NAME -cne "v$version") { throw 'The tag must match the takt version in Cargo.toml.' }
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
@@ -29,10 +53,20 @@ jobs:
         run: cargo fmt --check
 
       - name: Run Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Run unit tests
         run: cargo test --locked
 
       - name: Build release binary
         run: cargo build --release --locked
+
+      - name: Pass the verified binary to the release job
+        if: inputs.release-build
+        uses: actions/upload-artifact@v4
+        with:
+          name: takt-release-binary
+          path: target/release/takt.exe
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
