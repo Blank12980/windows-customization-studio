@@ -14,9 +14,28 @@
 
 ```powershell
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
+cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --release --locked
+```
+
+## История коммитов
+
+Сохраняйте отдельные смысловые коммиты. Например, изменение кода, настройка CI и изменение правил публикации должны быть понятны по отдельности. Для PR используйте **Create a merge commit** для сохранения исходных коммитов. Если `main` требует линейной истории, **Rebase and merge** сохранит отдельные изменения с новыми SHA. [Способы слияния на GitHub](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/about-merge-methods-on-github)
+
+Перед коммитом проверьте staged-файлы и индекс. Каталог `dev/` остаётся локальным.
+
+```powershell
+git diff --cached --name-status
+git ls-files -- dev/
+```
+
+Перед push получите актуальные ссылки `origin` и просмотрите отправляемые коммиты. Для ветки, основанной на `main`, используйте команды ниже. Для обновления уже опубликованной ветки подставьте её ссылку вместо `origin/main`. Проверки с `dev/` должны быть пустыми.
+
+```powershell
+git fetch origin
+git log --oneline origin/main..HEAD
+git log --full-history --name-status origin/main..HEAD -- dev/
 ```
 
 ## Принципы кода и интерфейса
