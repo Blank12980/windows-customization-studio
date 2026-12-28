@@ -6,7 +6,21 @@ use super::kit::{Btn, Ctl, HitKind, Setting, Severity, Target, Ui, icon};
 use super::pages::Act;
 use super::work::Field;
 use super::*;
-use crate::{catalogue, diag, integrations, killswitch};
+use crate::{catalogue, claude_env, diag, integrations, killswitch};
+
+fn plural_rules(n: usize) -> &'static str {
+    let mod100 = n % 100;
+    let mod10 = n % 10;
+    if (11..=14).contains(&mod100) {
+        "правил"
+    } else if mod10 == 1 {
+        "правило"
+    } else if (2..=4).contains(&mod10) {
+        "правила"
+    } else {
+        "правил"
+    }
+}
 
 impl App {
     pub(super) fn status_line(&self, ui: &mut Ui, text: &str, color: Color) {
@@ -609,6 +623,7 @@ impl App {
             ui,
             &[
                 self.act(Action::ProxyLaunch, Some(icon::PLAY), Btn::Accent),
+                self.act(Action::ProxyFillTaktVpn, Some(icon::GLOBE), Btn::Standard),
                 self.act(Action::ProxyImport, None, Btn::Standard),
                 self.act(Action::ProxyExport, None, Btn::Standard),
             ],
@@ -639,6 +654,17 @@ impl App {
                 ),
             )
             .icon(icon::GLOBE),
+        );
+        ui.setting(
+            Setting::new(
+                "Защита от утечки WebRTC",
+                "Передаёт флаги disable_non_proxied_udp, пишет Default/Preferences (Chromium) и media.peerconnection.ice.* (Firefox).",
+                Ctl::Toggle(
+                    self.tools.disable_webrtc_leak,
+                    Target::Act(Action::ProxyWebRtcToggle),
+                ),
+            )
+            .icon(icon::SHIELD),
         );
         let has_auth = self.tools.proxy_has_auth;
         ui.setting(
@@ -1906,6 +1932,284 @@ impl App {
         }
     }
 
+    // ---- VPN и туннель (sing-box) -------------------------------------------
+
+    pub(super) fn page_vpn(&self, ui: &mut Ui) {
+        let t = ui.t;
+        let v = &self.tools.vpn;
+        let connected = self.vpn_is_connected_any();
+
+        if let Some(err) =
+            v.last_error
+                .as_deref()
+                .or(self.tools.ks.state.vpn_managed_error.as_deref())
+        {
+            ui.info_bar(Severity::Error, "Ошибка VPN.", err, None, None);
+        } else if connected {
+            let summary = self
+                .vpn_active_summary()
+                .unwrap_or_else(|| "Подключён".into());
+            ui.info_bar(
+                Severity::Success,
+                "VPN подключён.",
+                &format!(
+                    "{summary}. Локальный прокси: {}.",
+                    v.store.local_proxy_url()
+                ),
+                None,
+                None,
+            );
+        } else if v.singbox_exe.is_none() {
+            ui.info_bar(
+                Severity::Warning,
+                "Ядро sing-box не найдено.",
+                "Нажмите «Скачать sing-box», чтобы загрузить официальный релиз с проверкой SHA-256.",
+                None,
+                None,
+            );
+        } else {
+            ui.info_bar(
+                Severity::Info,
+                "VPN отключён.",
+                "Выберите профиль и режим маршрутизации («Split TUN» пропускает через VPN только Claude и ваши домены).",
+                None,
+                None,
+            );
+        }
+
+        ui.group("Состояние туннеля");
+        let card = ui.card_begin();
+        let x = ui.x + 16.0;
+        let w = ui.w - 32.0;
+        let col = w / 3.0;
+        let y = ui.y + 16.0;
+
+        let core_val = if v.singbox_exe.is_some() {
+            "Готово".into()
+        } else {
+            "Не найдено".into()
+        };
+        let core_note = v
+            .singbox_version
+            .clone()
+            .unwrap_or_else(|| "SagerNet/sing-box 1.14".into());
+
+        let active_val = if connected {
+            "Подключён".into()
+        } else {
+            "Отключён".into()
+        };
+        let active_note = self
+            .vpn_active_summary()
+            .or_else(|| v.store.active_profile().map(|p| p.name.clone()))
+            .unwrap_or_else(|| "Профиль не выбран".into());
+
+        let proxy_val = format!("127.0.0.1:{}", v.store.local_proxy_port);
+        let proxy_note = format!("Режим: {}", v.store.routing_mode.short_label());
+
+        let mut max_h = 18.0f32;
+        for (i, (label, value, note)) in [
+            ("Ядро sing-box", core_val, core_note),
+            ("Туннель", active_val, active_note),
+            ("Локальный прокси", proxy_val, proxy_note),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let cx = x + col * i as f32;
+            ui.text(
+                Rect::new(cx, y, col - 12.0, 16.0),
+                label,
+                Font::CAPTION,
+                t.text2,
+                Align::Left,
+            );
+            ui.text(
+                Rect::new(cx, y + 18.0, col - 12.0, 32.0),
+                value,
+                Font::SUBTITLE,
+                t.text,
+                Align::Left,
+            );
+            let h = ui.para(cx, y + 52.0, col - 12.0, note, Font::CAPTION, t.text2);
+            if h > max_h {
+                max_h = h;
+            }
+        }
+        ui.y = y + 52.0 + max_h + 12.0;
+        ui.hline(x, ui.y, w, t.divider);
+        ui.y += 12.0;
+
+        let saved_x = ui.x;
+        let saved_w = ui.w;
+        ui.x = x;
+        ui.w = w;
+        let mut actions = vec![self.act(Action::VpnConnectToggle, Some(icon::GLOBE), Btn::Accent)];
+        actions.push(self.act(Action::VpnConnectBest, Some(icon::PLAY), Btn::Standard));
+        actions.push(self.act(Action::VpnMode, None, Btn::Standard));
+        if v.singbox_exe.is_none() {
+            actions.push(self.act(Action::VpnInstallCore, Some(icon::DOWNLOAD), Btn::Standard));
+        }
+        actions.push(self.act(Action::VpnPingAll, Some(icon::DIAG), Btn::Standard));
+        self.form_buttons(ui, &actions);
+        if v.cmd_job.is_some() || v.ping_job.is_some() {
+            ui.progress(ui.x, ui.y + 2.0, ui.w, None);
+            ui.y += 12.0;
+        }
+        ui.x = saved_x;
+        ui.w = saved_w;
+        ui.card_end(card, t.card);
+        ui.y += t.card_gap();
+
+        ui.group("Профили VPN");
+        if v.store.profiles.is_empty() {
+            ui.status(
+                icon::INFO,
+                "Список профилей пуст. Добавьте ссылку vless://, trojan://, ss://, vmess://, hysteria2://, socks5://, http://, host:port:user:pass, конфиг WireGuard или JSON ниже.",
+                t.text2,
+            );
+        } else {
+            let start = ui.card_begin();
+            for (i, p) in v.store.profiles.iter().enumerate() {
+                let selected = v.store.active_profile_id.as_deref() == Some(p.id.as_str());
+                let ping_text = match p.last_ping_ms {
+                    Some(ms) => format!("{ms} мс"),
+                    None => "пинг —".into(),
+                };
+                let bench_note = v
+                    .health
+                    .remaining_cooldown(&p.id)
+                    .map_or_else(String::new, |rem| {
+                        format!(" · пауза {} мин", rem.div_ceil(60))
+                    });
+                let title = if selected {
+                    format!("● {} [{}]", p.name, p.protocol.label())
+                } else {
+                    format!("{} [{}]", p.name, p.protocol.label())
+                };
+                let desc = format!(
+                    "{}:{} · {} · {} · {ping_text}{bench_note}",
+                    p.server,
+                    p.port,
+                    if p.security.is_empty() {
+                        "—"
+                    } else {
+                        p.security.as_str()
+                    },
+                    if p.transport.is_empty() {
+                        "—"
+                    } else {
+                        p.transport.as_str()
+                    },
+                );
+                let s = Setting::new(
+                    title,
+                    desc,
+                    Ctl::Buttons(vec![
+                        (
+                            if selected {
+                                "Выбран"
+                            } else {
+                                "Выбрать"
+                            }
+                            .into(),
+                            Target::VpnSelect(i as u16),
+                            if selected { Btn::Accent } else { Btn::Standard },
+                            !selected,
+                        ),
+                        (
+                            "Пинг".into(),
+                            Target::VpnPing(i as u16),
+                            Btn::Standard,
+                            v.ping_job.is_none(),
+                        ),
+                        (
+                            "Удалить".into(),
+                            Target::VpnDelete(i as u16),
+                            Btn::Standard,
+                            true,
+                        ),
+                    ]),
+                )
+                .icon(icon::GLOBE);
+                ui.setting_in(s, 0.0, i > 0);
+            }
+            ui.card_end(start, t.card);
+            ui.y += t.card_gap();
+        }
+
+        ui.group("Добавить конфиг VPN");
+        let form = self.form_begin(ui);
+        self.form_field(ui, "Название профиля (необязательно)", Field::VpnName);
+        self.form_field(
+            ui,
+            "Ссылка или конфиг (vless://, trojan://, ss://, vmess://, hy2://, socks5://, http://, WireGuard .conf, JSON)",
+            Field::VpnConfig,
+        );
+        self.form_buttons(
+            ui,
+            &[
+                self.act(Action::VpnAddConfig, Some(icon::ADD), Btn::Accent),
+                self.act(Action::VpnImportFile, Some(icon::FOLDER), Btn::Standard),
+                self.act(Action::VpnPasteClipboard, Some(icon::COPY), Btn::Standard),
+            ],
+        );
+        self.caption_line(
+            ui,
+            "Секреты (UUID, пароли, ключи WireGuard) шифруются через Windows DPAPI и не сохраняются открытым текстом в JSON.",
+        );
+        self.form_end(ui, form);
+
+        ui.group("Маршрутизация и защита от утечек");
+        let rform = self.form_begin(ui);
+        self.form_field(
+            ui,
+            "Локальный порт mixed-прокси (порт 7890 запрещён)",
+            Field::VpnPort,
+        );
+        self.form_field(
+            ui,
+            "Пользовательские домены (Split TUN и WFP Kill Switch)",
+            Field::CustomDomains,
+        );
+        self.form_buttons(
+            ui,
+            &[
+                self.act(Action::VpnSavePort, Some(icon::SAVE), Btn::Standard),
+                self.act(Action::VpnAutoPickPort, Some(icon::SEARCH), Btn::Standard),
+                self.act(Action::VpnSaveDomains, Some(icon::SAVE), Btn::Standard),
+            ],
+        );
+        self.caption_line(
+            ui,
+            "Список доменов общий со страницей «Защита ИИ (Kill Switch)»: домены направляются в VPN в режиме Split TUN и блокируются WFP без туннеля.",
+        );
+        self.form_end(ui, rform);
+
+        ui.setting(
+            Setting::new(
+                "Автоматически включать Kill Switch",
+                "Включает фаервол WFP при запуске TUN и добавляет IP VPN-сервера в белый список.",
+                Ctl::Toggle(
+                    v.store.auto_killswitch,
+                    Target::Act(Action::VpnToggleAutoKs),
+                ),
+            )
+            .icon(icon::SHIELD),
+        );
+        ui.setting(
+            Setting::new(
+                "Блокировать STUN/TURN UDP в ядре sing-box",
+                "Отклоняет пакеты WebRTC STUN/TURN (порты 3478, 3479, 5349, 19302–19309).",
+                Ctl::Toggle(
+                    v.store.block_stun_udp,
+                    Target::Act(Action::VpnToggleBlockStun),
+                ),
+            )
+            .icon(icon::LOCK),
+        );
+    }
+
     // ---- Защита ИИ (Kill Switch) -------------------------------------------
 
     pub(super) fn page_killswitch(&self, ui: &mut Ui) {
@@ -1983,6 +2287,40 @@ impl App {
             );
         }
 
+        if !self.tools.claude.unproxied.is_empty() && (st.is_vpn || live) {
+            let names: Vec<&str> = self
+                .tools
+                .claude
+                .unproxied
+                .iter()
+                .map(|s| s.category.as_str())
+                .collect();
+            let any_auto = self
+                .tools
+                .claude
+                .unproxied
+                .iter()
+                .any(|s| s.can_auto_restart);
+            let btn = if any_auto {
+                Some((
+                    "Перезапустить",
+                    Target::Act(Action::ClaudeRestartAllUnproxied),
+                ))
+            } else {
+                Some(("Открыть", Target::Go(Page::ClaudeEnv)))
+            };
+            ui.info_bar(
+                Severity::Warning,
+                "Есть сервисы мимо туннеля.",
+                &format!(
+                    "{}. Перезапустите их, чтобы закрыть соединения, открытые до включения VPN.",
+                    names.join(", ")
+                ),
+                btn,
+                None,
+            );
+        }
+
         ui.group("Состояние защиты");
         let card = ui.card_begin();
         let x = ui.x + 16.0;
@@ -2000,7 +2338,7 @@ impl App {
         let vpn_note = format!("Интерфейс: {}", st.current_interface);
 
         let fw_val = if live {
-            format!("{} правил", st.rule_count)
+            format!("{} {}", st.rule_count, plural_rules(st.rule_count))
         } else if st.is_paused {
             "На паузе".into()
         } else if st.is_guard_active {
@@ -2027,6 +2365,7 @@ impl App {
             st.prevented_leak_count
         );
 
+        let mut max_h = 18.0f32;
         for (i, (label, value, note)) in [
             ("VPN-туннель", vpn_val, vpn_note),
             ("Фаервол WFP", fw_val, fw_note),
@@ -2050,9 +2389,12 @@ impl App {
                 t.text,
                 Align::Left,
             );
-            ui.para(cx, y + 52.0, col - 12.0, note, Font::CAPTION, t.text2);
+            let h = ui.para(cx, y + 52.0, col - 12.0, note, Font::CAPTION, t.text2);
+            if h > max_h {
+                max_h = h;
+            }
         }
-        ui.y = y + 88.0;
+        ui.y = y + 52.0 + max_h + 12.0;
         ui.hline(x, ui.y, w, t.divider);
         ui.y += 12.0;
 
@@ -2149,7 +2491,46 @@ impl App {
         self.status_line(ui, &format!("{custom_line} · {ips_line}"), t.text2);
         self.form_end(ui, form);
 
+        ui.group("Пользовательские защищаемые домены");
+        let dform = self.form_begin(ui);
+        self.form_field(
+            ui,
+            "Дополнительные домены (блокируются WFP вне VPN и идут в Split TUN)",
+            Field::CustomDomains,
+        );
+        self.form_buttons(
+            ui,
+            &[self.act(Action::KsSaveCustomDomains, Some(icon::SAVE), Btn::Standard)],
+        );
+        self.caption_line(
+            ui,
+            "Например: my-api.example.com, internal.example.org. IP-адреса обновляются при включении защиты и каждые 60 с.",
+        );
+        self.form_end(ui, dform);
+
         ui.group("Параметры защиты");
+        ui.setting(
+            Setting::new(
+                "Блокировать STUN/WebRTC UDP",
+                "Режет прямой UDP на портах 3478, 3479, 5349 и 19302–19309 вне VPN-туннеля (защита от утечки IP через WebRTC).",
+                Ctl::Toggle(
+                    ks.config.block_webrtc_udp,
+                    Target::Act(Action::KsToggleWebRtcUdp),
+                ),
+            )
+            .icon(icon::SHIELD),
+        );
+        ui.setting(
+            Setting::new(
+                "Строгая блокировка UDP для браузеров и Claude",
+                "Блокирует весь прямой UDP (порты 1024–65535) для Chrome, Edge, Firefox и Claude Desktop вне туннеля (локальная сеть и VPN разрешены).",
+                Ctl::Toggle(
+                    ks.config.strict_browser_udp_block,
+                    Target::Act(Action::KsToggleStrictUdp),
+                ),
+            )
+            .icon(icon::LOCK),
+        );
         ui.setting(
             Setting::new(
                 "Авто-заморозка процессов",
@@ -2169,7 +2550,7 @@ impl App {
         ui.setting(
             Setting::new(
                 "Показывать внешний IP",
-                "Один запрос к ipapi.co (запасной api.ipify.org) при смене маршрута. Больше Kill Switch никуда не обращается.",
+                "Запрос к ipinfo.io (запасные ipapi.co и api.ipify.org) при смене маршрута или кнопке «Обновить».",
                 Ctl::Toggle(ks.config.show_external_ip, Target::Act(Action::KsShowExternalIp)),
             )
             .icon(icon::GLOBE),
@@ -2272,5 +2653,384 @@ impl App {
                 Some(1),
             );
         }
+    }
+
+    // ---- Среда Claude -------------------------------------------------------
+
+    pub(super) fn page_claude_env(&self, ui: &mut Ui) {
+        let t = ui.t;
+        let ce = &self.tools.claude;
+        let desk = &ce.desktop;
+
+        let desk_summary = if desk.installed {
+            format!(
+                "{} {} · процессов: {} · CLI: {}",
+                desk.install_kind.label(),
+                desk.version.as_deref().unwrap_or(""),
+                desk.running_pids.len(),
+                if desk.cli_path.is_some() {
+                    "найден"
+                } else {
+                    "не найден"
+                }
+            )
+        } else {
+            format!(
+                "Claude Desktop не обнаружен · CLI: {}",
+                if desk.cli_path.is_some() {
+                    "найден"
+                } else {
+                    "не найден"
+                }
+            )
+        };
+        ui.info_bar(
+            if desk.installed || desk.cli_path.is_some() {
+                Severity::Info
+            } else {
+                Severity::Warning
+            },
+            "Окружение Claude.",
+            &format!("{desk_summary}. Такт не модифицирует claude.exe и app.asar."),
+            None,
+            None,
+        );
+
+        if !ce.unproxied.is_empty() {
+            let names: Vec<&str> = ce.unproxied.iter().map(|s| s.category.as_str()).collect();
+            let any_auto = ce.unproxied.iter().any(|s| s.can_auto_restart);
+            let btn = any_auto.then_some((
+                "Перезапустить все",
+                Target::Act(Action::ClaudeRestartAllUnproxied),
+            ));
+            ui.info_bar(
+                Severity::Warning,
+                "Требуется перезапуск сервисов.",
+                &format!(
+                    "{}: есть соединения мимо туннеля или устаревшие переменные прокси.",
+                    names.join(", ")
+                ),
+                btn,
+                None,
+            );
+            ui.group("Сервисы, требующие перезапуска");
+            let rstart = ui.card_begin();
+            for (i, svc) in ce.unproxied.iter().enumerate() {
+                let desc = if svc.can_auto_restart {
+                    svc.reason.clone()
+                } else {
+                    format!(
+                        "{}. Консольный CLI — перезапустите вручную в терминале.",
+                        svc.reason
+                    )
+                };
+                let s = Setting::new(
+                    svc.category.clone(),
+                    desc,
+                    Ctl::Button(
+                        "Перезапустить".into(),
+                        Target::RestartService(i as u8),
+                        Btn::Standard,
+                    ),
+                )
+                .icon(icon::WARNING)
+                .enabled(svc.can_auto_restart && ce.action_job.is_none());
+                ui.setting_in(s, 0.0, i > 0);
+            }
+            ui.card_end(rstart, t.card);
+            ui.y += t.card_gap();
+        }
+
+        ui.group("Аудит готовности среды и утечек");
+        let card = ui.card_begin();
+        let x = ui.x + 16.0;
+        let w = ui.w - 32.0;
+        ui.y += 12.0;
+        let saved_x = ui.x;
+        let saved_w = ui.w;
+        ui.x = x;
+        ui.w = w;
+        self.form_buttons(
+            ui,
+            &[
+                self.act(Action::ClaudeRunAudit, Some(icon::DIAG), Btn::Accent),
+                self.act(
+                    Action::ClaudeApplyPrivacy,
+                    Some(icon::SHIELD),
+                    Btn::Standard,
+                ),
+                self.act(Action::ClaudeCopyReport, Some(icon::COPY), Btn::Standard),
+            ],
+        );
+        if ce.audit_job.is_some() {
+            ui.progress(ui.x, ui.y + 2.0, ui.w, None);
+            ui.y += 12.0;
+        }
+        if !ce.has_audit {
+            self.caption_line(
+                ui,
+                "Аудит проверяет порт 7890 (метка Clash), туннель и Kill Switch для Claude, утечку UDP/WebRTC STUN, соответствие пояса/локали Windows и телеметрию Claude Code.",
+            );
+        } else {
+            for item in &ce.audit {
+                let (glyph, color) = match item.status {
+                    claude_env::AuditStatus::Ok => (icon::CHECK, t.ok.0),
+                    claude_env::AuditStatus::Warn => (icon::WARNING, t.warn.0),
+                    claude_env::AuditStatus::Fail => (icon::ERROR, t.err.0),
+                    claude_env::AuditStatus::Info => (icon::INFO, t.text2),
+                };
+                ui.status(glyph, &format!("{} — {}", item.title, item.detail), color);
+            }
+        }
+        ui.x = saved_x;
+        ui.w = saved_w;
+        ui.card_end(card, t.card);
+        ui.y += t.card_gap();
+
+        ui.group("Инспектор среды Windows (только чтение)");
+        if let Some(snap) = &ce.env_snapshot {
+            let listeners_text = if snap.proxy_listeners.is_empty() {
+                "нет известных".into()
+            } else {
+                snap.proxy_listeners
+                    .iter()
+                    .map(|(port, lbl, owner)| format!("{port} ({lbl}: {owner})"))
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            };
+            let egress_text = if snap.ai_egress.is_empty() {
+                "процессы ИИ не запущены".into()
+            } else {
+                snap.ai_egress
+                    .iter()
+                    .map(|e| {
+                        let kind = match e.kind {
+                            crate::port_diag::EgressKind::Tunnel => {
+                                format!("туннель ({})", e.tunnel_sockets)
+                            }
+                            crate::port_diag::EgressKind::Physical => {
+                                format!("напрямую ({})", e.physical_sockets)
+                            }
+                            crate::port_diag::EgressKind::Mixed => format!(
+                                "смешанный ({} прям. / {} тун.)",
+                                e.physical_sockets, e.tunnel_sockets
+                            ),
+                            crate::port_diag::EgressKind::LocalProxy => {
+                                format!("прокси ({})", e.local_proxy_sockets)
+                            }
+                            crate::port_diag::EgressKind::Idle => "ожидание".into(),
+                        };
+                        format!("{}: {kind}", e.category)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            };
+            let rows = vec![
+                vec!["ОС".into(), snap.os_summary.clone()],
+                vec![
+                    "Локаль и страна".into(),
+                    format!("{} · страна: {}", snap.locale_name, snap.country),
+                ],
+                vec![
+                    "Языки интерфейса".into(),
+                    if snap.ui_languages.is_empty() {
+                        "—".into()
+                    } else {
+                        snap.ui_languages.join(", ")
+                    },
+                ],
+                vec!["Часовой пояс Windows".into(), snap.timezone_key.clone()],
+                vec![
+                    "ЦП / ОЗУ / мониторы".into(),
+                    format!(
+                        "{} потоков · {} ГиБ · {} мон.",
+                        snap.cpu_threads, snap.ram_gib, snap.monitor_count
+                    ),
+                ],
+                vec![
+                    "Сеанс".into(),
+                    format!(
+                        "RDP: {} · права администратора: {}",
+                        if snap.is_rdp { "да" } else { "нет" },
+                        if snap.is_elevated { "да" } else { "нет" }
+                    ),
+                ],
+                vec![
+                    "Системный прокси Windows".into(),
+                    snap.system_proxy
+                        .clone()
+                        .unwrap_or_else(|| "выключен".into()),
+                ],
+                vec!["Локальные прокси-порты".into(), listeners_text],
+                vec!["Сокеты ИИ-процессов".into(), egress_text],
+                vec![
+                    "Устаревшие переменные прокси".into(),
+                    if snap.stale_proxy_env.is_empty() {
+                        "не найдены".into()
+                    } else {
+                        format!("{} шт.", snap.stale_proxy_env.len())
+                    },
+                ],
+                vec![
+                    "Записи ИИ в hosts".into(),
+                    if snap.hosts_ai_entries.is_empty() {
+                        "нет".into()
+                    } else {
+                        format!("{} строк", snap.hosts_ai_entries.len())
+                    },
+                ],
+                vec![
+                    "Глобальный IPv6 (физ. адаптер)".into(),
+                    if snap.physical_ipv6.is_empty() {
+                        "нет".into()
+                    } else {
+                        snap.physical_ipv6
+                            .iter()
+                            .map(|(n, _)| n.clone())
+                            .collect::<std::collections::BTreeSet<_>>()
+                            .into_iter()
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    },
+                ],
+                vec![
+                    "Корневые CA пользователя".into(),
+                    snap.user_root_ca_count.to_string(),
+                ],
+            ];
+            ui.table(
+                &[
+                    ("Параметр", 0.36, Align::Left),
+                    ("Значение", 0.64, Align::Left),
+                ],
+                &rows,
+                Some(1),
+            );
+            self.caption_line(
+                ui,
+                "Показывает реальные локальные параметры системы без подмены. Такт не подменяет локаль, язык, страну или часовой пояс для обхода региональных ограничений — при необходимости откройте официальные параметры Windows ниже.",
+            );
+            let sform = self.form_begin(ui);
+            self.form_buttons(
+                ui,
+                &[
+                    self.act(
+                        Action::ClaudeOpenTimeSettings,
+                        Some(icon::OPEN),
+                        Btn::Standard,
+                    ),
+                    self.act(
+                        Action::ClaudeOpenRegionSettings,
+                        Some(icon::OPEN),
+                        Btn::Standard,
+                    ),
+                ],
+            );
+            self.form_end(ui, sform);
+        } else {
+            ui.status(
+                icon::INFO,
+                "Нажмите «Запустить аудит», чтобы собрать снимок локальных параметров Windows.",
+                t.text2,
+            );
+        }
+
+        ui.group("Приватность Claude Code (~/.claude/settings.json)");
+        if let Some(err) = &ce.code.error {
+            ui.info_bar(Severity::Error, "Ошибка settings.json.", err, None, None);
+        }
+        let start = ui.card_begin();
+        for (i, &sw) in claude_env::ClaudeCodeSwitch::ALL.iter().enumerate() {
+            let on = ce.code.switch_on(sw);
+            let s = Setting::new(
+                sw.label(),
+                sw.description(),
+                Ctl::Toggle(on, Target::ClaudeSwitch(i as u8)),
+            )
+            .icon(icon::SHIELD)
+            .enabled(ce.code.error.is_none());
+            ui.setting_in(s, 0.0, i > 0);
+        }
+        ui.card_end(start, t.card);
+        ui.y += t.card_gap();
+
+        ui.setting(
+            Setting::new(
+                "Прокси для Claude Code",
+                format!(
+                    "Сейчас: {}. Привязка записывает HTTP_PROXY, HTTPS_PROXY, ALL_PROXY и NO_PROXY в settings.json.",
+                    ce.code.proxy_url.as_deref().unwrap_or("не задан")
+                ),
+                Ctl::Buttons(vec![
+                    (
+                        "Привязать прокси Такта".into(),
+                        Target::Act(Action::ClaudeBindProxy),
+                        Btn::Standard,
+                        ce.code.error.is_none(),
+                    ),
+                    (
+                        "Отвязать".into(),
+                        Target::Act(Action::ClaudeUnbindProxy),
+                        Btn::Standard,
+                        ce.code.error.is_none() && ce.code.proxy_url.is_some(),
+                    ),
+                    (
+                        "Открыть .claude".into(),
+                        Target::Act(Action::ClaudeOpenConfigDir),
+                        Btn::Standard,
+                        true,
+                    ),
+                ]),
+            )
+            .icon(icon::LINK),
+        );
+
+        ui.group("Claude Desktop");
+        let mode_text = match desk.deployment.mode {
+            Some(m) => m.label().to_owned(),
+            None => "не определён".into(),
+        };
+        ui.setting(
+            Setting::new(
+                "Управление Claude Desktop",
+                format!(
+                    "Тип: {} · режим: {mode_text}{}. Запуск и перезапуск через Такт передают --proxy-server=http://127.0.0.1:{}, чтобы весь трафик Claude Desktop шёл через VPN.",
+                    desk.install_kind.label(),
+                    if desk.deployment.configured_3p {
+                        ""
+                    } else {
+                        " · профиль 3p не настроен"
+                    },
+                    self.tools.vpn.store.local_proxy_port
+                ),
+                Ctl::Buttons(vec![
+                    (
+                        "Запустить".into(),
+                        Target::Act(Action::ClaudeLaunchDesktop),
+                        Btn::Standard,
+                        desk.installed,
+                    ),
+                    (
+                        "Через прокси Такта".into(),
+                        Target::Act(Action::ClaudeRestartViaProxy),
+                        Btn::Standard,
+                        self.enabled(Action::ClaudeRestartViaProxy),
+                    ),
+                    (
+                        "Починить ярлыки".into(),
+                        Target::Act(Action::ClaudeRepairShortcuts),
+                        Btn::Standard,
+                        desk.install_kind == claude_env::DesktopInstallKind::Msix,
+                    ),
+                    (
+                        "Переключить 1p / 3p".into(),
+                        Target::Act(Action::ClaudeToggleMode),
+                        Btn::Standard,
+                        desk.deployment.configured_3p && desk.running_pids.is_empty(),
+                    ),
+                ]),
+            )
+            .icon(icon::APPS),
+        );
     }
 }

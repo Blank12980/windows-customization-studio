@@ -103,6 +103,15 @@ pub(crate) struct KillSwitchConfig {
     pub sound_alerts: bool,
     #[serde(default = "default_true")]
     pub show_external_ip: bool,
+    /// Пользовательские домены, которые защищаются Kill Switch и маршрутизируются через Split TUN.
+    #[serde(default)]
+    pub custom_domains: Vec<String>,
+    /// Блокировать прямые UDP-запросы STUN/TURN (порты 3478, 3479, 5349, 19302–19309) вне туннеля.
+    #[serde(default = "default_true")]
+    pub block_webrtc_udp: bool,
+    /// Строгий режим: блокировать весь прямой UDP (порты 1024–65535) для браузеров и Claude Desktop вне туннеля.
+    #[serde(default)]
+    pub strict_browser_udp_block: bool,
 }
 
 impl Default for KillSwitchConfig {
@@ -115,6 +124,9 @@ impl Default for KillSwitchConfig {
             custom_vpn_ips: Vec::new(),
             sound_alerts: true,
             show_external_ip: true,
+            custom_domains: Vec::new(),
+            block_webrtc_udp: true,
+            strict_browser_udp_block: false,
         }
     }
 }
@@ -150,6 +162,11 @@ impl KillSwitchConfig {
                 cfg.custom_vpn_ips.clear();
                 changed = true;
             }
+        }
+        let normalized_custom = domains::normalize_custom_domains(&cfg.custom_domains);
+        if normalized_custom != cfg.custom_domains {
+            cfg.custom_domains = normalized_custom;
+            changed = true;
         }
         if changed {
             let _ = cfg.save_to(data_dir);
@@ -196,6 +213,26 @@ pub(crate) struct KillSwitchState {
     pub auto_freeze: bool,
     pub custom_vpn_endpoint: Option<String>,
     pub vpn_endpoint_ips: Vec<String>,
+    #[serde(default)]
+    pub custom_domains: Vec<String>,
+    #[serde(default = "default_true")]
+    pub block_webrtc_udp: bool,
+    #[serde(default)]
+    pub strict_browser_udp_block: bool,
+    #[serde(default)]
+    pub stun_probe_passed: Option<bool>,
+    #[serde(default)]
+    pub stun_leaked_ip: Option<String>,
+    #[serde(default)]
+    pub vpn_managed_running: bool,
+    #[serde(default)]
+    pub vpn_managed_pid: Option<u32>,
+    #[serde(default)]
+    pub vpn_managed_profile: Option<String>,
+    #[serde(default)]
+    pub vpn_managed_mode: Option<String>,
+    #[serde(default)]
+    pub vpn_managed_error: Option<String>,
     pub last_error: Option<String>,
     pub daemon_running: bool,
 }
@@ -220,6 +257,16 @@ impl Default for KillSwitchState {
             auto_freeze: true,
             custom_vpn_endpoint: None,
             vpn_endpoint_ips: Vec::new(),
+            custom_domains: Vec::new(),
+            block_webrtc_udp: true,
+            strict_browser_udp_block: false,
+            stun_probe_passed: None,
+            stun_leaked_ip: None,
+            vpn_managed_running: false,
+            vpn_managed_pid: None,
+            vpn_managed_profile: None,
+            vpn_managed_mode: None,
+            vpn_managed_error: None,
             last_error: None,
             daemon_running: false,
         }

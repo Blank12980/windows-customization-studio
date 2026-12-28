@@ -212,6 +212,17 @@ impl Entry {
                 false,
                 true,
             ),
+            "sing-box" => (
+                "SagerNet/sing-box",
+                "sing-box-",
+                if arm {
+                    "-windows-arm64.zip"
+                } else {
+                    "-windows-amd64.zip"
+                },
+                false,
+                true,
+            ),
             _ => return None,
         };
         Some(ReleaseSource {
@@ -940,6 +951,23 @@ pub(crate) const GROUPS: &[(&str, &[Entry])] = &[
                     None,
                 ),
             ),
+            entry(
+                "sing-box",
+                "SagerNet",
+                "https://github.com/SagerNet/sing-box/releases",
+                "https://sing-box.sagernet.org/",
+                None,
+                "GitHub Release · Portable ZIP",
+                InstallerKind::GitHubPortableZip,
+                "Универсальное ядро VPN/TUN для встроенного туннелирования Такта (VLESS, Trojan, SS, VMess, Hysteria2, WireGuard).",
+                hint(
+                    &["sing-box"],
+                    Some("SagerNet"),
+                    None,
+                    Some("sing-box"),
+                    None,
+                ),
+            ),
         ],
     ),
     (
@@ -957,6 +985,13 @@ pub(crate) const GROUPS: &[(&str, &[Entry])] = &[
         )],
     ),
 ];
+
+pub(crate) fn find_entry(name: &str) -> Option<&'static Entry> {
+    GROUPS
+        .iter()
+        .flat_map(|(_, entries)| entries.iter())
+        .find(|entry| entry.name.eq_ignore_ascii_case(name))
+}
 
 pub(crate) fn winget_path() -> Option<PathBuf> {
     let path = PathBuf::from(env::var_os("LOCALAPPDATA")?)

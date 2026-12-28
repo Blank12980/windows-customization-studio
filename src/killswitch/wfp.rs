@@ -9,19 +9,24 @@
 use super::domains;
 use crate::system::wide;
 use std::collections::BTreeSet;
+use std::env;
 use std::io;
 use std::mem::zeroed;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HANDLE};
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
-    FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_CONDITION_VALUE0, FWP_FILTER_ENUM_OVERLAPPING,
-    FWP_MATCH_EQUAL, FWP_UINT8, FWP_UINT64, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK,
-    FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK, FWP_VALUE0, FWPM_CONDITION_IP_LOCAL_INTERFACE,
-    FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_DISPLAY_DATA0, FWPM_FILTER_CONDITION0,
-    FWPM_FILTER_ENUM_TEMPLATE0, FWPM_FILTER0, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-    FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_PROVIDER0, FWPM_SESSION_FLAG_DYNAMIC, FWPM_SESSION0,
-    FWPM_SUBLAYER0, FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterCreateEnumHandle0,
-    FwpmFilterDeleteById0, FwpmFilterDestroyEnumHandle0, FwpmFilterEnum0, FwpmFreeMemory0,
+    FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE, FWP_CONDITION_VALUE0,
+    FWP_FILTER_ENUM_OVERLAPPING, FWP_MATCH_EQUAL, FWP_MATCH_RANGE, FWP_RANGE_TYPE, FWP_RANGE0,
+    FWP_UINT8, FWP_UINT16, FWP_UINT64, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK,
+    FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK, FWP_VALUE0, FWPM_CONDITION_ALE_APP_ID,
+    FWPM_CONDITION_IP_LOCAL_INTERFACE, FWPM_CONDITION_IP_PROTOCOL,
+    FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0,
+    FWPM_FILTER_CONDITION0, FWPM_FILTER_ENUM_TEMPLATE0, FWPM_FILTER0,
+    FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_PROVIDER0,
+    FWPM_SESSION_FLAG_DYNAMIC, FWPM_SESSION0, FWPM_SUBLAYER0, FwpmEngineClose0, FwpmEngineOpen0,
+    FwpmFilterAdd0, FwpmFilterCreateEnumHandle0, FwpmFilterDeleteById0,
+    FwpmFilterDestroyEnumHandle0, FwpmFilterEnum0, FwpmFreeMemory0, FwpmGetAppIdFromFileName0,
     FwpmProviderAdd0, FwpmProviderDeleteByKey0, FwpmSubLayerAdd0, FwpmSubLayerDeleteByKey0,
     FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0,
 };
@@ -36,25 +41,223 @@ const FWP_E_SUBLAYER_NOT_FOUND: u32 = 0x8032_0007;
 const FWP_E_FILTER_NOT_FOUND: u32 = 0x8032_0003;
 
 const WEIGHT_PERMIT_ENDPOINT: u8 = 15;
+const WEIGHT_PERMIT_LAN: u8 = 12;
 const WEIGHT_PERMIT_TUNNEL: u8 = 10;
 const WEIGHT_BLOCK_TARGET: u8 = 5;
+
+const LAN_ALLOW_V4: &[&str] = &[
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+    "127.0.0.0/8",
+];
+const LAN_ALLOW_V6: &[&str] = &["::1/128", "fc00::/7", "fe80::/10"];
+
+const IP_PROTO_UDP: u8 = 17;
+const HIGH_UDP_MIN_PORT: u16 = 1024;
+const HIGH_UDP_MAX_PORT: u16 = 65535;
+
+/// Находит исполняемые файлы браузеров и Claude Desktop для строгой блокировки UDP вне туннеля.
+pub(crate) fn detect_browser_and_claude_exes() -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut push_if_file = |p: PathBuf| {
+        if p.is_file() {
+            let key = p.to_string_lossy().to_ascii_lowercase();
+            if seen.insert(key) {
+                found.push(p);
+            }
+        }
+    };
+    let rels = [
+        r"Google\Chrome\Application\chrome.exe",
+        r"Microsoft\Edge\Application\msedge.exe",
+        r"Mozilla Firefox\firefox.exe",
+        r"AnthropicClaude\claude.exe",
+    ];
+    for var in [
+        "ProgramW6432",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "LOCALAPPDATA",
+    ] {
+        if let Some(root) = env::var_os(var) {
+            let root = PathBuf::from(root);
+            for rel in rels {
+                push_if_file(root.join(rel));
+            }
+        }
+    }
+    if let Some(local) = env::var_os("LOCALAPPDATA") {
+        let packages = PathBuf::from(local).join("AnthropicClaude");
+        if let Ok(entries) = std::fs::read_dir(packages) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("app-"))
+                {
+                    push_if_file(p.join("claude.exe"));
+                }
+            }
+        }
+    }
+    // MSIX Claude Desktop
+    if let Ok(out) = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "(Get-AppxPackage -Name Claude -ErrorAction SilentlyContinue | Select-Object -First 1).InstallLocation",
+        ])
+        .creation_flags(0x0800_0000)
+        .output()
+        && out.status.success()
+    {
+        let loc = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if !loc.is_empty() {
+            push_if_file(PathBuf::from(loc).join("app").join("claude.exe"));
+        }
+    }
+    found
+}
+
+/// Находит все установленные и запущенные исполняемые файлы Claude (Desktop MSIX/Squirrel и CLI)
+/// для полной блокировки прямого трафика (TCP + UDP) вне туннеля и loopback в WFP.
+pub(crate) fn detect_claude_exes() -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut push_if_file = |p: PathBuf| {
+        if p.is_file() {
+            let key = p.to_string_lossy().to_ascii_lowercase();
+            if seen.insert(key) {
+                found.push(p);
+            }
+        }
+    };
+
+    // Squirrel (%LOCALAPPDATA%\AnthropicClaude\claude.exe и app-*\claude.exe)
+    if let Some(local) = env::var_os("LOCALAPPDATA") {
+        let packages = PathBuf::from(local).join("AnthropicClaude");
+        push_if_file(packages.join("claude.exe"));
+        if let Ok(entries) = std::fs::read_dir(packages) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("app-"))
+                {
+                    push_if_file(p.join("claude.exe"));
+                }
+            }
+        }
+    }
+
+    // Claude Code CLI (%USERPROFILE%\.local\bin\claude.exe и PATH)
+    if let Some(home) = env::var_os("USERPROFILE") {
+        push_if_file(
+            PathBuf::from(home)
+                .join(".local")
+                .join("bin")
+                .join("claude.exe"),
+        );
+    }
+    if let Some(path_var) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_var) {
+            push_if_file(dir.join("claude.exe"));
+        }
+    }
+
+    // MSIX (Claude и AnthropicPBC.Claude) через PowerShell
+    if let Ok(out) = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq 'Claude' -or $_.Name -eq 'AnthropicPBC.Claude' } | ForEach-Object { $_.InstallLocation }",
+        ])
+        .creation_flags(0x0800_0000)
+        .output()
+        && out.status.success()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let loc = line.trim();
+            if !loc.is_empty() {
+                let app = PathBuf::from(loc).join("app");
+                push_if_file(app.join("Claude.exe"));
+                push_if_file(app.join("claude.exe"));
+            }
+        }
+    }
+
+    // Прямой обход ProgramFiles\WindowsApps (доступен повышенному демону)
+    for var in ["ProgramW6432", "ProgramFiles"] {
+        if let Some(root) = env::var_os(var) {
+            let wa = PathBuf::from(root).join("WindowsApps");
+            if let Ok(entries) = std::fs::read_dir(wa) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if name.starts_with("claude_") || name.starts_with("anthropicpbc.claude_") {
+                        let app = entry.path().join("app");
+                        push_if_file(app.join("Claude.exe"));
+                        push_if_file(app.join("claude.exe"));
+                    }
+                }
+            }
+        }
+    }
+
+    // Запущенные прямо сейчас процессы claude.exe (включая расширение VS Code)
+    let procs = super::procs::snapshot_processes();
+    for info in procs.values() {
+        let base = super::procs::exe_basename(&info.path);
+        if base.eq_ignore_ascii_case("claude.exe") {
+            let p = PathBuf::from(&info.path);
+            if p.is_absolute() {
+                push_if_file(p);
+            }
+        }
+    }
+
+    found
+}
+
+use std::os::windows::process::CommandExt;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct WfpRulePlan {
     pub allow_v4: Vec<(u32, u32)>,
     pub allow_v6: Vec<([u8; 16], u8)>,
+    pub allow_lan_v4: Vec<(u32, u32)>,
+    pub allow_lan_v6: Vec<([u8; 16], u8)>,
     pub tunnel_luids: Vec<u64>,
     pub block_v4: Vec<(u32, u32)>,
     pub block_v6: Vec<([u8; 16], u8)>,
+    pub block_webrtc_udp: bool,
+    pub strict_udp_app_paths: Vec<PathBuf>,
+    pub strict_all_app_paths: Vec<PathBuf>,
 }
 
 impl WfpRulePlan {
     pub fn total_filters(&self) -> usize {
+        let stun_rules = if self.block_webrtc_udp {
+            (domains::STUN_UDP_PORTS.len() + 1) * 2
+        } else {
+            0
+        };
         self.allow_v4.len()
             + self.allow_v6.len()
+            + self.allow_lan_v4.len()
+            + self.allow_lan_v6.len()
             + (self.tunnel_luids.len() * 2)
             + self.block_v4.len()
             + self.block_v6.len()
+            + stun_rules
+            + (self.strict_udp_app_paths.len() * 2)
+            + (self.strict_all_app_paths.len() * 2)
     }
 }
 
@@ -63,10 +266,36 @@ pub(crate) fn plan_rules(
     vpn_endpoints: &BTreeSet<String>,
     tunnel_luids: &BTreeSet<u64>,
 ) -> WfpRulePlan {
+    plan_rules_ex(targets, vpn_endpoints, tunnel_luids, false, &[], &[])
+}
+
+pub(crate) fn plan_rules_ex(
+    targets: &BTreeSet<String>,
+    vpn_endpoints: &BTreeSet<String>,
+    tunnel_luids: &BTreeSet<u64>,
+    block_webrtc_udp: bool,
+    strict_udp_app_paths: &[PathBuf],
+    strict_all_app_paths: &[PathBuf],
+) -> WfpRulePlan {
     let mut plan = WfpRulePlan {
         tunnel_luids: tunnel_luids.iter().copied().collect(),
+        block_webrtc_udp,
+        strict_udp_app_paths: strict_udp_app_paths.to_vec(),
+        strict_all_app_paths: strict_all_app_paths.to_vec(),
         ..Default::default()
     };
+    if !strict_udp_app_paths.is_empty() || !strict_all_app_paths.is_empty() {
+        for cidr in LAN_ALLOW_V4 {
+            if let Some(v4) = domains::parse_target_v4(cidr) {
+                plan.allow_lan_v4.push(v4);
+            }
+        }
+        for cidr in LAN_ALLOW_V6 {
+            if let Some(v6) = domains::parse_target_v6(cidr) {
+                plan.allow_lan_v6.push(v6);
+            }
+        }
+    }
     for ep in vpn_endpoints {
         if !domains::is_numeric_ip(ep) {
             continue;
@@ -180,8 +409,18 @@ impl WfpController {
         targets: &BTreeSet<String>,
         vpn_endpoints: &BTreeSet<String>,
         tunnel_luids: &BTreeSet<u64>,
+        block_webrtc_udp: bool,
+        strict_udp_app_paths: &[PathBuf],
+        strict_all_app_paths: &[PathBuf],
     ) -> io::Result<usize> {
-        let plan = plan_rules(targets, vpn_endpoints, tunnel_luids);
+        let plan = plan_rules_ex(
+            targets,
+            vpn_endpoints,
+            tunnel_luids,
+            block_webrtc_udp,
+            strict_udp_app_paths,
+            strict_all_app_paths,
+        );
         // SAFETY: `&mut self` даёт исключительный доступ к открытой сессии на всю транзакцию.
         let rc = unsafe { FwpmTransactionBegin0(self.engine, 0) };
         if rc != ERROR_SUCCESS {
@@ -291,6 +530,24 @@ impl WfpController {
                 WEIGHT_PERMIT_ENDPOINT,
             )?);
         }
+        for &(addr, mask) in &plan.allow_lan_v4 {
+            out_ids.push(self.add_v4_filter(
+                "Takt KS Allow LAN v4",
+                addr,
+                mask,
+                FWP_ACTION_PERMIT,
+                WEIGHT_PERMIT_LAN,
+            )?);
+        }
+        for &(addr, prefix) in &plan.allow_lan_v6 {
+            out_ids.push(self.add_v6_filter(
+                "Takt KS Allow LAN v6",
+                addr,
+                prefix,
+                FWP_ACTION_PERMIT,
+                WEIGHT_PERMIT_LAN,
+            )?);
+        }
         for &luid in &plan.tunnel_luids {
             out_ids.push(self.add_iface_filter(
                 "Takt KS Allow Tunnel v4",
@@ -321,7 +578,244 @@ impl WfpController {
                 WEIGHT_BLOCK_TARGET,
             )?);
         }
+        if plan.block_webrtc_udp {
+            for &port in domains::STUN_UDP_PORTS {
+                out_ids.push(self.add_udp_port_block(
+                    "Takt KS Block STUN UDP v4",
+                    FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+                    port,
+                )?);
+                out_ids.push(self.add_udp_port_block(
+                    "Takt KS Block STUN UDP v6",
+                    FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+                    port,
+                )?);
+            }
+            let (low, high) = domains::STUN_UDP_PORT_RANGE;
+            out_ids.push(self.add_udp_port_range_block(
+                "Takt KS Block WebRTC STUN Range v4",
+                FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+                low,
+                high,
+            )?);
+            out_ids.push(self.add_udp_port_range_block(
+                "Takt KS Block WebRTC STUN Range v6",
+                FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+                low,
+                high,
+            )?);
+        }
+        for exe_path in &plan.strict_udp_app_paths {
+            if let Ok(id) = self.add_app_udp_block(
+                "Takt KS Block App Direct UDP v4",
+                FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+                exe_path,
+            ) {
+                out_ids.push(id);
+            }
+            if let Ok(id) = self.add_app_udp_block(
+                "Takt KS Block App Direct UDP v6",
+                FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+                exe_path,
+            ) {
+                out_ids.push(id);
+            }
+        }
+        for exe_path in &plan.strict_all_app_paths {
+            if let Ok(id) = self.add_app_all_block(
+                "Takt KS Block Claude Direct All v4",
+                FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+                exe_path,
+            ) {
+                out_ids.push(id);
+            }
+            if let Ok(id) = self.add_app_all_block(
+                "Takt KS Block Claude Direct All v6",
+                FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+                exe_path,
+            ) {
+                out_ids.push(id);
+            }
+        }
         Ok(())
+    }
+
+    fn udp_protocol_condition() -> FWPM_FILTER_CONDITION0 {
+        FWPM_FILTER_CONDITION0 {
+            fieldKey: FWPM_CONDITION_IP_PROTOCOL,
+            matchType: FWP_MATCH_EQUAL,
+            conditionValue: FWP_CONDITION_VALUE0 {
+                r#type: FWP_UINT8,
+                // SAFETY: C-union допускает нулевую инициализацию, активное поле `uint8`.
+                Anonymous: unsafe {
+                    let mut u = zeroed::<windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_CONDITION_VALUE0_0>();
+                    u.uint8 = IP_PROTO_UDP;
+                    u
+                },
+            },
+        }
+    }
+
+    fn port_u16_value(port: u16) -> FWP_VALUE0 {
+        FWP_VALUE0 {
+            r#type: FWP_UINT16,
+            // SAFETY: C-union допускает нулевую инициализацию, активное поле `uint16`.
+            Anonymous: unsafe {
+                let mut u = zeroed::<
+                    windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_VALUE0_0,
+                >();
+                u.uint16 = port;
+                u
+            },
+        }
+    }
+
+    fn add_udp_port_block(&self, label: &str, layer: GUID, port: u16) -> io::Result<u64> {
+        let mut conds = [
+            Self::udp_protocol_condition(),
+            FWPM_FILTER_CONDITION0 {
+                fieldKey: FWPM_CONDITION_IP_REMOTE_PORT,
+                matchType: FWP_MATCH_EQUAL,
+                conditionValue: FWP_CONDITION_VALUE0 {
+                    r#type: FWP_UINT16,
+                    // SAFETY: C-union допускает нулевую инициализацию, активное поле `uint16`.
+                    Anonymous: unsafe {
+                        let mut u = zeroed::<windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_CONDITION_VALUE0_0>();
+                        u.uint16 = port;
+                        u
+                    },
+                },
+            },
+        ];
+        self.add_filter(
+            label,
+            layer,
+            FWP_ACTION_BLOCK,
+            WEIGHT_BLOCK_TARGET,
+            &mut conds,
+        )
+    }
+
+    fn add_udp_port_range_block(
+        &self,
+        label: &str,
+        layer: GUID,
+        low: u16,
+        high: u16,
+    ) -> io::Result<u64> {
+        let mut range = FWP_RANGE0 {
+            valueLow: Self::port_u16_value(low),
+            valueHigh: Self::port_u16_value(high),
+        };
+        let mut conds = [
+            Self::udp_protocol_condition(),
+            FWPM_FILTER_CONDITION0 {
+                fieldKey: FWPM_CONDITION_IP_REMOTE_PORT,
+                matchType: FWP_MATCH_RANGE,
+                conditionValue: FWP_CONDITION_VALUE0 {
+                    r#type: FWP_RANGE_TYPE,
+                    // SAFETY: `range` живёт до возврата `add_filter`.
+                    Anonymous: unsafe {
+                        let mut u = zeroed::<windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_CONDITION_VALUE0_0>();
+                        u.rangeValue = &mut range;
+                        u
+                    },
+                },
+            },
+        ];
+        self.add_filter(
+            label,
+            layer,
+            FWP_ACTION_BLOCK,
+            WEIGHT_BLOCK_TARGET,
+            &mut conds,
+        )
+    }
+
+    fn add_app_udp_block(&self, label: &str, layer: GUID, exe_path: &Path) -> io::Result<u64> {
+        let mut app_id: *mut FWP_BYTE_BLOB = null_mut();
+        let path_w = wide(exe_path);
+        // SAFETY: `path_w` — UTF-16 с завершающим NUL; `app_id` выделяется WFP и освобождается ниже.
+        let rc = unsafe { FwpmGetAppIdFromFileName0(path_w.as_ptr(), &mut app_id) };
+        if rc != ERROR_SUCCESS || app_id.is_null() {
+            return Err(wfp_err("Не удалось получить AppId приложения для WFP", rc));
+        }
+        let mut range = FWP_RANGE0 {
+            valueLow: Self::port_u16_value(HIGH_UDP_MIN_PORT),
+            valueHigh: Self::port_u16_value(HIGH_UDP_MAX_PORT),
+        };
+        let mut conds = [
+            FWPM_FILTER_CONDITION0 {
+                fieldKey: FWPM_CONDITION_ALE_APP_ID,
+                matchType: FWP_MATCH_EQUAL,
+                conditionValue: FWP_CONDITION_VALUE0 {
+                    r#type: FWP_BYTE_BLOB_TYPE,
+                    // SAFETY: `app_id` валиден до вызова `FwpmFreeMemory0` после `add_filter`.
+                    Anonymous: unsafe {
+                        let mut u = zeroed::<windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_CONDITION_VALUE0_0>();
+                        u.byteBlob = app_id;
+                        u
+                    },
+                },
+            },
+            Self::udp_protocol_condition(),
+            FWPM_FILTER_CONDITION0 {
+                fieldKey: FWPM_CONDITION_IP_REMOTE_PORT,
+                matchType: FWP_MATCH_RANGE,
+                conditionValue: FWP_CONDITION_VALUE0 {
+                    r#type: FWP_RANGE_TYPE,
+                    // SAFETY: `range` живёт до возврата `add_filter`.
+                    Anonymous: unsafe {
+                        let mut u = zeroed::<windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_CONDITION_VALUE0_0>();
+                        u.rangeValue = &mut range;
+                        u
+                    },
+                },
+            },
+        ];
+        let res = self.add_filter(
+            label,
+            layer,
+            FWP_ACTION_BLOCK,
+            WEIGHT_BLOCK_TARGET,
+            &mut conds,
+        );
+        // SAFETY: Освобождаем память, выделенную `FwpmGetAppIdFromFileName0`.
+        unsafe { FwpmFreeMemory0((&mut app_id as *mut *mut FWP_BYTE_BLOB).cast()) };
+        res
+    }
+
+    fn add_app_all_block(&self, label: &str, layer: GUID, exe_path: &Path) -> io::Result<u64> {
+        let mut app_id: *mut FWP_BYTE_BLOB = null_mut();
+        let path_w = wide(exe_path);
+        // SAFETY: `path_w` — UTF-16 с завершающим NUL; `app_id` выделяется WFP и освобождается ниже.
+        let rc = unsafe { FwpmGetAppIdFromFileName0(path_w.as_ptr(), &mut app_id) };
+        if rc != ERROR_SUCCESS || app_id.is_null() {
+            return Err(wfp_err("Не удалось получить AppId Claude для WFP", rc));
+        }
+        let mut cond = FWPM_FILTER_CONDITION0 {
+            fieldKey: FWPM_CONDITION_ALE_APP_ID,
+            matchType: FWP_MATCH_EQUAL,
+            conditionValue: FWP_CONDITION_VALUE0 {
+                r#type: FWP_BYTE_BLOB_TYPE,
+                // SAFETY: `app_id` валиден до вызова `FwpmFreeMemory0` после `add_filter`.
+                Anonymous: unsafe {
+                    let mut u = zeroed::<windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_CONDITION_VALUE0_0>();
+                    u.byteBlob = app_id;
+                    u
+                },
+            },
+        };
+        let res = self.add_filter(
+            label,
+            layer,
+            FWP_ACTION_BLOCK,
+            WEIGHT_BLOCK_TARGET,
+            std::slice::from_mut(&mut cond),
+        );
+        // SAFETY: Освобождаем память, выделенную `FwpmGetAppIdFromFileName0`.
+        unsafe { FwpmFreeMemory0((&mut app_id as *mut *mut FWP_BYTE_BLOB).cast()) };
+        res
     }
 
     fn add_v4_filter(
@@ -352,7 +846,7 @@ impl WfpController {
             FWPM_LAYER_ALE_AUTH_CONNECT_V4,
             action,
             weight,
-            &mut cond,
+            std::slice::from_mut(&mut cond),
         )
     }
 
@@ -387,7 +881,7 @@ impl WfpController {
             FWPM_LAYER_ALE_AUTH_CONNECT_V6,
             action,
             weight,
-            &mut cond,
+            std::slice::from_mut(&mut cond),
         )
     }
 
@@ -412,7 +906,7 @@ impl WfpController {
             layer,
             FWP_ACTION_PERMIT,
             WEIGHT_PERMIT_TUNNEL,
-            &mut cond,
+            std::slice::from_mut(&mut cond),
         )
     }
 
@@ -422,7 +916,7 @@ impl WfpController {
         layer: GUID,
         action_type: u32,
         weight: u8,
-        cond: &mut FWPM_FILTER_CONDITION0,
+        conds: &mut [FWPM_FILTER_CONDITION0],
     ) -> io::Result<u64> {
         let mut name = wide(label);
         let mut provider_key = TAKT_KS_PROVIDER_GUID;
@@ -444,8 +938,8 @@ impl WfpController {
                     u
                 },
             },
-            numFilterConditions: 1,
-            filterCondition: cond,
+            numFilterConditions: conds.len() as u32,
+            filterCondition: conds.as_mut_ptr(),
             ..Default::default()
         };
         filter.action.r#type = action_type;
@@ -582,9 +1076,31 @@ mod tests {
         assert_eq!(plan.total_filters(), 7);
         let weights = [
             std::hint::black_box(WEIGHT_PERMIT_ENDPOINT),
+            std::hint::black_box(WEIGHT_PERMIT_LAN),
             std::hint::black_box(WEIGHT_PERMIT_TUNNEL),
             std::hint::black_box(WEIGHT_BLOCK_TARGET),
         ];
-        assert!(weights[0] > weights[1] && weights[1] > weights[2]);
+        assert!(weights[0] > weights[1] && weights[1] > weights[2] && weights[2] > weights[3]);
+
+        let apps = vec![PathBuf::from(
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        )];
+        let claude_apps = vec![PathBuf::from(
+            r"C:\Users\u\AppData\Local\AnthropicClaude\claude.exe",
+        )];
+        let webrtc_plan = plan_rules_ex(&targets, &endpoints, &luids, true, &apps, &claude_apps);
+        assert_eq!(webrtc_plan.allow_lan_v4.len(), LAN_ALLOW_V4.len());
+        assert_eq!(webrtc_plan.allow_lan_v6.len(), LAN_ALLOW_V6.len());
+        assert_eq!(
+            webrtc_plan.total_filters(),
+            7 + LAN_ALLOW_V4.len() + LAN_ALLOW_V6.len() + 8 + 2 + 2
+        );
+        let app_lock_only = plan_rules_ex(&targets, &endpoints, &luids, false, &[], &claude_apps);
+        assert_eq!(app_lock_only.allow_lan_v4.len(), LAN_ALLOW_V4.len());
+        assert_eq!(app_lock_only.allow_lan_v6.len(), LAN_ALLOW_V6.len());
+        assert_eq!(
+            app_lock_only.total_filters(),
+            7 + LAN_ALLOW_V4.len() + LAN_ALLOW_V6.len() + 2
+        );
     }
 }

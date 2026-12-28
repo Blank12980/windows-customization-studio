@@ -122,6 +122,11 @@ pub(super) enum Target {
     CustomEntry(u16),
     DnsOpen(u16),
     KsService(u8),
+    VpnSelect(u16),
+    VpnDelete(u16),
+    VpnPing(u16),
+    ClaudeSwitch(u8),
+    RestartService(u8),
     /// Флажок параметра команды в редакторе меню.
     MenuOpt(u8),
     Thumb,

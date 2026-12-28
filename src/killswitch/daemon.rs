@@ -10,16 +10,17 @@ use crate::system::wide;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Stdio};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, HANDLE, HWND};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, FILETIME, HANDLE, HWND};
 use windows_sys::Win32::Security::Cryptography::{
     BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
 };
@@ -30,8 +31,8 @@ use windows_sys::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    CREATE_NO_WINDOW, GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenProcess,
+    OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Shell::{
     SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
@@ -65,7 +66,23 @@ pub(crate) enum Command {
         services: Option<Vec<String>>,
         auto_freeze: Option<bool>,
         custom_vpn_endpoint: Option<String>,
+        #[serde(default)]
+        custom_domains: Option<Vec<String>>,
+        #[serde(default)]
+        block_webrtc_udp: Option<bool>,
+        #[serde(default)]
+        strict_browser_udp_block: Option<bool>,
     },
+    VpnStart {
+        singbox_exe: String,
+        config_path: String,
+        profile_name: String,
+        mode_label: String,
+        server_ips: Vec<String>,
+        #[serde(default)]
+        owner_pid: Option<u32>,
+    },
+    VpnStop,
     Shutdown,
 }
 
@@ -314,6 +331,16 @@ pub(crate) fn local_idle_snapshot(cfg: &KillSwitchConfig) -> KillSwitchState {
         auto_freeze: cfg.auto_freeze,
         custom_vpn_endpoint: cfg.custom_vpn_endpoint.clone(),
         vpn_endpoint_ips: cfg.custom_vpn_ips.clone(),
+        custom_domains: cfg.custom_domains.clone(),
+        block_webrtc_udp: cfg.block_webrtc_udp,
+        strict_browser_udp_block: cfg.strict_browser_udp_block,
+        stun_probe_passed: None,
+        stun_leaked_ip: None,
+        vpn_managed_running: false,
+        vpn_managed_pid: None,
+        vpn_managed_profile: None,
+        vpn_managed_mode: None,
+        vpn_managed_error: None,
         last_error: None,
         daemon_running: false,
     }
@@ -324,7 +351,24 @@ pub(crate) fn run_full_self_test(data_dir: &Path, cfg: &KillSwitchConfig) -> Sel
     let mut lines = Vec::new();
     let services: BTreeSet<String> = cfg.services.iter().cloned().collect();
     let targets = domains::static_cidrs(&services);
-    let plan = wfp::plan_rules(&targets, &BTreeSet::new(), &net::tunnel_luids());
+    let strict_apps = if cfg.strict_browser_udp_block {
+        wfp::detect_browser_and_claude_exes()
+    } else {
+        Vec::new()
+    };
+    let strict_claude_apps = if services.iter().any(|s| s.eq_ignore_ascii_case("Claude")) {
+        wfp::detect_claude_exes()
+    } else {
+        Vec::new()
+    };
+    let plan = wfp::plan_rules_ex(
+        &targets,
+        &BTreeSet::new(),
+        &net::tunnel_luids(),
+        cfg.block_webrtc_udp,
+        &strict_apps,
+        &strict_claude_apps,
+    );
     lines.push((
         TestLineKind::Info,
         format!(
@@ -395,12 +439,13 @@ pub(crate) fn run_full_self_test(data_dir: &Path, cfg: &KillSwitchConfig) -> Sel
 
     let state = resp.state.clone();
     let mut own_leaked = false;
+    let mut stun_leaked = false;
     if let Some(st) = &state
         && st.is_firewall_live()
     {
         let svc_set: BTreeSet<String> = st.enabled_services.iter().cloned().collect();
-        let resolved = domains::resolve_host_ips(&svc_set);
-        if let Some(probe_ip) = domains::probe_ipv4(&resolved, &svc_set) {
+        let resolved = domains::resolve_host_ips_with_custom(&svc_set, &st.custom_domains);
+        if let Some(probe_ip) = domains::probe_ipv4_for(&resolved, &svc_set) {
             let probe = net::leak_probe(probe_ip);
             if !probe.leaking.is_empty() {
                 own_leaked = true;
@@ -408,16 +453,13 @@ pub(crate) fn run_full_self_test(data_dir: &Path, cfg: &KillSwitchConfig) -> Sel
                     "Зонд из приложения: соединение с {probe_ip} через {} прошло мимо защиты.",
                     probe.leaking.join(", ")
                 );
-                daemon_verdict.get_or_insert_with(|| msg.clone());
+                daemon_verdict = Some(msg.clone());
                 lines.push((TestLineKind::Fail, msg));
             } else if !probe.blocked.is_empty() {
                 let msg = format!(
                     "Зонд из приложения: прямое соединение с {probe_ip} через {} отклонено.",
                     probe.blocked.join(", ")
                 );
-                if daemon_verdict.is_none() {
-                    daemon_verdict = Some(msg.clone());
-                }
                 lines.push((TestLineKind::Ok, msg));
             } else {
                 lines.push((
@@ -425,6 +467,45 @@ pub(crate) fn run_full_self_test(data_dir: &Path, cfg: &KillSwitchConfig) -> Sel
                     "Зонд из приложения: не удалось выполнить прямую проверку.".into(),
                 ));
             }
+        }
+
+        let stun = net::stun_leak_probe();
+        if !stun.leaking.is_empty() {
+            stun_leaked = true;
+            let pairs: Vec<String> = stun
+                .leaking
+                .iter()
+                .map(|(iface, ip)| format!("{iface} → {ip}"))
+                .collect();
+            let msg = format!(
+                "UDP/WebRTC STUN-зонд: возможна утечка реального IP ({}).",
+                pairs.join(", ")
+            );
+            if daemon_verdict.is_none() {
+                daemon_verdict = Some(msg.clone());
+            }
+            lines.push((TestLineKind::Fail, msg));
+        } else if !stun.blocked.is_empty() {
+            lines.push((
+                TestLineKind::Ok,
+                format!(
+                    "UDP/WebRTC STUN-зонд: прямой UDP отклонён ({}).",
+                    stun.blocked.join(", ")
+                ),
+            ));
+        } else if !stun.timed_out.is_empty() {
+            lines.push((
+                TestLineKind::Ok,
+                format!(
+                    "UDP/WebRTC STUN-зонд: ответа STUN нет — утечка не зафиксирована ({}).",
+                    stun.timed_out.join(", ")
+                ),
+            ));
+        } else {
+            lines.push((
+                TestLineKind::Info,
+                "UDP/WebRTC STUN-зонд: активные физические интерфейсы не найдены.".into(),
+            ));
         }
 
         if net::check_route(net::ROUTE_PROBE_ADDRESS).is_vpn {
@@ -459,14 +540,16 @@ pub(crate) fn run_full_self_test(data_dir: &Path, cfg: &KillSwitchConfig) -> Sel
         }
     }
 
-    passed = passed && !own_leaked;
-    let verdict = daemon_verdict.unwrap_or_else(|| {
-        if passed {
-            "Фаервол WFP активен, прямой трафик к ИИ отклоняется.".into()
-        } else {
-            "Защита сейчас не действует.".into()
-        }
-    });
+    passed = passed && !own_leaked && !stun_leaked;
+    let verdict = if own_leaked {
+        "Обнаружена утечка прямого TCP-трафика мимо фаервола WFP.".into()
+    } else if stun_leaked {
+        "Обнаружена утечка реального IP через UDP/WebRTC STUN.".into()
+    } else if passed {
+        "Проверка пройдена: прямой трафик к ИИ и UDP/WebRTC блокируются.".into()
+    } else {
+        daemon_verdict.unwrap_or_else(|| "Защита сейчас не действует.".into())
+    };
 
     SelfTestReport {
         passed,
@@ -477,6 +560,43 @@ pub(crate) fn run_full_self_test(data_dir: &Path, cfg: &KillSwitchConfig) -> Sel
 }
 
 // ---- Повышенный демон -------------------------------------------------------
+
+fn is_owner_alive(pid: u32, expected_ctime: u64) -> bool {
+    if pid <= 4 {
+        return false;
+    }
+    // SAFETY: Открываем процесс только с правами запроса кода выхода и времени запуска.
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if h.is_null() {
+        return false;
+    }
+    let mut code: u32 = 0;
+    let alive = unsafe { GetExitCodeProcess(h, &mut code) } != 0 && code == STILL_ACTIVE;
+    let ctime_ok = if alive && expected_ctime != 0 {
+        let mut create: FILETIME = unsafe { std::mem::zeroed() };
+        let mut exit: FILETIME = unsafe { std::mem::zeroed() };
+        let mut kernel: FILETIME = unsafe { std::mem::zeroed() };
+        let mut user: FILETIME = unsafe { std::mem::zeroed() };
+        if unsafe { GetProcessTimes(h, &mut create, &mut exit, &mut kernel, &mut user) } != 0 {
+            let ct = (u64::from(create.dwHighDateTime) << 32) | u64::from(create.dwLowDateTime);
+            ct == expected_ctime
+        } else {
+            true
+        }
+    } else {
+        alive
+    };
+    unsafe { CloseHandle(h) };
+    alive && ctime_ok
+}
+
+struct ManagedVpnChild {
+    child: Child,
+    _job: Option<crate::vpn::core_bin::KillOnCloseJob>,
+    owner: Option<(u32, u64)>,
+    config_path: PathBuf,
+    server_ips: Vec<String>,
+}
 
 struct DaemonInner {
     data_dir: PathBuf,
@@ -494,6 +614,7 @@ struct DaemonServer {
     inner: Mutex<DaemonInner>,
     wfp: Mutex<wfp::WfpController>,
     procs: Mutex<procs::ProcessController>,
+    vpn_child: Mutex<Option<ManagedVpnChild>>,
     active_clients: AtomicUsize,
     stopped: AtomicBool,
 }
@@ -530,6 +651,16 @@ impl DaemonServer {
             auto_freeze: config.auto_freeze,
             custom_vpn_endpoint: config.custom_vpn_endpoint.clone(),
             vpn_endpoint_ips: config.custom_vpn_ips.clone(),
+            custom_domains: config.custom_domains.clone(),
+            block_webrtc_udp: config.block_webrtc_udp,
+            strict_browser_udp_block: config.strict_browser_udp_block,
+            stun_probe_passed: None,
+            stun_leaked_ip: None,
+            vpn_managed_running: false,
+            vpn_managed_pid: None,
+            vpn_managed_profile: None,
+            vpn_managed_mode: None,
+            vpn_managed_error: None,
             last_error: None,
             daemon_running: true,
         };
@@ -549,6 +680,7 @@ impl DaemonServer {
             }),
             wfp: Mutex::new(wfp_ctl),
             procs: Mutex::new(proc_ctl),
+            vpn_child: Mutex::new(None),
             active_clients: AtomicUsize::new(0),
             stopped: AtomicBool::new(false),
         });
@@ -586,7 +718,24 @@ impl DaemonServer {
         Ok(())
     }
 
+    fn stop_managed_vpn(&self, err_msg: Option<String>) {
+        if let Ok(mut slot) = self.vpn_child.lock()
+            && let Some(mut managed) = slot.take()
+        {
+            let _ = managed.child.kill();
+            let _ = managed.child.wait();
+            let _ = fs::remove_file(&managed.config_path);
+        }
+        let mut inner = self.inner.lock().unwrap();
+        inner.state.vpn_managed_running = false;
+        inner.state.vpn_managed_pid = None;
+        inner.state.vpn_managed_profile = None;
+        inner.state.vpn_managed_mode = None;
+        inner.state.vpn_managed_error = err_msg;
+    }
+
     fn cleanup_on_exit(&self, data_dir: &Path) {
+        self.stop_managed_vpn(None);
         let _ = self.procs.lock().map(|mut p| p.resume_processes(None));
         let _ = self.wfp.lock().map(|mut w| w.teardown());
         let _ = fs::remove_file(ipc_path(data_dir));
@@ -623,21 +772,46 @@ impl DaemonServer {
     }
 
     fn apply_guard(&self) -> (bool, String) {
-        let services: BTreeSet<String> = {
+        let (services, custom_domains, block_webrtc_udp, strict_browser_udp_block) = {
             let inner = self.inner.lock().unwrap();
-            inner.config.services.iter().cloned().collect()
+            (
+                inner
+                    .config
+                    .services
+                    .iter()
+                    .cloned()
+                    .collect::<BTreeSet<_>>(),
+                inner.config.custom_domains.clone(),
+                inner.config.block_webrtc_udp,
+                inner.config.strict_browser_udp_block,
+            )
         };
-        let host_ips = domains::resolve_host_ips(&services);
+        let host_ips = domains::resolve_host_ips_with_custom(&services, &custom_domains);
         let mut targets = domains::static_cidrs(&services);
         targets.extend(host_ips.iter().cloned());
 
         let mut endpoints = net::vpn_endpoint_host_routes();
         endpoints.extend(self.resolve_custom_endpoint());
+        if let Ok(slot) = self.vpn_child.lock()
+            && let Some(managed) = slot.as_ref()
+        {
+            endpoints.extend(managed.server_ips.iter().cloned());
+        }
         let endpoints: BTreeSet<String> = endpoints
             .into_iter()
             .filter(|ip| domains::is_numeric_ip(ip) && !host_ips.contains(ip))
             .collect();
         let tunnel_luids = net::tunnel_luids();
+        let strict_apps = if strict_browser_udp_block {
+            wfp::detect_browser_and_claude_exes()
+        } else {
+            Vec::new()
+        };
+        let strict_claude_apps = if services.iter().any(|s| s.eq_ignore_ascii_case("Claude")) {
+            wfp::detect_claude_exes()
+        } else {
+            Vec::new()
+        };
 
         {
             let mut inner = self.inner.lock().unwrap();
@@ -647,7 +821,14 @@ impl DaemonServer {
         let apply_res = {
             let mut wfp_ctl = self.wfp.lock().unwrap();
             wfp_ctl
-                .apply(&targets, &endpoints, &tunnel_luids)
+                .apply(
+                    &targets,
+                    &endpoints,
+                    &tunnel_luids,
+                    block_webrtc_udp,
+                    &strict_apps,
+                    &strict_claude_apps,
+                )
                 .map(|_| wfp_ctl.kernel_rule_count())
         };
 
@@ -740,10 +921,87 @@ impl DaemonServer {
     fn monitor_loop(&self) {
         let mut tick = 0u64;
         while !self.stopped.load(Ordering::Relaxed) {
+            let owner_gone = {
+                let slot = self.vpn_child.lock().unwrap();
+                slot.as_ref()
+                    .and_then(|m| m.owner)
+                    .is_some_and(|(pid, ctime)| !is_owner_alive(pid, ctime))
+            };
+            if owner_gone {
+                self.stop_managed_vpn(None);
+                let (services, custom_domains, guard_active) = {
+                    let inner = self.inner.lock().unwrap();
+                    (
+                        inner
+                            .config
+                            .services
+                            .iter()
+                            .cloned()
+                            .collect::<BTreeSet<_>>(),
+                        inner.config.custom_domains.clone(),
+                        inner.state.is_guard_active,
+                    )
+                };
+                let flush_domains = domains::all_routed_domains(&services, &custom_domains);
+                let _ = net::flush_dns_cache_for_domains(&flush_domains);
+                if !guard_active {
+                    {
+                        let mut inner = self.inner.lock().unwrap();
+                        inner.stopping = true;
+                    }
+                    self.stopped.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+
+            let exited_vpn_err = {
+                let mut slot = self.vpn_child.lock().unwrap();
+                if let Some(managed) = slot.as_mut() {
+                    match managed.child.try_wait() {
+                        Ok(None) => None,
+                        Ok(Some(status)) => {
+                            let mut err = String::new();
+                            if let Some(mut s) = managed.child.stderr.take() {
+                                let _ = s.read_to_string(&mut err);
+                            }
+                            let _ = fs::remove_file(&managed.config_path);
+                            *slot = None;
+                            let msg = if err.trim().is_empty() {
+                                format!(
+                                    "Туннель sing-box неожиданно завершился (код {}).",
+                                    status.code().unwrap_or(-1)
+                                )
+                            } else {
+                                format!(
+                                    "Туннель sing-box завершился: {}",
+                                    err.trim().chars().take(260).collect::<String>()
+                                )
+                            };
+                            Some(msg)
+                        }
+                        Err(e) => {
+                            let _ = fs::remove_file(&managed.config_path);
+                            *slot = None;
+                            Some(format!("Ошибка контроля процесса sing-box: {e}"))
+                        }
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(msg) = exited_vpn_err {
+                let mut inner = self.inner.lock().unwrap();
+                inner.state.vpn_managed_running = false;
+                inner.state.vpn_managed_pid = None;
+                inner.state.vpn_managed_profile = None;
+                inner.state.vpn_managed_mode = None;
+                inner.state.vpn_managed_error = Some(msg);
+            }
+
             let (working, idle_elapsed, busy) = {
                 let inner = self.inner.lock().unwrap();
                 (
-                    inner.state.is_guard_active,
+                    inner.state.is_guard_active || inner.state.vpn_managed_running,
                     inner.last_activity.elapsed(),
                     self.active_clients.load(Ordering::Relaxed) > 0,
                 )
@@ -906,7 +1164,8 @@ impl DaemonServer {
 
         // Раз в 60 секунд догружаем сменившиеся CDN IP-адреса.
         if tick.is_multiple_of(120) {
-            let fresh = domains::resolve_host_ips(&services);
+            let custom_domains = self.inner.lock().unwrap().config.custom_domains.clone();
+            let fresh = domains::resolve_host_ips_with_custom(&services, &custom_domains);
             let _ = self.wfp.lock().unwrap().add_target_ips(&fresh);
         }
     }
@@ -982,6 +1241,22 @@ impl DaemonServer {
                     inner.pause_deadline = None;
                 }
                 let (ok, msg) = self.apply_guard();
+                if ok {
+                    let (services, custom_domains) = {
+                        let inner = self.inner.lock().unwrap();
+                        (
+                            inner
+                                .config
+                                .services
+                                .iter()
+                                .cloned()
+                                .collect::<BTreeSet<_>>(),
+                            inner.config.custom_domains.clone(),
+                        )
+                    };
+                    let flush_domains = domains::all_routed_domains(&services, &custom_domains);
+                    let _ = net::flush_dns_cache_for_domains(&flush_domains);
+                }
                 self.refresh_idle_snapshot();
                 IpcResponse {
                     success: ok,
@@ -1100,6 +1375,9 @@ impl DaemonServer {
                 services,
                 auto_freeze,
                 custom_vpn_endpoint,
+                custom_domains,
+                block_webrtc_udp,
+                strict_browser_udp_block,
             } => {
                 let mut parsed_endpoint: Option<String> = None;
                 if let Some(raw) = custom_vpn_endpoint {
@@ -1150,6 +1428,28 @@ impl DaemonServer {
                         }
                         inner.config.custom_vpn_endpoint = value.clone();
                         inner.state.custom_vpn_endpoint = value;
+                    }
+                    if let Some(cd) = custom_domains {
+                        let norm = domains::normalize_custom_domains(&cd);
+                        if norm != inner.config.custom_domains {
+                            needs_reload = true;
+                        }
+                        inner.config.custom_domains = norm.clone();
+                        inner.state.custom_domains = norm;
+                    }
+                    if let Some(bw) = block_webrtc_udp {
+                        if bw != inner.config.block_webrtc_udp {
+                            needs_reload = true;
+                        }
+                        inner.config.block_webrtc_udp = bw;
+                        inner.state.block_webrtc_udp = bw;
+                    }
+                    if let Some(sb) = strict_browser_udp_block {
+                        if sb != inner.config.strict_browser_udp_block {
+                            needs_reload = true;
+                        }
+                        inner.config.strict_browser_udp_block = sb;
+                        inner.state.strict_browser_udp_block = sb;
                     }
                     let dir = inner.data_dir.clone();
                     let _ = inner.config.save_to(&dir);
@@ -1235,7 +1535,205 @@ impl DaemonServer {
                     state: Some(self.snapshot()),
                 }
             }
+            Command::VpnStart {
+                singbox_exe,
+                config_path,
+                profile_name,
+                mode_label,
+                server_ips,
+                owner_pid,
+            } => {
+                self.stop_managed_vpn(None);
+                let exe = PathBuf::from(&singbox_exe);
+                let cfg = PathBuf::from(&config_path);
+                if !exe.is_file() || !cfg.is_file() {
+                    return IpcResponse {
+                        success: false,
+                        message: "Не найден sing-box.exe или файл конфигурации туннеля.".into(),
+                        state: Some(self.snapshot()),
+                    };
+                }
+                crate::vpn::core_bin::kill_stale_singbox_at(&exe);
+                let guard_live = {
+                    let inner = self.inner.lock().unwrap();
+                    inner.state.is_guard_active && !inner.state.is_paused
+                };
+                // Сначала добавляем IP VPN-сервера в белый список WFP (до запуска sing-box).
+                if guard_live {
+                    let endpoints_extra: BTreeSet<String> = server_ips.iter().cloned().collect();
+                    let (services, custom_domains, block_webrtc_udp, strict_browser_udp_block) = {
+                        let inner = self.inner.lock().unwrap();
+                        (
+                            inner
+                                .config
+                                .services
+                                .iter()
+                                .cloned()
+                                .collect::<BTreeSet<_>>(),
+                            inner.config.custom_domains.clone(),
+                            inner.config.block_webrtc_udp,
+                            inner.config.strict_browser_udp_block,
+                        )
+                    };
+                    let host_ips =
+                        domains::resolve_host_ips_with_custom(&services, &custom_domains);
+                    let mut targets = domains::static_cidrs(&services);
+                    targets.extend(host_ips.iter().cloned());
+                    let mut endpoints = net::vpn_endpoint_host_routes();
+                    endpoints.extend(self.resolve_custom_endpoint());
+                    endpoints.extend(endpoints_extra);
+                    let endpoints: BTreeSet<String> = endpoints
+                        .into_iter()
+                        .filter(|ip| domains::is_numeric_ip(ip) && !host_ips.contains(ip))
+                        .collect();
+                    let strict_apps = if strict_browser_udp_block {
+                        wfp::detect_browser_and_claude_exes()
+                    } else {
+                        Vec::new()
+                    };
+                    let strict_claude_apps =
+                        if services.iter().any(|s| s.eq_ignore_ascii_case("Claude")) {
+                            wfp::detect_claude_exes()
+                        } else {
+                            Vec::new()
+                        };
+                    let _ = self.wfp.lock().unwrap().apply(
+                        &targets,
+                        &endpoints,
+                        &net::tunnel_luids(),
+                        block_webrtc_udp,
+                        &strict_apps,
+                        &strict_claude_apps,
+                    );
+                }
+
+                let mut child = match std::process::Command::new(&exe)
+                    .args(["run", "-c"])
+                    .arg(&cfg)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn()
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = fs::remove_file(&cfg);
+                        return IpcResponse {
+                            success: false,
+                            message: format!("Не удалось запустить sing-box: {e}"),
+                            state: Some(self.snapshot()),
+                        };
+                    }
+                };
+                let job = crate::vpn::core_bin::attach_kill_on_close(&child);
+                thread::sleep(Duration::from_millis(450));
+                if let Ok(Some(status)) = child.try_wait() {
+                    drop(job);
+                    let mut err = String::new();
+                    if let Some(mut s) = child.stderr.take() {
+                        let _ = s.read_to_string(&mut err);
+                    }
+                    let _ = fs::remove_file(&cfg);
+                    let reason = if err.trim().is_empty() {
+                        format!(
+                            "sing-box завершился сразу после запуска (код {}).",
+                            status.code().unwrap_or(-1)
+                        )
+                    } else {
+                        err.trim().chars().take(320).collect()
+                    };
+                    self.inner.lock().unwrap().state.vpn_managed_error = Some(reason.clone());
+                    return IpcResponse {
+                        success: false,
+                        message: reason,
+                        state: Some(self.snapshot()),
+                    };
+                }
+                let pid = child.id();
+                let owner = owner_pid.map(|opid| {
+                    let ctime = procs::snapshot_processes()
+                        .get(&opid)
+                        .map_or(0, |p| p.creation_time);
+                    (opid, ctime)
+                });
+                *self.vpn_child.lock().unwrap() = Some(ManagedVpnChild {
+                    child,
+                    _job: job,
+                    owner,
+                    config_path: cfg,
+                    server_ips,
+                });
+                {
+                    let mut inner = self.inner.lock().unwrap();
+                    inner.state.vpn_managed_running = true;
+                    inner.state.vpn_managed_pid = Some(pid);
+                    inner.state.vpn_managed_profile = Some(profile_name.clone());
+                    inner.state.vpn_managed_mode = Some(mode_label.clone());
+                    inner.state.vpn_managed_error = None;
+                }
+                if guard_live {
+                    // Обновим LUID нового интерфейса takt-tun.
+                    thread::sleep(Duration::from_millis(300));
+                    let _ = self.apply_guard();
+                }
+                {
+                    let (services, custom_domains) = {
+                        let inner = self.inner.lock().unwrap();
+                        (
+                            inner
+                                .config
+                                .services
+                                .iter()
+                                .cloned()
+                                .collect::<BTreeSet<_>>(),
+                            inner.config.custom_domains.clone(),
+                        )
+                    };
+                    let flush_domains = domains::all_routed_domains(&services, &custom_domains);
+                    let _ = net::flush_dns_cache_for_domains(&flush_domains);
+                }
+                self.refresh_idle_snapshot();
+                IpcResponse {
+                    success: true,
+                    message: format!("VPN «{profile_name}» запущен ({mode_label})."),
+                    state: Some(self.snapshot()),
+                }
+            }
+            Command::VpnStop => {
+                self.stop_managed_vpn(None);
+                let guard_live = {
+                    let inner = self.inner.lock().unwrap();
+                    inner.state.is_guard_active && !inner.state.is_paused
+                };
+                if guard_live {
+                    let _ = self.apply_guard();
+                }
+                {
+                    let (services, custom_domains) = {
+                        let inner = self.inner.lock().unwrap();
+                        (
+                            inner
+                                .config
+                                .services
+                                .iter()
+                                .cloned()
+                                .collect::<BTreeSet<_>>(),
+                            inner.config.custom_domains.clone(),
+                        )
+                    };
+                    let flush_domains = domains::all_routed_domains(&services, &custom_domains);
+                    let _ = net::flush_dns_cache_for_domains(&flush_domains);
+                }
+                self.refresh_idle_snapshot();
+                IpcResponse {
+                    success: true,
+                    message: "VPN-туннель остановлен.".into(),
+                    state: Some(self.snapshot()),
+                }
+            }
             Command::Shutdown => {
+                self.stop_managed_vpn(None);
                 self.teardown_firewall();
                 let _ = self.procs.lock().unwrap().resume_processes(None);
                 {
@@ -1283,8 +1781,8 @@ impl DaemonServer {
 
         let mut passed = rule_count > 0;
         let svc_set: BTreeSet<String> = current.enabled_services.iter().cloned().collect();
-        let resolved = domains::resolve_host_ips(&svc_set);
-        if let Some(probe_ip) = domains::probe_ipv4(&resolved, &svc_set) {
+        let resolved = domains::resolve_host_ips_with_custom(&svc_set, &current.custom_domains);
+        if let Some(probe_ip) = domains::probe_ipv4_for(&resolved, &svc_set) {
             let probe = net::leak_probe(probe_ip);
             if !probe.leaking.is_empty() {
                 lines.push(format!(
@@ -1313,6 +1811,38 @@ impl DaemonServer {
             lines.push("[INFO] Зонд из службы: не удалось подобрать адрес для проверки.".into());
         }
 
+        let stun = net::stun_leak_probe();
+        if !stun.leaking.is_empty() {
+            let pairs: Vec<String> = stun
+                .leaking
+                .iter()
+                .map(|(iface, ip)| format!("{iface} → {ip}"))
+                .collect();
+            let first_ip = stun.leaking[0].1.clone();
+            lines.push(format!(
+                "[FAIL] STUN-зонд из службы: утечка UDP/WebRTC ({}).",
+                pairs.join(", ")
+            ));
+            let mut inner = self.inner.lock().unwrap();
+            inner.state.stun_probe_passed = Some(false);
+            inner.state.stun_leaked_ip = Some(first_ip);
+            passed = false;
+        } else if !stun.blocked.is_empty() || !stun.timed_out.is_empty() {
+            let ifaces = if !stun.blocked.is_empty() {
+                stun.blocked.join(", ")
+            } else {
+                stun.timed_out.join(", ")
+            };
+            lines.push(format!(
+                "[OK] STUN-зонд из службы: утечка UDP/WebRTC не зафиксирована ({ifaces})."
+            ));
+            let mut inner = self.inner.lock().unwrap();
+            inner.state.stun_probe_passed = Some(true);
+            inner.state.stun_leaked_ip = None;
+        } else {
+            lines.push("[INFO] STUN-зонд из службы: нет активных физических интерфейсов.".into());
+        }
+
         if route.tunnel_mode == net::TunnelMode::SystemProxy {
             lines.push(
                 "[WARN] VPN работает как System Proxy без TUN: прямой трафик к ИИ блокируется, но авто-заморозка не сработает.".into(),
@@ -1322,6 +1852,54 @@ impl DaemonServer {
                 "[INFO] Туннель не поднят: ИИ-сервисы сейчас заблокированы, это штатное поведение."
                     .into(),
             );
+        }
+
+        let v6_phys = net::physical_global_ipv6_adapters();
+        if !v6_phys.is_empty() {
+            let names: BTreeSet<&str> = v6_phys.iter().map(|(n, _)| n.as_str()).collect();
+            let list: Vec<&str> = names.into_iter().collect();
+            lines.push(format!(
+                "[WARN] Обнаружен глобальный IPv6 на физическом адаптере ({}) — возможна утечка мимо IPv4-туннеля.",
+                list.join(", ")
+            ));
+        }
+
+        let egress =
+            crate::port_diag::inspect_ai_process_egress(crate::vpn::DEFAULT_LOCAL_PROXY_PORT);
+        for item in egress {
+            if !current
+                .enabled_services
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(&item.category))
+            {
+                continue;
+            }
+            match item.kind {
+                crate::port_diag::EgressKind::Physical | crate::port_diag::EgressKind::Mixed => {
+                    let adapter_text = if item.physical_adapters.is_empty() {
+                        "физический адаптер".into()
+                    } else {
+                        item.physical_adapters.join(", ")
+                    };
+                    lines.push(format!(
+                        "[WARN] {}: прямые соединения мимо туннеля ({} сок., {adapter_text}). Перезапустите приложение, чтобы закрыть соединения, открытые до VPN.",
+                        item.category, item.physical_sockets
+                    ));
+                }
+                crate::port_diag::EgressKind::Tunnel => {
+                    lines.push(format!(
+                        "[OK] {}: активные соединения идут через туннель ({} сок.).",
+                        item.category, item.tunnel_sockets
+                    ));
+                }
+                crate::port_diag::EgressKind::LocalProxy => {
+                    lines.push(format!(
+                        "[OK] {}: трафик идёт через локальный прокси ({} сок.).",
+                        item.category, item.local_proxy_sockets
+                    ));
+                }
+                crate::port_diag::EgressKind::Idle => {}
+            }
         }
         lines.push(format!(
             "[INFO] Защищаемых процессов: {}.",
@@ -1506,6 +2084,9 @@ pub(crate) fn cli_mode() -> Option<i32> {
                             services: Some(valid),
                             auto_freeze: None,
                             custom_vpn_endpoint: None,
+                            custom_domains: None,
+                            block_webrtc_udp: None,
+                            strict_browser_udp_block: None,
                         },
                         Duration::from_secs(20),
                     ) {
@@ -1556,6 +2137,9 @@ pub(crate) fn cli_mode() -> Option<i32> {
                             services: None,
                             auto_freeze: None,
                             custom_vpn_endpoint: Some(ep),
+                            custom_domains: None,
+                            block_webrtc_udp: None,
+                            strict_browser_udp_block: None,
                         },
                         Duration::from_secs(20),
                     ) {
@@ -1623,6 +2207,9 @@ pub(crate) fn cli_mode() -> Option<i32> {
                             services: None,
                             auto_freeze: Some(on),
                             custom_vpn_endpoint: None,
+                            custom_domains: None,
+                            block_webrtc_udp: None,
+                            strict_browser_udp_block: None,
                         },
                         Duration::from_secs(10),
                     ) {

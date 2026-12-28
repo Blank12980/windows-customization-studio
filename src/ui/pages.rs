@@ -112,7 +112,9 @@ impl App {
             Page::NetDiag => self.page_net_diag(ui),
             Page::Dns => self.page_dns(ui),
             Page::Proxy => self.page_proxy(ui),
+            Page::Vpn => self.page_vpn(ui),
             Page::KillSwitch => self.page_killswitch(ui),
+            Page::ClaudeEnv => self.page_claude_env(ui),
             Page::Ai => self.page_ai(ui),
             Page::Strategy => self.page_strategy(ui),
             Page::Catalogue => self.page_catalogue(ui),
@@ -832,11 +834,19 @@ impl App {
                 (Page::Dns, "Свой DNS-сервер для домена и проверка DoH."),
                 (Page::Proxy, "Прокси только для выбранного приложения."),
                 (
+                    Page::Vpn,
+                    "Свои конфиги VPN и прокси (VLESS, WireGuard, Trojan, SS, VMess, Hysteria2, SOCKS5, HTTP) и Split TUN.",
+                ),
+                (
                     Page::KillSwitch,
-                    "Защита трафика ИИ: только через VPN-туннель, белый список и заморозка процессов.",
+                    "Защита трафика ИИ: только через VPN-туннель, анти-WebRTC/UDP и заморозка процессов.",
                 ),
             ],
             _ => &[
+                (
+                    Page::ClaudeEnv,
+                    "Приватность Claude Code, Claude Desktop (1p/3p, ярлыки) и аудит утечек.",
+                ),
                 (Page::Ai, "Адрес провайдера, модель и ключ API."),
                 (
                     Page::Strategy,

@@ -1,9 +1,11 @@
 use super::kit::TextInput;
 use super::*;
 use crate::{
-    ai, diag, dns, http, integrations, killswitch, menu, network, profiles, proxy, transfer,
+    ai, claude_env, diag, dns, http, integrations, killswitch, menu, network, port_diag, profiles,
+    proxy, transfer, vpn,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,7 +17,11 @@ pub(super) const LEDGER_DNS: WPARAM = 16;
 const ADAPTERS: WPARAM = 17;
 const TCP: WPARAM = 18;
 pub(super) const EFFECTS_WRITE: WPARAM = 19;
-pub(super) const LAST_JOB: WPARAM = EFFECTS_WRITE;
+pub(super) const VPN_CMD: WPARAM = 20;
+pub(super) const VPN_PING: WPARAM = 21;
+pub(super) const CLAUDE_AUDIT: WPARAM = 22;
+pub(super) const CLAUDE_ACTION: WPARAM = 23;
+pub(super) const LAST_JOB: WPARAM = CLAUDE_ACTION;
 
 type Job<T> = Option<Receiver<io::Result<T>>>;
 
@@ -48,6 +54,10 @@ pub(super) enum Field {
     SqmRouter,
     SqmPass,
     KsVpnEndpoint,
+    CustomDomains,
+    VpnName,
+    VpnConfig,
+    VpnPort,
     DpiListItem,
     TgProxyHost,
     TgProxyPort,
@@ -61,7 +71,7 @@ pub(super) enum Field {
 }
 
 impl Field {
-    pub(super) const ALL: [Self; 27] = [
+    pub(super) const ALL: [Self; 31] = [
         Self::Url,
         Self::Sha,
         Self::Base,
@@ -79,6 +89,10 @@ impl Field {
         Self::SqmRouter,
         Self::SqmPass,
         Self::KsVpnEndpoint,
+        Self::CustomDomains,
+        Self::VpnName,
+        Self::VpnConfig,
+        Self::VpnPort,
         Self::DpiListItem,
         Self::TgProxyHost,
         Self::TgProxyPort,
@@ -115,6 +129,12 @@ impl Field {
             Self::SqmRouter => "Адрес OpenWrt (например http://192.168.1.1)",
             Self::SqmPass => "Пароль root роутера OpenWrt",
             Self::KsVpnEndpoint => "vless://… , ss://… , trojan://… , vmess://… или IP:порт",
+            Self::CustomDomains => "example.org, api.example.net (через запятую)",
+            Self::VpnName => "Название профиля (необязательно)",
+            Self::VpnConfig => {
+                "vless://, trojan://, ss://, vmess://, hy2://, socks5://, http://, WireGuard .conf, JSON"
+            }
+            Self::VpnPort => "10809 (не 7890)",
             Self::DpiListItem => "Домен (youtube.com) или IP/CIDR для ipset-exclude",
             Self::TgProxyHost => "127.0.0.1 или 0.0.0.0",
             Self::TgProxyPort => "1443",
@@ -142,6 +162,7 @@ pub(super) struct KillSwitchUi {
     pub config: killswitch::KillSwitchConfig,
     pub external_ip: String,
     pub external_country: String,
+    pub last_geo: Option<killswitch::GeoIpInfo>,
     pub last_ip_key: String,
     pub last_ip_fetch: Option<Instant>,
     pub last_idle_scan: Option<Instant>,
@@ -159,6 +180,64 @@ pub(super) struct KsCmdWork {
     pub error: bool,
     pub state: Option<killswitch::KillSwitchState>,
     pub sync_vpn_field: bool,
+}
+
+type VpnPingResult = Vec<(String, Option<u32>)>;
+
+#[derive(Default)]
+pub(super) struct VpnUi {
+    pub store: vpn::VpnStore,
+    pub singbox_exe: Option<PathBuf>,
+    pub singbox_version: Option<String>,
+    pub local_runner: vpn::core_bin::LocalProxyRunner,
+    pub health: vpn::health::HealthTracker,
+    pub connect_best_after_ping: bool,
+    pub last_error: Option<String>,
+    pub cmd_job: Option<Receiver<io::Result<VpnCmdWork>>>,
+    pub ping_job: Option<Receiver<io::Result<VpnPingResult>>>,
+}
+
+pub(super) enum VpnCmdWork {
+    CoreInstalled {
+        exe: PathBuf,
+        version: Option<String>,
+    },
+    ConnectedManaged {
+        message: String,
+        error: bool,
+        state: Option<killswitch::KillSwitchState>,
+    },
+    Disconnected {
+        message: String,
+        state: Option<killswitch::KillSwitchState>,
+    },
+}
+
+#[derive(Default)]
+pub(super) struct ClaudeEnvUi {
+    pub desktop: claude_env::ClaudeDesktopInfo,
+    pub code: claude_env::ClaudeCodeStatus,
+    pub env_snapshot: Option<claude_env::LocalEnvSnapshot>,
+    pub unproxied: Vec<claude_env::UnproxiedService>,
+    pub audit: Vec<claude_env::AuditItem>,
+    pub has_audit: bool,
+    pub audit_job: Option<Receiver<io::Result<ClaudeAuditWork>>>,
+    pub action_job: Option<Receiver<io::Result<ClaudeActionWork>>>,
+}
+
+pub(super) struct ClaudeAuditWork {
+    pub desktop: claude_env::ClaudeDesktopInfo,
+    pub code: claude_env::ClaudeCodeStatus,
+    pub env_snapshot: claude_env::LocalEnvSnapshot,
+    pub unproxied: Vec<claude_env::UnproxiedService>,
+    pub audit: Vec<claude_env::AuditItem>,
+    pub geo: Option<killswitch::GeoIpInfo>,
+}
+
+pub(super) struct ClaudeActionWork {
+    pub message: String,
+    pub error: bool,
+    pub refresh: bool,
 }
 
 #[derive(Default)]
@@ -195,6 +274,7 @@ pub(super) struct Tools {
     pub browser: proxy::Browser,
     pub socks5_remote_dns: bool,
     pub disable_quic: bool,
+    pub disable_webrtc_leak: bool,
     pub proxy_apps: Vec<proxy::AppSupport>,
     pub bench_job: Option<Receiver<io::Result<BenchWork>>>,
     pub benchmarks: diag::BenchmarkStore,
@@ -203,6 +283,8 @@ pub(super) struct Tools {
     pub sqm_state: Option<diag::SqmSettings>,
     pub explorer_job: Option<Receiver<io::Result<()>>>,
     pub ks: KillSwitchUi,
+    pub vpn: VpnUi,
+    pub claude: ClaudeEnvUi,
     pub integrations: Option<integrations::IntegrationSnapshot>,
     pub integrations_checked_at: Option<Instant>,
     pub integrations_job: Option<Receiver<io::Result<integrations::IntegrationSnapshot>>>,
@@ -270,11 +352,15 @@ pub(super) struct Download {
 impl Tools {
     pub fn init(&mut self) {
         self.socks5_remote_dns = true;
+        self.disable_webrtc_leak = true;
         self.channel_store = network::ChannelStore::load().unwrap_or_default();
         self.benchmarks = diag::BenchmarkStore::load();
         let ks_cfg = killswitch::KillSwitchConfig::load();
         if let Some(host) = &ks_cfg.custom_vpn_endpoint {
             self.set(Field::KsVpnEndpoint, host);
+        }
+        if !ks_cfg.custom_domains.is_empty() {
+            self.set(Field::CustomDomains, &ks_cfg.custom_domains.join(", "));
         }
         self.ks.external_ip = if ks_cfg.show_external_ip {
             "…".into()
@@ -291,7 +377,22 @@ impl Tools {
         self.ks.state.prevented_leak_count = ks_cfg.prevented_leak_count;
         self.ks.state.custom_vpn_endpoint = ks_cfg.custom_vpn_endpoint.clone();
         self.ks.state.vpn_endpoint_ips = ks_cfg.custom_vpn_ips.clone();
+        self.ks.state.custom_domains = ks_cfg.custom_domains.clone();
+        self.ks.state.block_webrtc_udp = ks_cfg.block_webrtc_udp;
+        self.ks.state.strict_browser_udp_block = ks_cfg.strict_browser_udp_block;
         self.ks.config = ks_cfg;
+
+        if let Ok(dir) = profiles::data_dir() {
+            let store = vpn::VpnStore::load_from(&dir);
+            self.set(Field::VpnPort, &store.local_proxy_port.to_string());
+            self.vpn.singbox_exe =
+                vpn::core_bin::locate_singbox(store.custom_singbox_path.as_deref());
+            self.vpn.store = store;
+        } else {
+            self.set(Field::VpnPort, &vpn::DEFAULT_LOCAL_PROXY_PORT.to_string());
+        }
+        let cc_path = claude_env::claude_code_settings_path();
+        self.claude.code = claude_env::read_claude_code_status(&cc_path);
     }
 
     /// Поле изменено пользователем. `true`, если от этого устарел черновик или фильтр.
@@ -882,6 +983,17 @@ impl App {
             Action::ProxySocksDns => {
                 self.tools.socks5_remote_dns = !self.tools.socks5_remote_dns;
             }
+            Action::ProxyWebRtcToggle => {
+                self.tools.disable_webrtc_leak = !self.tools.disable_webrtc_leak;
+            }
+            Action::ProxyFillTaktVpn => {
+                let url = self.tools.vpn.store.local_proxy_url();
+                self.tools.set(Field::ProxyUrl, &url);
+                self.feedback = Some((
+                    false,
+                    format!("Подставлен локальный прокси VPN Такта: {url}."),
+                ));
+            }
             Action::ProxyAuth => {
                 self.tools.proxy_has_auth = proxy::has_local_auth();
                 if self.tools.proxy_has_auth {
@@ -928,6 +1040,7 @@ impl App {
                         self.tools.browser = profile.browser;
                         self.tools.socks5_remote_dns = profile.socks5_remote_dns;
                         self.tools.disable_quic = profile.disable_quic_for_http;
+                        self.tools.disable_webrtc_leak = profile.disable_webrtc_leak;
                         self.tools.set(Field::ProxyUrl, &profile.endpoint);
                         self.tools
                             .set(Field::ProxyDomains, &profile.domains.join(", "));
@@ -938,12 +1051,41 @@ impl App {
                     }
                 }
             }
+            Action::VpnInstallCore
+            | Action::VpnConnectToggle
+            | Action::VpnConnectBest
+            | Action::VpnAddConfig
+            | Action::VpnImportFile
+            | Action::VpnPasteClipboard
+            | Action::VpnPingAll
+            | Action::VpnMode
+            | Action::VpnSavePort
+            | Action::VpnAutoPickPort
+            | Action::VpnSaveDomains
+            | Action::VpnToggleAutoKs
+            | Action::VpnToggleBlockStun => self.command_vpn(action)?,
+            Action::ClaudeRunAudit
+            | Action::ClaudeApplyPrivacy
+            | Action::ClaudeCopyReport
+            | Action::ClaudeRestartAllUnproxied
+            | Action::ClaudeRestartViaProxy
+            | Action::ClaudeOpenTimeSettings
+            | Action::ClaudeOpenRegionSettings
+            | Action::ClaudeBindProxy
+            | Action::ClaudeUnbindProxy
+            | Action::ClaudeLaunchDesktop
+            | Action::ClaudeRepairShortcuts
+            | Action::ClaudeOpenConfigDir
+            | Action::ClaudeToggleMode => self.command_claude_env(action)?,
             Action::KsToggleGuard
             | Action::KsPause
             | Action::KsUnpause
             | Action::KsSelfTest
             | Action::KsSaveVpn
             | Action::KsClearVpn
+            | Action::KsSaveCustomDomains
+            | Action::KsToggleWebRtcUdp
+            | Action::KsToggleStrictUdp
             | Action::KsAutoFreeze
             | Action::KsSoundAlerts
             | Action::KsShowExternalIp
@@ -960,10 +1102,13 @@ impl App {
             return;
         }
         unsafe {
-            let need = self.page == Page::KillSwitch || self.tools.ks.state.is_guard_active;
+            let active =
+                self.tools.ks.state.is_guard_active || self.tools.ks.state.vpn_managed_running;
+            let need =
+                matches!(self.page, Page::KillSwitch | Page::Vpn | Page::ClaudeEnv) || active;
             if need && self.visible() {
                 SetTimer(self.hwnd, KILLSWITCH_TIMER, 1000, None);
-            } else if !self.tools.ks.state.is_guard_active {
+            } else if !active {
                 KillTimer(self.hwnd, KILLSWITCH_TIMER);
             } else {
                 // Защита активна, даже если окно свёрнуто — отслеживаем обрывы VPN для уведомлений.
@@ -1042,10 +1187,19 @@ impl App {
         self.tools.ks.config.auto_freeze = state.auto_freeze;
         self.tools.ks.config.prevented_leak_count = state.prevented_leak_count;
         self.tools.ks.config.custom_vpn_endpoint = state.custom_vpn_endpoint.clone();
+        self.tools.ks.config.custom_domains = state.custom_domains.clone();
+        self.tools.ks.config.block_webrtc_udp = state.block_webrtc_udp;
+        self.tools.ks.config.strict_browser_udp_block = state.strict_browser_udp_block;
         self.tools.ks.state = state;
         self.update_conflicts();
         self.killswitch_timer();
         self.refresh_ks_external_ip();
+    }
+
+    fn active_vpn_proxy_addr(&self) -> Option<String> {
+        let active =
+            self.tools.ks.state.vpn_managed_running || self.tools.vpn.local_runner.pid().is_some();
+        active.then(|| format!("127.0.0.1:{}", self.tools.vpn.store.local_proxy_port))
     }
 
     fn refresh_ks_external_ip(&mut self) {
@@ -1057,11 +1211,13 @@ impl App {
         if self.tools.ks.ip_job.is_some() {
             return;
         }
+        let proxy_addr = self.active_vpn_proxy_addr();
         let key = format!(
-            "{}|{}|{}",
+            "{}|{}|{}|{}",
             self.tools.ks.state.current_interface,
             self.tools.ks.state.is_vpn,
-            self.tools.ks.state.is_breached
+            self.tools.ks.state.is_breached,
+            proxy_addr.as_deref().unwrap_or("")
         );
         let ready = self
             .tools
@@ -1073,7 +1229,11 @@ impl App {
         }
         self.tools.ks.last_ip_key = key;
         self.tools.ks.last_ip_fetch = Some(Instant::now());
-        if let Ok(rx) = spawn(self.hwnd, 10, || Ok(killswitch::net::fetch_public_ip())) {
+        if let Ok(rx) = spawn(self.hwnd, 10, move || {
+            Ok(killswitch::net::fetch_public_ip_via_proxy(
+                proxy_addr.as_deref(),
+            ))
+        }) {
             self.tools.ks.ip_job = Some(rx);
         }
     }
@@ -1102,6 +1262,9 @@ impl App {
                         services: Some(normalized),
                         auto_freeze: None,
                         custom_vpn_endpoint: None,
+                        custom_domains: None,
+                        block_webrtc_udp: None,
+                        strict_browser_udp_block: None,
                     },
                     Duration::from_secs(20),
                 )?;
@@ -1262,6 +1425,9 @@ impl App {
                                 services: None,
                                 auto_freeze: None,
                                 custom_vpn_endpoint: Some(raw),
+                                custom_domains: None,
+                                block_webrtc_udp: None,
+                                strict_browser_udp_block: None,
                             },
                             Duration::from_secs(20),
                         )?;
@@ -1318,6 +1484,65 @@ impl App {
                     }
                 }
             }
+            Action::KsSaveCustomDomains => {
+                self.save_custom_domains_common()?;
+            }
+            Action::KsToggleWebRtcUdp => {
+                let next = !self.tools.ks.config.block_webrtc_udp;
+                self.tools.ks.config.block_webrtc_udp = next;
+                self.tools.ks.state.block_webrtc_udp = next;
+                self.tools.ks.config.save()?;
+                if killswitch::is_daemon_alive(&data_dir) && self.tools.ks.cmd_job.is_none() {
+                    self.tools.ks.cmd_job = Some(spawn(self.hwnd, 8, move || {
+                        let resp = killswitch::send_command(
+                            &data_dir,
+                            killswitch::Command::Configure {
+                                services: None,
+                                auto_freeze: None,
+                                custom_vpn_endpoint: None,
+                                custom_domains: None,
+                                block_webrtc_udp: Some(next),
+                                strict_browser_udp_block: None,
+                            },
+                            Duration::from_secs(20),
+                        )?;
+                        Ok(KsCmdWork {
+                            message: resp.message,
+                            error: !resp.success,
+                            state: resp.state,
+                            sync_vpn_field: false,
+                        })
+                    })?);
+                }
+            }
+            Action::KsToggleStrictUdp => {
+                let next = !self.tools.ks.config.strict_browser_udp_block;
+                self.tools.ks.config.strict_browser_udp_block = next;
+                self.tools.ks.state.strict_browser_udp_block = next;
+                self.tools.ks.config.save()?;
+                if killswitch::is_daemon_alive(&data_dir) && self.tools.ks.cmd_job.is_none() {
+                    self.tools.ks.cmd_job = Some(spawn(self.hwnd, 8, move || {
+                        let resp = killswitch::send_command(
+                            &data_dir,
+                            killswitch::Command::Configure {
+                                services: None,
+                                auto_freeze: None,
+                                custom_vpn_endpoint: None,
+                                custom_domains: None,
+                                block_webrtc_udp: None,
+                                strict_browser_udp_block: Some(next),
+                            },
+                            Duration::from_secs(20),
+                        )?;
+                        Ok(KsCmdWork {
+                            message: resp.message,
+                            error: !resp.success,
+                            state: resp.state,
+                            sync_vpn_field: false,
+                        })
+                    })?);
+                }
+            }
             Action::KsAutoFreeze => {
                 let next = !self.tools.ks.config.auto_freeze;
                 self.tools.ks.config.auto_freeze = next;
@@ -1331,6 +1556,9 @@ impl App {
                                 services: None,
                                 auto_freeze: Some(next),
                                 custom_vpn_endpoint: None,
+                                custom_domains: None,
+                                block_webrtc_udp: None,
+                                strict_browser_udp_block: None,
                             },
                             Duration::from_secs(10),
                         )?;
@@ -1449,12 +1677,13 @@ impl App {
     }
 
     fn proxy_profile(&self) -> io::Result<proxy::Profile> {
-        proxy::Profile::with_options(
+        proxy::Profile::with_full_options(
             self.tools.browser,
             &self.tools.get(Field::ProxyUrl),
             &self.tools.get(Field::ProxyDomains),
             self.tools.socks5_remote_dns,
             self.tools.disable_quic,
+            self.tools.disable_webrtc_leak,
         )
     }
 
@@ -2097,6 +2326,9 @@ impl App {
                             }
                             self.feedback = Some((!report.passed, report.verdict.clone()));
                             self.tools.ks.last_self_test = Some(report);
+                            if self.tools.claude.audit_job.is_none() {
+                                self.refresh_claude_env(false);
+                            }
                         }
                         Ok(Err(error)) => self.report(Err(error), ""),
                         Err(mpsc::TryRecvError::Disconnected) => {
@@ -2110,12 +2342,14 @@ impl App {
                 if let Some(job) = self.tools.ks.ip_job.take() {
                     match job.try_recv() {
                         Ok(Ok(Some(info))) => {
-                            self.tools.ks.external_ip = info.ip;
-                            self.tools.ks.external_country = info.label;
+                            self.tools.ks.external_ip = info.ip.clone();
+                            self.tools.ks.external_country = info.label.clone();
+                            self.tools.ks.last_geo = Some(info);
                         }
                         Ok(Ok(None)) | Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {
                             self.tools.ks.external_ip = "IP не определён".into();
                             self.tools.ks.external_country = "страна не определена".into();
+                            self.tools.ks.last_geo = None;
                         }
                         Err(mpsc::TryRecvError::Empty) => self.tools.ks.ip_job = Some(job),
                     }
@@ -2242,6 +2476,191 @@ impl App {
                         Err(mpsc::TryRecvError::Disconnected) => {}
                         Err(mpsc::TryRecvError::Empty) => {
                             self.tools.menu_job = Some(job);
+                        }
+                    }
+                }
+            }
+            VPN_CMD => {
+                if let Some(job) = self.tools.vpn.cmd_job.take() {
+                    match job.try_recv() {
+                        Ok(Ok(work)) => match work {
+                            VpnCmdWork::CoreInstalled { exe, version } => {
+                                self.tools.vpn.singbox_exe = Some(exe);
+                                self.tools.vpn.singbox_version = version.clone();
+                                self.tools.vpn.last_error = None;
+                                self.feedback = Some((
+                                    false,
+                                    format!(
+                                        "Ядро sing-box установлено{}.",
+                                        version
+                                            .as_deref()
+                                            .map_or_else(String::new, |v| format!(" ({v})"))
+                                    ),
+                                ));
+                            }
+                            VpnCmdWork::ConnectedManaged {
+                                message,
+                                error,
+                                state,
+                            } => {
+                                if let Some(st) = state {
+                                    self.apply_ks_state(st);
+                                }
+                                if let Some(id) = self.tools.vpn.store.active_profile_id.clone() {
+                                    if error {
+                                        self.tools.vpn.health.record_failure(&id);
+                                    } else {
+                                        self.tools.vpn.health.record_success(&id);
+                                    }
+                                }
+                                self.tools.vpn.last_error = error.then(|| message.clone());
+                                self.tools.ks.last_ip_key.clear();
+                                self.tools.ks.last_ip_fetch = None;
+                                self.feedback = Some((error, message));
+                            }
+                            VpnCmdWork::Disconnected { message, state } => {
+                                if let Some(st) = state {
+                                    self.apply_ks_state(st);
+                                }
+                                self.tools.vpn.last_error = None;
+                                self.tools.ks.last_ip_key.clear();
+                                self.tools.ks.last_ip_fetch = None;
+                                self.feedback = Some((false, message));
+                            }
+                        },
+                        Ok(Err(error)) => {
+                            let msg = error.to_string();
+                            self.tools.vpn.last_error = Some(msg.clone());
+                            self.report(Err(error), "");
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            self.report(Err(io::Error::other("Операция VPN прервана.")), "")
+                        }
+                        Err(mpsc::TryRecvError::Empty) => self.tools.vpn.cmd_job = Some(job),
+                    }
+                }
+            }
+            VPN_PING => {
+                if let Some(job) = self.tools.vpn.ping_job.take() {
+                    match job.try_recv() {
+                        Ok(Ok(results)) => {
+                            let mut reachable = 0usize;
+                            for (id, ms) in results {
+                                if ms.is_some() {
+                                    self.tools.vpn.health.record_success(&id);
+                                } else {
+                                    self.tools.vpn.health.record_failure(&id);
+                                }
+                                if let Some(p) = self
+                                    .tools
+                                    .vpn
+                                    .store
+                                    .profiles
+                                    .iter_mut()
+                                    .find(|x| x.id == id)
+                                {
+                                    p.last_ping_ms = ms;
+                                    if ms.is_some() {
+                                        reachable += 1;
+                                    }
+                                }
+                            }
+                            if let Ok(dir) = profiles::data_dir() {
+                                let _ = self.tools.vpn.store.save_to(&dir);
+                            }
+                            let auto_connect =
+                                std::mem::take(&mut self.tools.vpn.connect_best_after_ping);
+                            if auto_connect {
+                                let picked = self
+                                    .tools
+                                    .vpn
+                                    .health
+                                    .pick_best_profile(
+                                        &self.tools.vpn.store.profiles,
+                                        Instant::now(),
+                                    )
+                                    .filter(|p| p.last_ping_ms.is_some())
+                                    .map(|p| (p.id.clone(), p.name.clone(), p.last_ping_ms));
+                                if let Some((id, name, ms)) = picked {
+                                    self.tools.vpn.store.active_profile_id = Some(id);
+                                    if let Ok(dir) = profiles::data_dir() {
+                                        let _ = self.tools.vpn.store.save_to(&dir);
+                                    }
+                                    match self.start_active_vpn_connection() {
+                                        Ok(()) => {
+                                            let ping = ms.unwrap_or(0);
+                                            if let Some((err, msg)) = &mut self.feedback
+                                                && !*err
+                                            {
+                                                *msg =
+                                                    format!("Выбран «{name}» ({ping} мс). {msg}");
+                                            }
+                                        }
+                                        Err(e) => self.report(Err(e), ""),
+                                    }
+                                } else {
+                                    self.feedback = Some((
+                                        true,
+                                        "Ни один VPN-сервер не ответил на TCP-пинг.".into(),
+                                    ));
+                                }
+                            } else {
+                                self.feedback = Some((
+                                    false,
+                                    format!(
+                                        "Проверка пинга завершена. Ответили серверов: {reachable}."
+                                    ),
+                                ));
+                            }
+                        }
+                        Ok(Err(error)) => {
+                            self.tools.vpn.connect_best_after_ping = false;
+                            self.report(Err(error), "");
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            self.tools.vpn.connect_best_after_ping = false;
+                            self.report(Err(io::Error::other("Проверка пинга прервана.")), "")
+                        }
+                        Err(mpsc::TryRecvError::Empty) => self.tools.vpn.ping_job = Some(job),
+                    }
+                }
+            }
+            CLAUDE_AUDIT => {
+                if let Some(job) = self.tools.claude.audit_job.take() {
+                    match job.try_recv() {
+                        Ok(Ok(work)) => {
+                            if let Some(info) = work.geo {
+                                self.tools.ks.external_ip = info.ip.clone();
+                                self.tools.ks.external_country = info.label.clone();
+                                self.tools.ks.last_geo = Some(info);
+                            }
+                            self.tools.claude.desktop = work.desktop;
+                            self.tools.claude.code = work.code;
+                            self.tools.claude.env_snapshot = Some(work.env_snapshot);
+                            self.tools.claude.unproxied = work.unproxied;
+                            self.tools.claude.audit = work.audit;
+                            self.tools.claude.has_audit = true;
+                        }
+                        Ok(Err(error)) => self.report(Err(error), ""),
+                        Err(mpsc::TryRecvError::Disconnected) => {}
+                        Err(mpsc::TryRecvError::Empty) => self.tools.claude.audit_job = Some(job),
+                    }
+                }
+            }
+            CLAUDE_ACTION => {
+                if let Some(job) = self.tools.claude.action_job.take() {
+                    match job.try_recv() {
+                        Ok(Ok(work)) => {
+                            self.feedback = Some((work.error, work.message));
+                            if work.refresh {
+                                self.refresh_claude_env(true);
+                            }
+                        }
+                        Ok(Err(error)) => self.report(Err(error), ""),
+                        Err(mpsc::TryRecvError::Disconnected) => self
+                            .report(Err(io::Error::other("Действие среды Claude прервано.")), ""),
+                        Err(mpsc::TryRecvError::Empty) => {
+                            self.tools.claude.action_job = Some(job);
                         }
                     }
                 }
@@ -2756,6 +3175,807 @@ impl App {
                     .and_then(|s| s.ag_unlocker.unlocker_dir.clone())
                     .ok_or_else(|| io::Error::other("Папка AI Unlocker не найдена."))?;
                 system::open_settings(self.hwnd, &dir.to_string_lossy())?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    // ---- Встроенный VPN (sing-box) ------------------------------------------
+
+    pub(super) fn vpn_is_connected_any(&self) -> bool {
+        self.tools.ks.state.vpn_managed_running || self.tools.vpn.local_runner.pid().is_some()
+    }
+
+    pub(super) fn vpn_active_summary(&self) -> Option<String> {
+        if self.tools.ks.state.vpn_managed_running {
+            let name = self
+                .tools
+                .ks
+                .state
+                .vpn_managed_profile
+                .as_deref()
+                .unwrap_or("профиль");
+            let mode = self
+                .tools
+                .ks
+                .state
+                .vpn_managed_mode
+                .as_deref()
+                .unwrap_or("TUN");
+            return Some(format!("{name} · {mode}"));
+        }
+        if let Some(name) = &self.tools.vpn.local_runner.profile_name {
+            return Some(format!(
+                "{name} · Локальный прокси 127.0.0.1:{}",
+                self.tools.vpn.local_runner.port
+            ));
+        }
+        None
+    }
+
+    pub(super) fn refresh_vpn_meta(&mut self) {
+        let custom = self.tools.vpn.store.custom_singbox_path.clone();
+        self.tools.vpn.singbox_exe = vpn::core_bin::locate_singbox(custom.as_deref());
+        if let Some(exe) = &self.tools.vpn.singbox_exe
+            && self.tools.vpn.singbox_version.is_none()
+        {
+            self.tools.vpn.singbox_version = vpn::core_bin::singbox_version(exe);
+        }
+        let _ = self.tools.vpn.local_runner.is_running();
+    }
+
+    fn save_custom_domains_common(&mut self) -> io::Result<()> {
+        let raw = self.tools.get(Field::CustomDomains);
+        let norm = killswitch::domains::normalize_custom_domains(&[raw]);
+        self.tools.set(Field::CustomDomains, &norm.join(", "));
+        self.tools.ks.config.custom_domains = norm.clone();
+        self.tools.ks.state.custom_domains = norm.clone();
+        self.tools.ks.config.save()?;
+        let data_dir = profiles::data_dir()?;
+        if killswitch::is_daemon_alive(&data_dir) && self.tools.ks.cmd_job.is_none() {
+            self.tools.ks.cmd_job = Some(spawn(self.hwnd, 8, move || {
+                let resp = killswitch::send_command(
+                    &data_dir,
+                    killswitch::Command::Configure {
+                        services: None,
+                        auto_freeze: None,
+                        custom_vpn_endpoint: None,
+                        custom_domains: Some(norm),
+                        block_webrtc_udp: None,
+                        strict_browser_udp_block: None,
+                    },
+                    Duration::from_secs(20),
+                )?;
+                Ok(KsCmdWork {
+                    message: resp.message,
+                    error: !resp.success,
+                    state: resp.state,
+                    sync_vpn_field: false,
+                })
+            })?);
+            self.feedback = Some((false, "Обновляем пользовательские домены…".into()));
+        } else {
+            self.feedback = Some((
+                false,
+                format!(
+                    "Сохранено пользовательских доменов: {}.",
+                    self.tools.ks.config.custom_domains.len()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn import_vpn_text(&mut self, raw: &str) -> io::Result<()> {
+        let name_field = self.tools.get(Field::VpnName);
+        let name_override = (!name_field.is_empty()).then_some(name_field.as_str());
+        let parsed = vpn::parser::parse_batch(raw, name_override);
+        let data_dir = profiles::data_dir()?;
+        let mut secrets = vpn::load_secrets(&data_dir).unwrap_or_default();
+        let mut added = 0usize;
+        let mut last_err = None;
+        for item in parsed {
+            match item {
+                Ok(cfg) => {
+                    secrets.insert(cfg.meta.id.clone(), cfg.raw_secret);
+                    self.tools.vpn.store.upsert_profile(cfg.meta);
+                    added += 1;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if added == 0 {
+            return Err(
+                last_err.unwrap_or_else(|| io::Error::other("Не удалось разобрать конфиг VPN."))
+            );
+        }
+        vpn::save_secrets(&data_dir, &secrets)?;
+        self.tools.vpn.store.save_to(&data_dir)?;
+        self.tools.set(Field::VpnName, "");
+        self.tools.set(Field::VpnConfig, "");
+        self.feedback = Some((
+            false,
+            format!("Добавлено профилей VPN: {added} (секреты зашифрованы DPAPI)."),
+        ));
+        Ok(())
+    }
+
+    pub(super) fn vpn_select_profile(&mut self, idx: usize) -> io::Result<()> {
+        let Some(p) = self.tools.vpn.store.profiles.get(idx) else {
+            return Ok(());
+        };
+        self.tools.vpn.store.active_profile_id = Some(p.id.clone());
+        let name = p.name.clone();
+        self.tools.vpn.store.save_to(&profiles::data_dir()?)?;
+        self.feedback = Some((false, format!("Выбран профиль VPN: {name}.")));
+        Ok(())
+    }
+
+    pub(super) fn vpn_delete_profile(&mut self, idx: usize) -> io::Result<()> {
+        let Some(id) = self.tools.vpn.store.profiles.get(idx).map(|p| p.id.clone()) else {
+            return Ok(());
+        };
+        let data_dir = profiles::data_dir()?;
+        self.tools.vpn.store.remove_profile(&id);
+        let live_ids: HashSet<String> = self
+            .tools
+            .vpn
+            .store
+            .profiles
+            .iter()
+            .map(|p| p.id.clone())
+            .collect();
+        self.tools.vpn.health.retain_ids(&live_ids);
+        self.tools.vpn.store.save_to(&data_dir)?;
+        let mut secrets = vpn::load_secrets(&data_dir).unwrap_or_default();
+        if secrets.remove(&id).is_some() {
+            let _ = vpn::save_secrets(&data_dir, &secrets);
+        }
+        self.feedback = Some((false, "Профиль VPN удалён.".into()));
+        Ok(())
+    }
+
+    pub(super) fn vpn_ping_profile(&mut self, idx: usize) -> io::Result<()> {
+        if self.tools.vpn.ping_job.is_some() {
+            return Ok(());
+        }
+        let Some(p) = self.tools.vpn.store.profiles.get(idx) else {
+            return Ok(());
+        };
+        let target = (p.id.clone(), p.server.clone(), p.port);
+        self.tools.vpn.ping_job = Some(spawn(self.hwnd, VPN_PING, move || {
+            let ms = vpn::core_bin::ping_server(&target.1, target.2, Duration::from_millis(1500));
+            Ok(vec![(target.0, ms)])
+        })?);
+        self.feedback = Some((false, "Измеряем задержку до VPN-сервера…".into()));
+        Ok(())
+    }
+
+    pub(super) fn disconnect_vpn_sync(&mut self) -> io::Result<()> {
+        self.tools.vpn.local_runner.stop();
+        let data_dir = profiles::data_dir()?;
+        if killswitch::is_daemon_alive(&data_dir) {
+            let resp = killswitch::send_command(
+                &data_dir,
+                killswitch::Command::VpnStop,
+                Duration::from_secs(10),
+            )?;
+            if let Some(st) = resp.state {
+                self.apply_ks_state(st);
+            }
+        }
+        Ok(())
+    }
+
+    fn start_vpn_ping_all(&mut self) -> io::Result<()> {
+        if self.tools.vpn.ping_job.is_some() {
+            return Ok(());
+        }
+        let list: Vec<(String, String, u16)> = self
+            .tools
+            .vpn
+            .store
+            .profiles
+            .iter()
+            .map(|p| (p.id.clone(), p.server.clone(), p.port))
+            .collect();
+        if list.is_empty() {
+            self.tools.vpn.connect_best_after_ping = false;
+            return Err(io::Error::other(
+                "Сначала добавьте хотя бы один профиль VPN.",
+            ));
+        }
+        self.tools.vpn.ping_job = Some(spawn(self.hwnd, VPN_PING, move || {
+            let res = list
+                .into_iter()
+                .map(|(id, host, port)| {
+                    let ms = vpn::core_bin::ping_server(&host, port, Duration::from_millis(1500));
+                    (id, ms)
+                })
+                .collect();
+            Ok(res)
+        })?);
+        self.feedback = Some((false, "Проверяем задержку серверов…".into()));
+        Ok(())
+    }
+
+    fn flush_routed_dns_cache(&self) {
+        let services: BTreeSet<String> = self.tools.ks.config.services.iter().cloned().collect();
+        let all_domains = killswitch::domains::all_routed_domains(
+            &services,
+            &self.tools.ks.config.custom_domains,
+        );
+        let _ = killswitch::net::flush_dns_cache_for_domains(&all_domains);
+    }
+
+    fn start_active_vpn_connection(&mut self) -> io::Result<()> {
+        let data_dir = profiles::data_dir()?;
+        let exe = self
+            .tools
+            .vpn
+            .singbox_exe
+            .clone()
+            .ok_or_else(|| io::Error::other("Сначала скачайте или укажите sing-box.exe."))?;
+        let active = self
+            .tools
+            .vpn
+            .store
+            .active_profile()
+            .cloned()
+            .ok_or_else(|| io::Error::other("Выберите или добавьте профиль VPN."))?;
+
+        let port = self.tools.vpn.store.local_proxy_port;
+        let diag = port_diag::diagnose_local_tcp_port(port);
+        if diag != port_diag::PortDiag::Available {
+            return Err(io::Error::other(format!(
+                "{} Нажмите «Свободный порт» или укажите другой.",
+                diag.summary(port)
+            )));
+        }
+
+        let secrets = vpn::load_secrets(&data_dir)?;
+        let raw_secret = secrets.get(&active.id).ok_or_else(|| {
+            io::Error::other("Секрет профиля не найден в DPAPI-хранилище. Добавьте конфиг заново.")
+        })?;
+        let parsed = vpn::parser::parse_single(raw_secret, Some(&active.name))?;
+        let server_ips: Vec<String> = if active.server != "unknown" && active.server != "custom" {
+            killswitch::domains::resolve_hosts(
+                std::slice::from_ref(&active.server),
+                Duration::from_secs(3),
+            )
+            .into_iter()
+            .collect()
+        } else {
+            Vec::new()
+        };
+        let services: BTreeSet<String> = self.tools.ks.config.services.iter().cloned().collect();
+        let mode = self.tools.vpn.store.routing_mode;
+        let routed_ipv4_addrs: Vec<String> = if mode == vpn::TunnelRoutingMode::SplitTun {
+            killswitch::domains::resolve_host_ips_with_custom(
+                &services,
+                &self.tools.ks.config.custom_domains,
+            )
+            .into_iter()
+            .filter(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok() && !server_ips.contains(ip))
+            .collect()
+        } else {
+            Vec::new()
+        };
+        let cfg_json = vpn::config_gen::generate_singbox_config(&vpn::config_gen::GenOptions {
+            target: &parsed.target,
+            mode,
+            local_port: port,
+            services: &services,
+            custom_domains: &self.tools.ks.config.custom_domains,
+            server_ips: &server_ips,
+            routed_ipv4_addrs: &routed_ipv4_addrs,
+            block_stun_udp: self.tools.vpn.store.block_stun_udp,
+        });
+        let runtime_path = vpn::VpnStore::runtime_config_path_in(&data_dir);
+        if let Some(parent) = runtime_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let bytes = serde_json::to_vec_pretty(&cfg_json).map_err(io::Error::other)?;
+        profiles::write_atomic(&runtime_path, &bytes)?;
+
+        if mode.needs_elevation() {
+            let hwnd = self.hwnd as usize;
+            let auto_ks = self.tools.vpn.store.auto_killswitch;
+            let mode_label = mode.short_label().to_owned();
+            let prof_name = active.name.clone();
+            let owner_pid = std::process::id();
+            self.tools.vpn.cmd_job = Some(spawn(self.hwnd, VPN_CMD, move || {
+                if let Err(e) = vpn::core_bin::validate_config(&exe, &runtime_path) {
+                    let _ = std::fs::remove_file(&runtime_path);
+                    return Err(e);
+                }
+                killswitch::ensure_daemon(hwnd as HWND, &data_dir)?;
+                let resp = killswitch::send_command(
+                    &data_dir,
+                    killswitch::Command::VpnStart {
+                        singbox_exe: exe.to_string_lossy().into_owned(),
+                        config_path: runtime_path.to_string_lossy().into_owned(),
+                        profile_name: prof_name,
+                        mode_label,
+                        server_ips,
+                        owner_pid: Some(owner_pid),
+                    },
+                    Duration::from_secs(20),
+                )?;
+                let mut final_state = resp.state;
+                let mut message = resp.message;
+                let mut error = !resp.success;
+                if resp.success
+                    && auto_ks
+                    && let Ok(ks_resp) = killswitch::send_command(
+                        &data_dir,
+                        killswitch::Command::EnableGuard,
+                        Duration::from_secs(25),
+                    )
+                {
+                    final_state = ks_resp.state;
+                    message = format!("{message} {}", ks_resp.message);
+                    error = !ks_resp.success;
+                }
+                Ok(VpnCmdWork::ConnectedManaged {
+                    message,
+                    error,
+                    state: final_state,
+                })
+            })?);
+            self.feedback = Some((false, "Запускаем TUN-туннель sing-box…".into()));
+        } else {
+            let active_id = active.id.clone();
+            let res = self.tools.vpn.local_runner.start(
+                &exe,
+                runtime_path,
+                active.id,
+                active.name.clone(),
+                port,
+                server_ips,
+            );
+            match res {
+                Ok(()) => {
+                    self.tools.vpn.health.record_success(&active_id);
+                    self.flush_routed_dns_cache();
+                    self.tools.vpn.last_error = None;
+                    self.feedback = Some((
+                        false,
+                        format!("Локальный прокси VPN запущен: http://127.0.0.1:{port}."),
+                    ));
+                }
+                Err(e) => {
+                    self.tools.vpn.health.record_failure(&active_id);
+                    self.tools.vpn.last_error = Some(e.to_string());
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn command_vpn(&mut self, action: Action) -> io::Result<()> {
+        let data_dir = profiles::data_dir()?;
+        match action {
+            Action::VpnInstallCore => {
+                if self.tools.vpn.cmd_job.is_some() {
+                    return Ok(());
+                }
+                self.tools.vpn.cmd_job = Some(spawn(self.hwnd, VPN_CMD, move || {
+                    let exe = vpn::core_bin::install_singbox_from_github()?;
+                    let version = vpn::core_bin::singbox_version(&exe);
+                    Ok(VpnCmdWork::CoreInstalled { exe, version })
+                })?);
+                self.feedback = Some((
+                    false,
+                    "Скачиваем sing-box с GitHub Releases и проверяем SHA-256…".into(),
+                ));
+            }
+            Action::VpnAddConfig => {
+                let raw = self.tools.get(Field::VpnConfig);
+                self.import_vpn_text(&raw)?;
+            }
+            Action::VpnPasteClipboard => {
+                let text = chrome::clipboard()
+                    .ok_or_else(|| io::Error::other("Буфер обмена пуст или не содержит текст."))?;
+                self.import_vpn_text(&text)?;
+            }
+            Action::VpnImportFile => {
+                if let Some(path) = profiles::pick_vpn_config(self.hwnd)? {
+                    let raw = std::fs::read_to_string(&path)?;
+                    self.import_vpn_text(&raw)?;
+                }
+            }
+            Action::VpnPingAll => {
+                self.tools.vpn.connect_best_after_ping = false;
+                self.start_vpn_ping_all()?;
+            }
+            Action::VpnConnectBest => {
+                if self.tools.vpn.cmd_job.is_some() || self.tools.vpn.ping_job.is_some() {
+                    return Ok(());
+                }
+                self.tools.vpn.connect_best_after_ping = true;
+                self.start_vpn_ping_all()?;
+                self.feedback = Some((false, "Подбираем лучший VPN-сервер по пингу…".into()));
+            }
+            Action::VpnMode => {
+                let opts = vpn::TunnelRoutingMode::ALL
+                    .iter()
+                    .map(|m| (m.label(), *m == self.tools.vpn.store.routing_mode));
+                if let Some(idx) = select_popup(self.hwnd, self.button(action), opts) {
+                    self.tools.vpn.store.routing_mode = vpn::TunnelRoutingMode::ALL[idx];
+                    self.tools.vpn.store.save_to(&data_dir)?;
+                }
+            }
+            Action::VpnSavePort => {
+                let parsed = self
+                    .tools
+                    .get(Field::VpnPort)
+                    .parse::<u16>()
+                    .map_err(|_| io::Error::other("Введите номер порта от 1024 до 65535."))?;
+                let port = vpn::validate_local_port(parsed)?;
+                self.tools.vpn.store.local_proxy_port = port;
+                self.tools.vpn.store.save_to(&data_dir)?;
+                let diag = port_diag::diagnose_local_tcp_port(port);
+                if diag == port_diag::PortDiag::Available {
+                    self.feedback = Some((
+                        false,
+                        format!("Локальный порт прокси VPN сохранён: {port} (свободен)."),
+                    ));
+                } else {
+                    self.feedback = Some((
+                        true,
+                        format!("Порт {port} сохранён, но: {}", diag.summary(port)),
+                    ));
+                }
+            }
+            Action::VpnAutoPickPort => {
+                let port = port_diag::pick_free_local_port(vpn::DEFAULT_LOCAL_PROXY_PORT)
+                    .ok_or_else(|| {
+                        io::Error::other(
+                            "Не удалось найти свободный локальный порт в диапазонах 10809–10899 и 18080–18180.",
+                        )
+                    })?;
+                self.tools.vpn.store.local_proxy_port = port;
+                self.tools.vpn.store.save_to(&data_dir)?;
+                self.tools.set(Field::VpnPort, &port.to_string());
+                self.feedback = Some((false, format!("Выбран свободный локальный порт: {port}.")));
+            }
+            Action::VpnSaveDomains => {
+                self.save_custom_domains_common()?;
+            }
+            Action::VpnToggleAutoKs => {
+                self.tools.vpn.store.auto_killswitch = !self.tools.vpn.store.auto_killswitch;
+                self.tools.vpn.store.save_to(&data_dir)?;
+            }
+            Action::VpnToggleBlockStun => {
+                self.tools.vpn.store.block_stun_udp = !self.tools.vpn.store.block_stun_udp;
+                self.tools.vpn.store.save_to(&data_dir)?;
+            }
+            Action::VpnConnectToggle => {
+                if self.tools.vpn.cmd_job.is_some() {
+                    return Ok(());
+                }
+                if self.vpn_is_connected_any() {
+                    self.tools.vpn.local_runner.stop();
+                    self.flush_routed_dns_cache();
+                    if killswitch::is_daemon_alive(&data_dir) {
+                        self.tools.vpn.cmd_job = Some(spawn(self.hwnd, VPN_CMD, move || {
+                            let resp = killswitch::send_command(
+                                &data_dir,
+                                killswitch::Command::VpnStop,
+                                Duration::from_secs(10),
+                            )?;
+                            Ok(VpnCmdWork::Disconnected {
+                                message: resp.message,
+                                state: resp.state,
+                            })
+                        })?);
+                        self.feedback = Some((false, "Отключаем VPN-туннель…".into()));
+                    } else {
+                        self.feedback = Some((false, "Локальный прокси VPN остановлен.".into()));
+                    }
+                    return Ok(());
+                }
+
+                self.start_active_vpn_connection()?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    // ---- Среда Claude -------------------------------------------------------
+
+    pub(super) fn refresh_claude_env(&mut self, run_stun: bool) {
+        if self.tools.claude.audit_job.is_some() {
+            return;
+        }
+        let ks_state = self.tools.ks.state.clone();
+        let mut geo = self.tools.ks.last_geo.clone();
+        let local_proxy_port = self.tools.vpn.store.local_proxy_port;
+        let proxy_addr = self.active_vpn_proxy_addr();
+        if let Ok(rx) = spawn(self.hwnd, CLAUDE_AUDIT, move || {
+            let desktop = claude_env::detect_claude_desktop();
+            let code =
+                claude_env::read_claude_code_status(&claude_env::claude_code_settings_path());
+            if run_stun || geo.is_none() {
+                geo = killswitch::net::fetch_public_ip_via_proxy(proxy_addr.as_deref());
+            }
+            let env_snapshot = claude_env::collect_local_env_snapshot(local_proxy_port);
+            let tunnel_or_guard_active =
+                ks_state.is_vpn || ks_state.is_firewall_live() || proxy_addr.is_some();
+            let unproxied = claude_env::collect_unproxied_services(
+                &ks_state.enabled_services,
+                &env_snapshot,
+                tunnel_or_guard_active,
+            );
+            let audit = claude_env::run_audit(
+                &ks_state,
+                &code,
+                geo.as_ref(),
+                &env_snapshot,
+                local_proxy_port,
+                run_stun,
+            );
+            Ok(ClaudeAuditWork {
+                desktop,
+                code,
+                env_snapshot,
+                unproxied,
+                audit,
+                geo,
+            })
+        }) {
+            self.tools.claude.audit_job = Some(rx);
+        }
+    }
+
+    pub(super) fn claude_restart_service(&mut self, idx: usize) -> io::Result<()> {
+        if self.tools.claude.action_job.is_some() {
+            return Ok(());
+        }
+        let Some(svc) = self.tools.claude.unproxied.get(idx).cloned() else {
+            return Ok(());
+        };
+        let local_proxy = self
+            .vpn_is_connected_any()
+            .then(|| self.tools.vpn.store.local_proxy_url());
+        let name = svc.category.clone();
+        self.tools.claude.action_job = Some(spawn(self.hwnd, CLAUDE_ACTION, move || {
+            let msg = claude_env::restart_unproxied_service(&svc, local_proxy.as_deref())?;
+            std::thread::sleep(Duration::from_millis(400));
+            Ok(ClaudeActionWork {
+                message: msg,
+                error: false,
+                refresh: true,
+            })
+        })?);
+        self.feedback = Some((false, format!("Перезапускаем {name}…")));
+        Ok(())
+    }
+
+    pub(super) fn claude_toggle_switch(&mut self, idx: usize) -> io::Result<()> {
+        let Some(&sw) = claude_env::ClaudeCodeSwitch::ALL.get(idx) else {
+            return Ok(());
+        };
+        let path = claude_env::claude_code_settings_path();
+        let next = !self.tools.claude.code.switch_on(sw);
+        claude_env::set_claude_code_switch(&path, sw, next)?;
+        self.tools.claude.code = claude_env::read_claude_code_status(&path);
+        self.feedback = Some((
+            false,
+            format!(
+                "{}: {}.",
+                sw.label(),
+                if next {
+                    "включено"
+                } else {
+                    "выключено"
+                }
+            ),
+        ));
+        Ok(())
+    }
+
+    fn command_claude_env(&mut self, action: Action) -> io::Result<()> {
+        match action {
+            Action::ClaudeRunAudit => {
+                self.refresh_claude_env(true);
+                self.feedback = Some((false, "Выполняем аудит среды Claude и STUN-зонд…".into()));
+            }
+            Action::ClaudeRestartAllUnproxied => {
+                if self.tools.claude.action_job.is_some() {
+                    return Ok(());
+                }
+                let targets: Vec<claude_env::UnproxiedService> = self
+                    .tools
+                    .claude
+                    .unproxied
+                    .iter()
+                    .filter(|s| s.can_auto_restart)
+                    .cloned()
+                    .collect();
+                if targets.is_empty() {
+                    return Err(io::Error::other(
+                        "Нет сервисов, которые можно перезапустить автоматически.",
+                    ));
+                }
+                let manual: Vec<String> = self
+                    .tools
+                    .claude
+                    .unproxied
+                    .iter()
+                    .filter(|s| !s.can_auto_restart)
+                    .map(|s| s.category.clone())
+                    .collect();
+                let local_proxy = self
+                    .vpn_is_connected_any()
+                    .then(|| self.tools.vpn.store.local_proxy_url());
+                self.tools.claude.action_job = Some(spawn(self.hwnd, CLAUDE_ACTION, move || {
+                    let mut restarted = Vec::new();
+                    let mut errors = Vec::new();
+                    for svc in &targets {
+                        match claude_env::restart_unproxied_service(svc, local_proxy.as_deref()) {
+                            Ok(_) => restarted.push(svc.category.clone()),
+                            Err(e) => errors.push(format!("{}: {e}", svc.category)),
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(400));
+                    let mut parts = Vec::new();
+                    if !restarted.is_empty() {
+                        parts.push(format!("Перезапущено: {}.", restarted.join(", ")));
+                    }
+                    if !manual.is_empty() {
+                        parts.push(format!(
+                            "Перезапустите вручную в терминале: {}.",
+                            manual.join(", ")
+                        ));
+                    }
+                    if !errors.is_empty() {
+                        parts.push(format!("Ошибки: {}.", errors.join("; ")));
+                    }
+                    Ok(ClaudeActionWork {
+                        message: parts.join(" "),
+                        error: !errors.is_empty(),
+                        refresh: true,
+                    })
+                })?);
+                self.feedback = Some((false, "Перезапускаем сервисы, идущие мимо туннеля…".into()));
+            }
+            Action::ClaudeRestartViaProxy => {
+                if self.tools.claude.action_job.is_some() {
+                    return Ok(());
+                }
+                if !self.vpn_is_connected_any() {
+                    return Err(io::Error::other("Сначала подключите встроенный VPN Такта."));
+                }
+                let desktop = self.tools.claude.desktop.clone();
+                let proxy = self.tools.vpn.store.local_proxy_url();
+                self.tools.claude.action_job = Some(spawn(self.hwnd, CLAUDE_ACTION, move || {
+                    let msg = claude_env::restart_claude_desktop_via_proxy(&desktop, &proxy)?;
+                    std::thread::sleep(Duration::from_millis(500));
+                    Ok(ClaudeActionWork {
+                        message: msg,
+                        error: false,
+                        refresh: true,
+                    })
+                })?);
+                self.feedback = Some((
+                    false,
+                    "Перезапускаем Claude Desktop через локальный прокси Такта…".into(),
+                ));
+            }
+            Action::ClaudeOpenTimeSettings => {
+                system::open_settings(self.hwnd, "ms-settings:dateandtime")?;
+            }
+            Action::ClaudeOpenRegionSettings => {
+                system::open_settings(self.hwnd, "ms-settings:regionlanguage")?;
+            }
+            Action::ClaudeCopyReport => {
+                let snap = self.tools.claude.env_snapshot.as_ref().ok_or_else(|| {
+                    io::Error::other("Сначала нажмите «Запустить аудит», чтобы собрать данные.")
+                })?;
+                let report = claude_env::format_sanitized_report(
+                    &self.tools.claude.desktop,
+                    &self.tools.claude.code,
+                    snap,
+                    &self.tools.claude.audit,
+                    self.tools.ks.last_geo.as_ref(),
+                );
+                chrome::set_clipboard(&report);
+                self.feedback = Some((
+                    false,
+                    "Санитизированная сводка среды скопирована в буфер обмена.".into(),
+                ));
+            }
+            Action::ClaudeApplyPrivacy => {
+                let path = claude_env::claude_code_settings_path();
+                let added = claude_env::apply_recommended_privacy(&path)?;
+                self.tools.claude.code = claude_env::read_claude_code_status(&path);
+                self.feedback = Some((
+                    false,
+                    if added.is_empty() {
+                        "Все рекомендуемые переключатели приватности уже включены.".into()
+                    } else {
+                        format!(
+                            "Обновлено параметров приватности в settings.json: {}.",
+                            added.len()
+                        )
+                    },
+                ));
+                self.refresh_claude_env(false);
+            }
+            Action::ClaudeBindProxy => {
+                let url = self.tools.vpn.store.local_proxy_url();
+                let path = claude_env::claude_code_settings_path();
+                let reachable =
+                    claude_env::is_tcp_port_listening(self.tools.vpn.store.local_proxy_port);
+                claude_env::set_claude_code_proxy(&path, Some(&url))?;
+                self.tools.claude.code = claude_env::read_claude_code_status(&path);
+                self.feedback = Some((
+                    !reachable,
+                    if reachable {
+                        format!("Прокси {url} записан в settings.json и отвечает.")
+                    } else {
+                        format!(
+                            "Прокси {url} записан в settings.json (сейчас порт не слушает — запустите VPN)."
+                        )
+                    },
+                ));
+            }
+            Action::ClaudeUnbindProxy => {
+                let path = claude_env::claude_code_settings_path();
+                claude_env::set_claude_code_proxy(&path, None)?;
+                self.tools.claude.code = claude_env::read_claude_code_status(&path);
+                self.feedback = Some((false, "Прокси удалён из ~/.claude/settings.json.".into()));
+            }
+            Action::ClaudeOpenConfigDir => {
+                let path = claude_env::claude_code_settings_path();
+                let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+                let _ = std::fs::create_dir_all(dir);
+                system::open_settings(self.hwnd, &dir.to_string_lossy())?;
+            }
+            Action::ClaudeLaunchDesktop => {
+                let desktop = self.tools.claude.desktop.clone();
+                let proxy = self
+                    .vpn_is_connected_any()
+                    .then(|| self.tools.vpn.store.local_proxy_url());
+                claude_env::launch_claude_desktop(&desktop, proxy.as_deref())?;
+                self.feedback = Some((false, "Запущен Claude Desktop.".into()));
+            }
+            Action::ClaudeRepairShortcuts => {
+                if self.tools.claude.action_job.is_some() {
+                    return Ok(());
+                }
+                let desktop = self.tools.claude.desktop.clone();
+                self.tools.claude.action_job = Some(spawn(self.hwnd, CLAUDE_ACTION, move || {
+                    let msg = claude_env::repair_desktop_shortcuts(&desktop)?;
+                    Ok(ClaudeActionWork {
+                        message: msg,
+                        error: false,
+                        refresh: true,
+                    })
+                })?);
+                self.feedback = Some((false, "Проверяем ярлыки Claude Desktop…".into()));
+            }
+            Action::ClaudeToggleMode => {
+                let running = !self.tools.claude.desktop.running_pids.is_empty();
+                let next = match self.tools.claude.desktop.deployment.mode {
+                    Some(claude_env::DeploymentMode::ThirdParty) => {
+                        claude_env::DeploymentMode::Subscription
+                    }
+                    _ => claude_env::DeploymentMode::ThirdParty,
+                };
+                let dir = claude_env::claude_3p_dir()
+                    .ok_or_else(|| io::Error::other("Не найден каталог APPDATA."))?;
+                claude_env::set_deployment_mode_in(&dir, next, running)?;
+                self.feedback = Some((
+                    false,
+                    format!("Режим Claude Desktop переключён на {}.", next.label()),
+                ));
+                self.refresh_claude_env(false);
             }
             _ => {}
         }

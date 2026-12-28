@@ -485,6 +485,19 @@ pub(crate) fn pick_strategy_bat(hwnd: HWND) -> io::Result<Option<PathBuf>> {
     )
 }
 
+pub(crate) fn pick_vpn_config(hwnd: HWND) -> io::Result<Option<PathBuf>> {
+    pick_dialog(
+        hwnd,
+        false,
+        w!(
+            "Конфиги VPN (*.conf;*.json;*.txt;*.uri)\0*.conf;*.json;*.txt;*.uri\0Все файлы (*.*)\0*.*\0\0"
+        ),
+        std::ptr::null(),
+        w!("Импортировать конфиг VPN"),
+        "",
+    )
+}
+
 fn pick_dialog(
     hwnd: HWND,
     export: bool,

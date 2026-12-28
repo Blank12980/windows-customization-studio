@@ -93,7 +93,9 @@ enum Page {
     NetDiag,
     Dns,
     Proxy,
+    Vpn,
     KillSwitch,
+    ClaudeEnv,
     Ai,
     Strategy,
     ExplorerFx,
@@ -107,7 +109,7 @@ enum Page {
 }
 
 impl Page {
-    const ALL: [Self; 27] = [
+    const ALL: [Self; 29] = [
         Self::Overview,
         Self::SecSystem,
         Self::SecShell,
@@ -124,7 +126,9 @@ impl Page {
         Self::NetDiag,
         Self::Dns,
         Self::Proxy,
+        Self::Vpn,
         Self::KillSwitch,
+        Self::ClaudeEnv,
         Self::Ai,
         Self::Strategy,
         Self::ExplorerFx,
@@ -249,18 +253,49 @@ enum Action {
     ProxyLaunch,
     ProxyImport,
     ProxyExport,
+    ProxyWebRtcToggle,
+    ProxyFillTaktVpn,
+    VpnInstallCore,
+    VpnConnectToggle,
+    VpnConnectBest,
+    VpnAddConfig,
+    VpnImportFile,
+    VpnPasteClipboard,
+    VpnPingAll,
+    VpnMode,
+    VpnSavePort,
+    VpnAutoPickPort,
+    VpnSaveDomains,
+    VpnToggleAutoKs,
+    VpnToggleBlockStun,
     KsToggleGuard,
     KsPause,
     KsUnpause,
     KsSelfTest,
     KsSaveVpn,
     KsClearVpn,
+    KsSaveCustomDomains,
+    KsToggleWebRtcUdp,
+    KsToggleStrictUdp,
     KsAutoFreeze,
     KsSoundAlerts,
     KsShowExternalIp,
     KsFreezeNow,
     KsResumeNow,
     KsResetStats,
+    ClaudeRunAudit,
+    ClaudeApplyPrivacy,
+    ClaudeCopyReport,
+    ClaudeRestartAllUnproxied,
+    ClaudeRestartViaProxy,
+    ClaudeOpenTimeSettings,
+    ClaudeOpenRegionSettings,
+    ClaudeBindProxy,
+    ClaudeUnbindProxy,
+    ClaudeLaunchDesktop,
+    ClaudeRepairShortcuts,
+    ClaudeOpenConfigDir,
+    ClaudeToggleMode,
     AiSave,
     AiCheck,
     AiVaultToggle,
@@ -417,18 +452,49 @@ impl Action {
             ProxyLaunch => "Открыть клиент",
             ProxyImport => "Импорт JSON",
             ProxyExport => "Экспорт JSON",
+            ProxyWebRtcToggle => "Анти-WebRTC: вкл",
+            ProxyFillTaktVpn => "Прокси VPN Такта",
+            VpnInstallCore => "Скачать sing-box",
+            VpnConnectToggle => "Подключить VPN",
+            VpnConnectBest => "Лучший сервер",
+            VpnAddConfig => "Добавить конфиг",
+            VpnImportFile => "Из файла…",
+            VpnPasteClipboard => "Из буфера",
+            VpnPingAll => "Проверить пинг",
+            VpnMode => "Режим туннеля ▾",
+            VpnSavePort => "Сохранить порт",
+            VpnAutoPickPort => "Свободный порт",
+            VpnSaveDomains => "Сохранить домены",
+            VpnToggleAutoKs => "Авто-Kill Switch",
+            VpnToggleBlockStun => "Блокировать STUN UDP",
             KsToggleGuard => "Включить защиту",
             KsPause => "Пауза ▾",
             KsUnpause => "Возобновить защиту",
             KsSelfTest => "Проверить защиту",
             KsSaveVpn => "Применить",
             KsClearVpn => "Очистить",
+            KsSaveCustomDomains => "Сохранить домены",
+            KsToggleWebRtcUdp => "Блокировать STUN/WebRTC UDP",
+            KsToggleStrictUdp => "Строгая блокировка UDP",
             KsAutoFreeze => "Авто-заморозка",
             KsSoundAlerts => "Звук уведомлений",
             KsShowExternalIp => "Показывать внешний IP",
             KsFreezeNow => "Заморозить вручную",
             KsResumeNow => "Разморозить процессы",
             KsResetStats => "Обнулить",
+            ClaudeRunAudit => "Запустить аудит",
+            ClaudeApplyPrivacy => "Применить приватность",
+            ClaudeCopyReport => "Скопировать сводку",
+            ClaudeRestartAllUnproxied => "Перезапустить сервисы",
+            ClaudeRestartViaProxy => "Перезапустить через прокси",
+            ClaudeOpenTimeSettings => "Дата и время Windows",
+            ClaudeOpenRegionSettings => "Язык и регион Windows",
+            ClaudeBindProxy => "Привязать прокси Такта",
+            ClaudeUnbindProxy => "Отвязать прокси",
+            ClaudeLaunchDesktop => "Запустить Claude Desktop",
+            ClaudeRepairShortcuts => "Починить ярлыки",
+            ClaudeOpenConfigDir => "Открыть .claude",
+            ClaudeToggleMode => "Переключить 1p / 3p",
             AiSave => "Сохранить",
             AiCheck => "Проверить модель",
             AiVaultToggle => "Ключ в Windows",
@@ -1102,12 +1168,56 @@ impl App {
                         .as_ref()
                         .is_some_and(|rule| rule.current.is_some())
             }
-            KsToggleGuard | KsPause | KsUnpause | KsSaveVpn | KsClearVpn | KsFreezeNow
-            | KsResumeNow => self.tools.ks.cmd_job.is_none(),
+            KsToggleGuard | KsPause | KsUnpause | KsSaveVpn | KsClearVpn | KsSaveCustomDomains
+            | KsToggleWebRtcUdp | KsToggleStrictUdp | KsFreezeNow | KsResumeNow => {
+                self.tools.ks.cmd_job.is_none()
+            }
             KsSelfTest => self.tools.ks.test_job.is_none() && self.tools.ks.cmd_job.is_none(),
             KsResetStats => {
                 self.tools.ks.cmd_job.is_none() && self.tools.ks.state.prevented_leak_count > 0
             }
+            VpnInstallCore | VpnPingAll => {
+                self.tools.vpn.cmd_job.is_none() && self.tools.vpn.ping_job.is_none()
+            }
+            VpnConnectBest => {
+                self.tools.vpn.singbox_exe.is_some()
+                    && !self.tools.vpn.store.profiles.is_empty()
+                    && !self.vpn_is_connected_any()
+                    && self.tools.vpn.cmd_job.is_none()
+                    && self.tools.vpn.ping_job.is_none()
+            }
+            VpnAutoPickPort => self.tools.vpn.cmd_job.is_none(),
+            VpnConnectToggle => {
+                self.tools.vpn.cmd_job.is_none()
+                    && (self.vpn_is_connected_any()
+                        || (self.tools.vpn.singbox_exe.is_some()
+                            && self.tools.vpn.store.active_profile().is_some()))
+            }
+            ClaudeRunAudit => self.tools.claude.audit_job.is_none(),
+            ClaudeCopyReport => {
+                self.tools.claude.has_audit && self.tools.claude.env_snapshot.is_some()
+            }
+            ClaudeRestartAllUnproxied => {
+                self.tools.claude.action_job.is_none()
+                    && self
+                        .tools
+                        .claude
+                        .unproxied
+                        .iter()
+                        .any(|s| s.can_auto_restart)
+            }
+            ClaudeRestartViaProxy => {
+                self.tools.claude.action_job.is_none()
+                    && self.tools.claude.desktop.installed
+                    && self.vpn_is_connected_any()
+            }
+            ClaudeOpenTimeSettings | ClaudeOpenRegionSettings => true,
+            ClaudeApplyPrivacy
+            | ClaudeBindProxy
+            | ClaudeUnbindProxy
+            | ClaudeLaunchDesktop
+            | ClaudeRepairShortcuts
+            | ClaudeToggleMode => self.tools.claude.action_job.is_none(),
             TbApply => self.shell_draft.is_some() && self.shell_draft != self.shell_current,
             TbUndo => self.shell_undo,
             OptApply => self
@@ -1187,6 +1297,24 @@ impl App {
                     "Пароль: нет".into()
                 }
             }
+            Action::ProxyWebRtcToggle => {
+                if self.tools.disable_webrtc_leak {
+                    "Анти-WebRTC: вкл".into()
+                } else {
+                    "Анти-WebRTC: выкл".into()
+                }
+            }
+            Action::VpnConnectToggle if self.vpn_is_connected_any() => "Отключить VPN".into(),
+            Action::VpnConnectToggle if self.tools.vpn.cmd_job.is_some() => "Подключаем…".into(),
+            Action::VpnConnectBest
+                if self.tools.vpn.ping_job.is_some() && self.tools.vpn.connect_best_after_ping =>
+            {
+                "Подбираем…".into()
+            }
+            Action::VpnInstallCore if self.tools.vpn.cmd_job.is_some() => "Загружаем…".into(),
+            Action::VpnPingAll if self.tools.vpn.ping_job.is_some() => "Проверка…".into(),
+            Action::VpnMode => format!("{} ▾", self.tools.vpn.store.routing_mode.short_label()),
+            Action::ClaudeRunAudit if self.tools.claude.audit_job.is_some() => "Аудит…".into(),
             Action::AiVaultToggle => {
                 if self.tools.use_vault_key {
                     "Ключ: в Windows ✓".into()
@@ -1419,9 +1547,29 @@ impl App {
                 self.tools.proxy_has_auth = crate::proxy::has_local_auth();
                 self.refresh_integrations(manual, false);
             }
+            Page::Vpn => {
+                if manual {
+                    self.tools.ks.last_ip_key.clear();
+                    self.tools.ks.last_ip_fetch = None;
+                }
+                self.refresh_vpn_meta();
+                self.refresh_killswitch(true);
+            }
             Page::KillSwitch => {
+                if manual {
+                    self.tools.ks.last_ip_key.clear();
+                    self.tools.ks.last_ip_fetch = None;
+                }
                 self.refresh_killswitch(true);
                 self.refresh_integrations(manual, false);
+            }
+            Page::ClaudeEnv => {
+                if manual {
+                    self.tools.ks.last_ip_key.clear();
+                    self.tools.ks.last_ip_fetch = None;
+                }
+                self.refresh_killswitch(true);
+                self.refresh_claude_env(manual);
             }
             Page::Ai => self.refresh_ai(),
             Page::Strategy => {
@@ -2117,17 +2265,91 @@ impl App {
                     }
                 }
                 InstalledApps => self.link("ms-settings:appsfeatures"),
-                RunTransfer | PauseTransfer | CancelTransfer | SelectChannel | SpeedLimit
-                | BenchBefore | BenchAfter | ConfigureChannel | SqmCheck | SqmApply
-                | SqmRollback | TcpEcnToggle | TcpEcnUndo | AiSave | AiCheck | AiVaultToggle
-                | AiImport | AiExport | DetectZapret | PickTemplate | SuggestDraft
-                | ExportDraft | StrategyDiagConsent | ApplyDraft | RollbackDraft
-                | StrategyEngine | GenerateStrategy | CopyStrategy | SaveStrategyBat
-                | DryRunStrategy | DnsReview | DnsApply | DnsRemove | DnsAuditBtn
-                | DnsBrowserSys | ProxyBrowser | ProxySocksDns | ProxyAuth | ProxyProcesses
-                | ProxyLaunch | ProxyImport | ProxyExport | KsToggleGuard | KsPause | KsUnpause
-                | KsSelfTest | KsSaveVpn | KsClearVpn | KsAutoFreeze | KsSoundAlerts
-                | KsShowExternalIp | KsFreezeNow | KsResumeNow | KsResetStats => {
+                RunTransfer
+                | PauseTransfer
+                | CancelTransfer
+                | SelectChannel
+                | SpeedLimit
+                | BenchBefore
+                | BenchAfter
+                | ConfigureChannel
+                | SqmCheck
+                | SqmApply
+                | SqmRollback
+                | TcpEcnToggle
+                | TcpEcnUndo
+                | AiSave
+                | AiCheck
+                | AiVaultToggle
+                | AiImport
+                | AiExport
+                | DetectZapret
+                | PickTemplate
+                | SuggestDraft
+                | ExportDraft
+                | StrategyDiagConsent
+                | ApplyDraft
+                | RollbackDraft
+                | StrategyEngine
+                | GenerateStrategy
+                | CopyStrategy
+                | SaveStrategyBat
+                | DryRunStrategy
+                | DnsReview
+                | DnsApply
+                | DnsRemove
+                | DnsAuditBtn
+                | DnsBrowserSys
+                | ProxyBrowser
+                | ProxySocksDns
+                | ProxyAuth
+                | ProxyProcesses
+                | ProxyLaunch
+                | ProxyImport
+                | ProxyExport
+                | ProxyWebRtcToggle
+                | ProxyFillTaktVpn
+                | VpnInstallCore
+                | VpnConnectToggle
+                | VpnConnectBest
+                | VpnAddConfig
+                | VpnImportFile
+                | VpnPasteClipboard
+                | VpnPingAll
+                | VpnMode
+                | VpnSavePort
+                | VpnAutoPickPort
+                | VpnSaveDomains
+                | VpnToggleAutoKs
+                | VpnToggleBlockStun
+                | KsToggleGuard
+                | KsPause
+                | KsUnpause
+                | KsSelfTest
+                | KsSaveVpn
+                | KsClearVpn
+                | KsSaveCustomDomains
+                | KsToggleWebRtcUdp
+                | KsToggleStrictUdp
+                | KsAutoFreeze
+                | KsSoundAlerts
+                | KsShowExternalIp
+                | KsFreezeNow
+                | KsResumeNow
+                | KsResetStats
+                | ClaudeRunAudit
+                | ClaudeApplyPrivacy
+                | ClaudeCopyReport
+                | ClaudeRestartAllUnproxied
+                | ClaudeRestartViaProxy
+                | ClaudeOpenTimeSettings
+                | ClaudeOpenRegionSettings
+                | ClaudeBindProxy
+                | ClaudeUnbindProxy
+                | ClaudeLaunchDesktop
+                | ClaudeRepairShortcuts
+                | ClaudeOpenConfigDir
+                | ClaudeToggleMode => {
                     if let Err(error) = self.command_tools(action) {
                         self.report(Err(error), "");
                     }
@@ -2234,6 +2456,16 @@ impl Drop for App {
         self.win_styler.restore_all();
         self.wheel_volume.set_enabled(false);
         self.high_res_timer.set_enabled(false);
+        self.tools.vpn.local_runner.stop();
+        if self.tools.ks.state.vpn_managed_running
+            && let Ok(data_dir) = profiles::data_dir()
+        {
+            let _ = crate::killswitch::send_command(
+                &data_dir,
+                crate::killswitch::Command::VpnStop,
+                Duration::from_millis(1500),
+            );
+        }
         if self.hotkey_registered && !self.hwnd.is_null() {
             unsafe { UnregisterHotKey(self.hwnd, HOTKEY_TOPMOST) };
             self.hotkey_registered = false;

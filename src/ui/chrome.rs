@@ -181,11 +181,23 @@ pub(super) fn info(page: Page) -> PageInfo {
             icon::LINK,
             Some(SecNet),
         ),
+        Vpn => p(
+            "VPN и туннель",
+            "Отдельные конфиги VPN (VLESS, Trojan, SS, VMess, Hysteria2, WireGuard, JSON) и встроенное туннелирование sing-box.",
+            icon::GLOBE,
+            Some(SecNet),
+        ),
         KillSwitch => p(
             "Защита ИИ (Kill Switch)",
             "Трафик к выбранным ИИ-сервисам разрешён только через VPN-туннель; при обрыве туннеля процессы можно автоматически ставить на паузу.",
             icon::SHIELD,
             Some(SecNet),
+        ),
+        ClaudeEnv => p(
+            "Среда Claude",
+            "Приватность Claude Code, управление Claude Desktop (MSIX/Squirrel), режим 1p/3p и аудит утечек.",
+            icon::SHIELD,
+            Some(SecAi),
         ),
         Ai => p(
             "Подключение ИИ",
@@ -216,8 +228,8 @@ pub(super) fn section(page: Page) -> Page {
         SecSystem | Tuning | Storage | Startup | Optimizer => SecSystem,
         SecShell | ExplorerFx | TaskbarFx | TaskbarOptions | TrayIcons | ContextMenu
         | MenuEditor | WindowStyle | InputStyle | Appearance => SecShell,
-        SecNet | Network | NetDiag | Dns | Proxy | KillSwitch => SecNet,
-        SecAi | Ai | Strategy => SecAi,
+        SecNet | Network | NetDiag | Dns | Proxy | Vpn | KillSwitch => SecNet,
+        SecAi | ClaudeEnv | Ai | Strategy => SecAi,
         Catalogue => Catalogue,
         Personalize => Personalize,
     }
@@ -293,10 +305,23 @@ const INDEX: &[(&str, Page)] = &[
     ("DNS для домена", Page::Dns),
     ("Аудит DoH браузеров", Page::Dns),
     ("Прокси для браузера", Page::Proxy),
+    ("Защита от утечки WebRTC в браузере", Page::Proxy),
+    ("VPN и туннель (sing-box)", Page::Vpn),
+    (
+        "Добавить конфиг VPN (VLESS, WireGuard, Trojan, SS)",
+        Page::Vpn,
+    ),
+    ("Split TUN и локальный прокси", Page::Vpn),
     ("Защита ИИ (Kill Switch)", Page::KillSwitch),
     ("Блокировка трафика ИИ без VPN", Page::KillSwitch),
+    ("Блокировка WebRTC / STUN UDP", Page::KillSwitch),
+    ("Пользовательские защищаемые домены", Page::KillSwitch),
     ("Заморозка процессов ИИ", Page::KillSwitch),
     ("Белый список VPN-сервера", Page::KillSwitch),
+    ("Среда Claude: приватность и аудит", Page::ClaudeEnv),
+    ("Отключить телеметрию Claude Code", Page::ClaudeEnv),
+    ("Починить ярлыки Claude Desktop", Page::ClaudeEnv),
+    ("Режим Claude Desktop 1p / 3p", Page::ClaudeEnv),
     ("Ключ API", Page::Ai),
     ("Проверить модель ИИ", Page::Ai),
     ("Шаблон zapret", Page::Strategy),
@@ -1357,6 +1382,31 @@ impl App {
                     self.report(Err(error), "");
                 }
             }
+            Target::VpnSelect(i) => {
+                if let Err(error) = self.vpn_select_profile(usize::from(i)) {
+                    self.report(Err(error), "");
+                }
+            }
+            Target::VpnDelete(i) => {
+                if let Err(error) = self.vpn_delete_profile(usize::from(i)) {
+                    self.report(Err(error), "");
+                }
+            }
+            Target::VpnPing(i) => {
+                if let Err(error) = self.vpn_ping_profile(usize::from(i)) {
+                    self.report(Err(error), "");
+                }
+            }
+            Target::ClaudeSwitch(i) => {
+                if let Err(error) = self.claude_toggle_switch(usize::from(i)) {
+                    self.report(Err(error), "");
+                }
+            }
+            Target::RestartService(i) => {
+                if let Err(error) = self.claude_restart_service(usize::from(i)) {
+                    self.report(Err(error), "");
+                }
+            }
         }
         self.invalidate();
     }
@@ -1440,7 +1490,7 @@ pub(super) fn mark(ui: &mut Ui, r: Rect, fill: Color, ink: Color) {
     }
 }
 
-fn clipboard() -> Option<String> {
+pub(super) fn clipboard() -> Option<String> {
     unsafe {
         if OpenClipboard(null_mut()) == 0 {
             return None;

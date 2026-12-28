@@ -33,6 +33,8 @@ pub(crate) const CLOUDFLARE_CIDRS: &[&str] = &[
     "104.24.0.0/14",
     "172.64.0.0/13",
     "131.0.72.0/22",
+    "8.6.112.0/24",
+    "8.47.69.0/24",
     "2400:cb00::/32",
     "2606:4700::/32",
     "2803:f800::/32",
@@ -139,6 +141,11 @@ pub(crate) const SERVICES: &[AiService] = &[
         hosts: &[
             "api.anthropic.com",
             "claude.ai",
+            "a.claude.ai",
+            "api.claude.ai",
+            "assets.claude.ai",
+            "claude.site",
+            "claudeusercontent.com",
             "cdn.anthropic.com",
             "statsig.anthropic.com",
             "console.anthropic.com",
@@ -152,6 +159,16 @@ pub(crate) const SERVICES: &[AiService] = &[
             "s-cdn.anthropic.com",
             "a-cdn.anthropic.com",
             "bridge.claudeusercontent.com",
+            "hcaptcha.com",
+            "js.hcaptcha.com",
+            "api.hcaptcha.com",
+            "newassets.hcaptcha.com",
+            "assets.hcaptcha.com",
+            "challenges.cloudflare.com",
+            "accounts.google.com",
+            "oauth2.googleapis.com",
+            "apis.google.com",
+            "appleid.apple.com",
         ],
         cidrs: &["160.79.104.0/23", "2607:6bc0::/48"],
         uses_cloudflare: true,
@@ -311,6 +328,14 @@ pub(crate) const SERVICES: &[AiService] = &[
 ];
 
 pub(crate) const DEFAULT_ENABLED_SERVICES: &[&str] = &["Claude", "Cursor", "ChatGPT"];
+
+/// Стандартные UDP-порты STUN/TURN, используемые WebRTC для определения реального IP.
+pub(crate) const STUN_UDP_PORTS: &[u16] = &[3478, 3479, 5349];
+pub(crate) const STUN_UDP_PORT_RANGE: (u16, u16) = (19302, 19309);
+pub(crate) const STUN_PROBE_SERVERS: &[(&str, u16)] = &[
+    ("stun.l.google.com", 19302),
+    ("stun.stunprotocol.org", 3478),
+];
 
 pub(crate) fn all_service_keys() -> Vec<&'static str> {
     SERVICES.iter().map(|s| s.key).collect()
@@ -556,9 +581,52 @@ pub(crate) fn resolve_hosts(names: &[String], timeout: Duration) -> BTreeSet<Str
     ips
 }
 
-pub(crate) fn resolve_host_ips(services: &BTreeSet<String>) -> BTreeSet<String> {
-    let names: Vec<String> = hosts_for(services).into_iter().map(str::to_owned).collect();
+pub(crate) fn resolve_host_ips_with_custom(
+    services: &BTreeSet<String>,
+    custom_domains: &[String],
+) -> BTreeSet<String> {
+    let mut names: Vec<String> = hosts_for(services).into_iter().map(str::to_owned).collect();
+    for dom in custom_domains {
+        if !names.iter().any(|n| n.eq_ignore_ascii_case(dom)) {
+            names.push(dom.clone());
+        }
+    }
     resolve_hosts(&names, Duration::from_secs(5))
+}
+
+/// Нормализует пользовательские домены (принимает разделение запятой, пробелами или переводами строк).
+pub(crate) fn normalize_custom_domains(raw: &[String]) -> Vec<String> {
+    let mut out = BTreeSet::new();
+    for item in raw {
+        for token in item.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+            let trimmed = token.trim().trim_start_matches("*.").trim_end_matches('.');
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(host) = parse_endpoint_host(trimmed)
+                && !is_numeric_ip(&host)
+                && is_acceptable_host(&host)
+            {
+                out.insert(host);
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// Полный список доменных суффиксов для Split TUN (выбранные ИИ-сервисы + пользовательские домены).
+pub(crate) fn all_routed_domains(
+    services: &BTreeSet<String>,
+    custom_domains: &[String],
+) -> Vec<String> {
+    let mut out = BTreeSet::new();
+    for host in hosts_for(services) {
+        out.insert(host.to_ascii_lowercase());
+    }
+    for dom in normalize_custom_domains(custom_domains) {
+        out.insert(dom);
+    }
+    out.into_iter().collect()
 }
 
 pub(crate) fn resolve_endpoint_ips(input: &str) -> (String, BTreeSet<String>) {
@@ -573,6 +641,13 @@ pub(crate) fn resolve_endpoint_ips(input: &str) -> (String, BTreeSet<String>) {
     let resolved = resolve_hosts(std::slice::from_ref(&host), Duration::from_secs(5));
     let ips = resolved.into_iter().filter(|s| is_numeric_ip(s)).collect();
     (host, ips)
+}
+
+pub(crate) fn probe_ipv4_for(
+    among: &BTreeSet<String>,
+    services: &BTreeSet<String>,
+) -> Option<Ipv4Addr> {
+    probe_ipv4(among, services)
 }
 
 /// Выбирает IPv4-адрес для зонда прямого соединения, пропуская IPv6 и Fake-IP (198.18.0.0/15).
@@ -796,5 +871,19 @@ mod tests {
         let (v6, p) = parse_target_v6("2001:4860::/32").unwrap();
         assert_eq!(p, 32);
         assert_eq!(&v6[..4], &[0x20, 0x01, 0x48, 0x60]);
+    }
+
+    #[test]
+    fn normalizes_custom_domains_and_combines_with_services() {
+        let custom = normalize_custom_domains(&[
+            "https://Example.Org/path, *.sub.test.dev:443\n192.168.1.1 bad".into(),
+            "example.org".into(),
+        ]);
+        assert_eq!(custom, vec!["example.org", "sub.test.dev"]);
+
+        let combined = all_routed_domains(&BTreeSet::from(["Claude".to_owned()]), &custom);
+        assert!(combined.contains(&"claude.ai".to_owned()));
+        assert!(combined.contains(&"example.org".to_owned()));
+        assert!(combined.contains(&"sub.test.dev".to_owned()));
     }
 }

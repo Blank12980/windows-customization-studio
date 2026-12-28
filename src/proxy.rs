@@ -182,20 +182,23 @@ pub(crate) struct Profile {
     pub socks5_remote_dns: bool,
     #[serde(default)]
     pub disable_quic_for_http: bool,
+    #[serde(default = "default_true")]
+    pub disable_webrtc_leak: bool,
 }
 
 impl Profile {
     #[cfg(test)]
     pub fn new(browser: Browser, endpoint: &str, names: &str) -> io::Result<Self> {
-        Self::with_options(browser, endpoint, names, true, false)
+        Self::with_full_options(browser, endpoint, names, true, false, true)
     }
 
-    pub fn with_options(
+    pub fn with_full_options(
         browser: Browser,
         endpoint: &str,
         names: &str,
         socks5_remote_dns: bool,
         disable_quic_for_http: bool,
+        disable_webrtc_leak: bool,
     ) -> io::Result<Self> {
         let endpoint = Endpoint::parse(endpoint)?.url();
         let domains = names
@@ -220,6 +223,7 @@ impl Profile {
             domains: domains.into_iter().collect(),
             socks5_remote_dns,
             disable_quic_for_http,
+            disable_webrtc_leak,
         })
     }
 
@@ -242,12 +246,13 @@ impl Profile {
             .iter()
             .map(|name| dns::domain(name))
             .collect::<io::Result<Vec<_>>>()?;
-        Self::with_options(
+        Self::with_full_options(
             draft.browser,
             &draft.endpoint,
             &domains.join(","),
             draft.socks5_remote_dns,
             draft.disable_quic_for_http,
+            draft.disable_webrtc_leak,
         )
     }
 
@@ -307,7 +312,42 @@ impl Profile {
         if endpoint.scheme == Scheme::Http && self.disable_quic_for_http {
             extra.push("--disable-quic".into());
         }
+        if self.disable_webrtc_leak {
+            extra.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into());
+            extra.push("--enforce-webrtc-ip-permission-check".into());
+        }
         Ok(extra)
+    }
+
+    pub(crate) fn write_chromium_webrtc_prefs(&self, profile_dir: &Path) -> io::Result<()> {
+        if !self.disable_webrtc_leak {
+            return Ok(());
+        }
+        let default_dir = profile_dir.join("Default");
+        fs::create_dir_all(&default_dir)?;
+        let prefs_path = default_dir.join("Preferences");
+        let mut root = match fs::read(&prefs_path) {
+            Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default(),
+            Err(_) => serde_json::Map::new(),
+        };
+        let mut webrtc = root
+            .get("webrtc")
+            .and_then(serde_json::Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        webrtc.insert(
+            "ip_handling_policy".into(),
+            serde_json::json!("disable_non_proxied_udp"),
+        );
+        webrtc.insert("multiple_routes_enabled".into(), serde_json::json!(false));
+        webrtc.insert("nonproxied_udp_enabled".into(), serde_json::json!(false));
+        root.insert("webrtc".into(), serde_json::Value::Object(webrtc));
+        let bytes = serde_json::to_vec_pretty(&serde_json::Value::Object(root))
+            .map_err(io::Error::other)?;
+        profiles::write_atomic(&prefs_path, &bytes)
     }
 
     pub(crate) fn firefox_user_js(&self, pac_path: Option<&Path>) -> io::Result<String> {
@@ -361,6 +401,14 @@ impl Profile {
         if endpoint.scheme == Scheme::Http && self.disable_quic_for_http {
             lines.push("user_pref(\"network.http.http3.enable\", false);".into());
         }
+        if self.disable_webrtc_leak {
+            lines.push(
+                "user_pref(\"media.peerconnection.ice.proxy_only_if_behind_proxy\", true);".into(),
+            );
+            lines
+                .push("user_pref(\"media.peerconnection.ice.default_address_only\", true);".into());
+            lines.push("user_pref(\"media.peerconnection.ice.no_host\", true);".into());
+        }
         Ok(lines.join("\n") + "\n")
     }
 
@@ -381,6 +429,7 @@ impl Profile {
         fs::create_dir_all(&data)?;
         match self.browser {
             Browser::Chrome | Browser::Edge => {
+                self.write_chromium_webrtc_prefs(&data)?;
                 let mut directory = OsString::from("--user-data-dir=");
                 directory.push(data);
                 let mut cmd = Command::new(executable);
@@ -565,11 +614,34 @@ mod tests {
             all.proxy_arg().unwrap(),
             "--proxy-server=http://localhost:8080"
         );
-        let socks_all =
-            Profile::with_options(Browser::Chrome, "socks5://127.0.0.1:1080", "", true, false)
-                .unwrap();
+        let socks_all = Profile::with_full_options(
+            Browser::Chrome,
+            "socks5://127.0.0.1:1080",
+            "",
+            true,
+            false,
+            true,
+        )
+        .unwrap();
         assert_eq!(
             socks_all.chromium_extra_args().unwrap(),
+            vec![
+                "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
+                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                "--enforce-webrtc-ip-permission-check",
+            ]
+        );
+        let no_webrtc = Profile::with_full_options(
+            Browser::Chrome,
+            "socks5://127.0.0.1:1080",
+            "",
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            no_webrtc.chromium_extra_args().unwrap(),
             vec!["--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"]
         );
         assert!(Profile::new(Browser::VsCode, "http://127.0.0.1:8080", "example.org").is_err());
@@ -582,8 +654,30 @@ mod tests {
         let js = ff.firefox_user_js(Some(&pac)).unwrap();
         assert!(js.contains("\"network.proxy.type\", 2"));
         assert!(js.contains("\"network.proxy.socks_remote_dns\", true"));
+        assert!(js.contains("media.peerconnection.ice.proxy_only_if_behind_proxy"));
+        assert!(js.contains("media.peerconnection.ice.no_host"));
         let json = serde_json::to_string(&ff).unwrap();
         assert!(!json.contains("password") && !json.contains("secret"));
+    }
+
+    #[test]
+    fn legacy_profile_json_defaults_webrtc_protection_on() {
+        let stamp = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "takt-proxy-leg-{}-{stamp}.json",
+            std::process::id()
+        ));
+        fs::write(
+            &path,
+            r#"{"version":1,"browser":"chrome","endpoint":"socks5://127.0.0.1:10809","domains":[]}"#,
+        )
+        .unwrap();
+        let loaded = Profile::import(&path).unwrap();
+        assert!(loaded.disable_webrtc_leak);
+        let _ = fs::remove_file(&path);
     }
 
     #[test]

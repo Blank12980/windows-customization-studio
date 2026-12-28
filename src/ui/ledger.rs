@@ -31,6 +31,7 @@ pub(super) enum Undo {
     Zapret,
     DpiLists,
     Dns,
+    Vpn,
     KillSwitch,
     Autostart,
 }
@@ -393,6 +394,19 @@ impl App {
                 true,
             );
         }
+        if self.vpn_is_connected_any() {
+            let detail = self
+                .vpn_active_summary()
+                .unwrap_or_else(|| "Подключён встроенный sing-box".into());
+            push(
+                Undo::Vpn,
+                "Встроенный VPN (sing-box)",
+                detail,
+                "Пока запущен Такт",
+                Page::Vpn,
+                true,
+            );
+        }
         if self.tools.ks.state.is_guard_active {
             let ks = &self.tools.ks.state;
             push(
@@ -506,6 +520,7 @@ impl App {
             Undo::Tcp => Err(io::Error::other("Откат TCP выполняется отдельно.")),
             Undo::Zapret => ai::rollback_draft().map(|()| Restore::None),
             Undo::DpiLists => integrations::dpi::rollback_user_lists().map(|()| Restore::None),
+            Undo::Vpn => self.disconnect_vpn_sync().map(|()| Restore::None),
             Undo::KillSwitch => self.disable_ks_sync().map(|()| Restore::None),
             Undo::Autostart => effects::set_autostart(false).map(|()| Restore::Autostart),
             Undo::Sqm | Undo::Dns => Ok(Restore::None),
