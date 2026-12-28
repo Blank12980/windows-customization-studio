@@ -2,6 +2,17 @@
 
 Все заметные изменения в **Такт** фиксируются в этом файле. Подробные отчёты о проверках и архитектуре см. в [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md).
 
+## [1.1.1] — 2026-12-28
+
+Патч-выпуск **Такт 1.1.1**: исправление работы браузера и браузерных VPN при включённом `Split TUN` / Kill Switch и совместимость Clippy с Rust 1.101.
+
+### Исправлено
+- **Доступ к сети в браузере и браузерных VPN при включённом Такт (`Split TUN` и Kill Switch)**:
+  - устранена DNS-петля в `sing-box` TUN на Windows: в режимах `Split TUN` и `Full TUN` вместо `type: "local"` используется прямой UDP:53 на DNS основного физического адаптера (с резервом `9.9.9.9`, автоматически исключаемым из `Split TUN` и добавляемым в белый список WFP);
+  - из списка по умолчанию для `Split TUN` и WFP Kill Switch убраны общие подсети Cloudflare (переведены в отдельный переключатель «только Full TUN», по умолчанию выключен) и общие внешние домены (`accounts.google.com`, `oauth2.googleapis.com`, `apis.google.com`, `appleid.apple.com`, `hcaptcha.com`, `challenges.cloudflare.com`), которые раньше захватывали/блокировали сторонние сайты, DoH и браузерные VPN;
+  - строгая блокировка прямого UDP для браузеров (`strict_browser_udp_block`) теперь применяется только при активном `Full TUN`, чтобы не ломать браузерные VPN-расширения и WebRTC в `Split TUN` и без туннеля; `LAN_ALLOW` в WFP теперь всегда разрешён при активной защите, а WFP App-Lock для `claude.exe` продолжает работать как раньше.
+- **CI (Rust 1.101 Clippy)**: заменено `chunks_exact(2)` на `as_chunks::<2>()` в `src/port_diag.rs` для устранения ошибки `clippy::chunks_exact_to_as_chunks`.
+
 ## [1.1.0] — 2026-12-28
 
 Выпуск **Такт 1.1.0**: встроенный VPN на базе `sing-box` 1.14, раздел «Среда Claude» с изоляцией `WFP App-Lock`, защита от утечек WebRTC/UDP и диагностика портов и сокетов.

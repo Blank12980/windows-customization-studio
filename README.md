@@ -7,7 +7,7 @@
 Один исполняемый файл (`takt.exe`) без Electron и WebView2 и опциональная библиотека `takt_tap.dll` для оформления элементов оболочки.
 
 [![Release](https://img.shields.io/github/v/release/Blank12980/windows-customization-studio?style=flat-square&color=83E0C1&label=Release)](https://github.com/Blank12980/windows-customization-studio/releases/latest)
-[![Status](https://img.shields.io/badge/Status-Stable%20v1.1.0-2EA043?style=flat-square)](https://github.com/Blank12980/windows-customization-studio/releases/tag/v1.1.0)
+[![Status](https://img.shields.io/badge/Status-Stable%20v1.1.1-2EA043?style=flat-square)](https://github.com/Blank12980/windows-customization-studio/releases/tag/v1.1.1)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D4?style=flat-square&logo=windows11&logoColor=white)](https://github.com/Blank12980/windows-customization-studio/releases/latest)
 [![Stack](https://img.shields.io/badge/Built%20with-Rust%202024%20%C2%B7%20Win32%20%C2%B7%20Direct2D-DEA584?style=flat-square&logo=rust&logoColor=white)](Cargo.toml)
 [![CI](https://img.shields.io/github/actions/workflow/status/Blank12980/windows-customization-studio/ci.yml?branch=main&style=flat-square&label=CI)](.github/workflows/ci.yml)
@@ -69,7 +69,7 @@
   - проверка конфигурации `sing-box check -c`, TCP-пинг серверов, трекер доступности профилей (circuit breaker с автоподбором «Лучший сервер»), диагностика занятости/резервирования портов Windows (Hyper-V/WSL) с автоподбором свободного порта, блокировка STUN/TURN UDP, точечный сброс DNS-кэша для защищаемых доменов и автоматическое добавление IP активного VPN-сервера в белый список WFP Kill Switch.
 - **Защита ИИ (Kill Switch)**:
   - ядро фаервола на базе **Windows Filtering Platform (WFP)** и повышенный фоновый демон: трафик к выбранным ИИ-сервисам (`Claude`, `Cursor`, `ChatGPT & Codex`, `Google Gemini & Antigravity` и др.) и пользовательским доменам разрешается только через активный VPN-туннель;
-  - блокировка прямых UDP-запросов STUN/TURN (порты `3478`, `3479`, `5349`, `19302–19309`), опциональная строгая блокировка всего прямого UDP для браузеров и Claude Desktop вне туннеля, встроенный RFC 5389 STUN-зонд;
+  - блокировка прямых UDP-запросов STUN/TURN (порты `3478`, `3479`, `5349`, `19302–19309`), опциональная строгая блокировка всего прямого UDP для браузеров и общие подсети Cloudflare (применяются только при активном **Full TUN**, чтобы не нарушать работу сайтов, DoH и браузерных VPN в **Split TUN**), встроенный RFC 5389 STUN-зонд;
   - обнаружение VPN-туннеля, System Proxy, зонд утечек, проверка живых сокетов ИИ-процессов и глобального IPv6 на физических адаптерах, точечный сброс DNS-кэша Windows для маршрутизируемых доменов, определение внешнего IP/страны/пояса через `ipinfo.io` (в режиме встроенного VPN — через его локальный прокси, чтобы видеть реальный выход туннеля; запасные `ipapi.co` и `api.ipify.org`), автоматическая заморозка ИИ-процессов при обрыве туннеля (задержка 4 с, без затрагивания терминальных CLI) и самодиагностика.
 - **Сеть и загрузки Multi-WAN**: показатели активных адаптеров (`IPv4`/`IPv6`, DNS, шлюзы, метрика, флаг VPN), сегментированные загрузки по `HTTP Range` с паузой, продолжением, лимитом скорости, привязкой к выбранному адаптеру или балансировкой Мульти-WAN по квотам и проверкой `SHA-256`.
 - **Диагностика и SQM**: замеры скорости и задержки «До / После» (3 повтора: полезная скорость, idle/loaded RTT p50/p95, джиттер, потери, ЦП и подсказки по узким местам), диагностика TCP/SMB/Delivery Optimization, обратимое переключение `TCP ECN` и клиент **OpenWrt SQM** (`CAKE` / `fq_codel`) через `ubus`.
@@ -189,8 +189,8 @@
 
 Скачайте готовый релиз на странице [**Releases**](https://github.com/Blank12980/windows-customization-studio/releases/latest):
 
-- `takt-v1.1.0-x86_64-windows.exe` — автономный исполняемый файл;
-- `takt-v1.1.0-x86_64-windows-portable.zip` — архив с `takt.exe`, `takt_tap.dll`, `README.md`, `CHANGELOG.md` и `LICENSE` для портативного использования.
+- `takt-v1.1.1-x86_64-windows.exe` — автономный исполняемый файл;
+- `takt-v1.1.1-x86_64-windows-portable.zip` — архив с `takt.exe`, `takt_tap.dll`, `README.md`, `CHANGELOG.md` и `LICENSE` для портативного использования.
 
 Релизы с `takt-signing.cer` и `SHA256SUMS.txt` содержат подписанный EXE. Порядок проверки скачанного файла описан в [инструкции по релизам](docs/RELEASING.md#проверка-скачанного-релиза).
 
