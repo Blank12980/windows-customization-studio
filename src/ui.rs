@@ -12,14 +12,18 @@ mod theme;
 mod work;
 
 use crate::system::{self, Capacity, CpuTimes, PowerPlan, StartupItem, TempReport, Tuning, wide};
-use crate::{backdrop, catalogue, diag, effects, input_style, integrations, menu, profiles, shell};
+use crate::{
+    backdrop, background, catalogue, diag, effects, input_style, integrations, menu, optimizer,
+    profiles, shell, win_styler,
+};
 use std::cell::RefCell;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -59,7 +63,14 @@ const CARET_TIMER: usize = 7;
 const FRAME_TIMER: usize = 8;
 /// Смена кадров фонового GIF окна Такта.
 const APP_BG_TIMER: usize = 9;
+/// Отложенное сохранение конфигурации эффектов на диск.
+const EFFECTS_SAVE_TIMER: usize = 10;
+/// Отложенная тяжёлая инициализация после первого показа окна.
+const STARTUP_TIMER: usize = 11;
+const RENDER_RETRY: usize = 12;
+const EFFECTS_PREVIEW_TIMER: usize = 13;
 const STARTUP_PAGE: usize = 7;
+const HOTKEY_TOPMOST: i32 = 0x544B;
 const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
 static FOREGROUND_NOTIFY: AtomicUsize = AtomicUsize::new(0);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
@@ -91,10 +102,12 @@ enum Page {
     TrayIcons,
     ContextMenu,
     MenuEditor,
+    WindowStyle,
+    Optimizer,
 }
 
 impl Page {
-    const ALL: [Self; 25] = [
+    const ALL: [Self; 27] = [
         Self::Overview,
         Self::SecSystem,
         Self::SecShell,
@@ -120,6 +133,8 @@ impl Page {
         Self::TrayIcons,
         Self::ContextMenu,
         Self::MenuEditor,
+        Self::WindowStyle,
+        Self::Optimizer,
     ];
 }
 
@@ -266,6 +281,16 @@ enum Action {
     ExplorerReset,
     ExplorerPreset,
     TaskbarReset,
+    TaskbarPreset,
+    WindowStyleReset,
+    OptApply,
+    OptUndo,
+    OptTrimRam,
+    OptPresetGaming,
+    OptPresetLatency,
+    OptRefreshProcs,
+    OptElevatedGaming,
+    OptUltimatePlan,
     TbApply,
     TbUndo,
     TrayAll,
@@ -424,6 +449,16 @@ impl Action {
             ExplorerReset => "Вернуть как было",
             ExplorerPreset => "Пресет ▾",
             TaskbarReset => "Сбросить эффекты",
+            TaskbarPreset => "Пресет панели ▾",
+            WindowStyleReset => "Сбросить стили окон",
+            OptApply => "Применить",
+            OptUndo => "Отменить последнее",
+            OptTrimRam => "Освободить RAM сейчас",
+            OptPresetGaming => "Игровой пресет",
+            OptPresetLatency => "Минимальная задержка",
+            OptRefreshProcs => "Обновить процессы",
+            OptElevatedGaming => "Игровой MMCSS + DO (HKLM)",
+            OptUltimatePlan => "Схема «Макс. производительность»",
             TbApply => "Применить",
             TbUndo => "Откатить",
             TrayAll => "Показать все",
@@ -520,12 +555,29 @@ struct App {
     ledger_flags: ledger::LedgerFlags,
     ledger_undone: Vec<ledger::Undone>,
     frame_timer: bool,
+    render_retry_ms: u32,
     tray_shown: bool,
     quit: bool,
     app_bg: bg::AppBg,
     app_bg_timer_on: bool,
     active: bool,
     maximized: bool,
+    opaque_preview: bool,
+    win_style: win_styler::WinStyleConfig,
+    win_styler: win_styler::WinStylerEngine,
+    wheel_volume: win_styler::WheelVolumeHook,
+    opt_current: Option<optimizer::OptSettings>,
+    opt_draft: Option<optimizer::OptSettings>,
+    opt_undo: bool,
+    opt_hklm_gaming: bool,
+    opt_procs: Vec<optimizer::ProcEntry>,
+    opt_trim_note: Option<String>,
+    effects_save_pending: Option<effects::Effects>,
+    effects_writer: Option<Receiver<io::Result<()>>>,
+    effects_preview_pending: bool,
+    high_res_timer: optimizer::HighResTimer,
+    hotkey_registered: bool,
+    last_fg_tick: Option<Instant>,
 }
 
 impl App {
@@ -595,12 +647,29 @@ impl App {
             ledger_flags: ledger::LedgerFlags::default(),
             ledger_undone: Vec::new(),
             frame_timer: false,
+            render_retry_ms: 0,
             tray_shown: false,
             quit: false,
             app_bg: bg::AppBg::default(),
             app_bg_timer_on: false,
             active: true,
             maximized: false,
+            opaque_preview: false,
+            win_style: win_styler::WinStyleConfig::default(),
+            win_styler: win_styler::WinStylerEngine::default(),
+            wheel_volume: win_styler::WheelVolumeHook::default(),
+            opt_current: None,
+            opt_draft: None,
+            opt_undo: false,
+            opt_hklm_gaming: false,
+            opt_procs: Vec::new(),
+            opt_trim_note: None,
+            effects_save_pending: None,
+            effects_writer: None,
+            effects_preview_pending: false,
+            high_res_timer: optimizer::HighResTimer::default(),
+            hotkey_registered: false,
+            last_fg_tick: None,
         })
     }
 
@@ -632,25 +701,14 @@ impl App {
                 self.feedback = Some((true, format!("Настройки эффектов не прочитаны. {error}")));
             }
         }
+        if let Ok(ws) = win_styler::WinStyleConfig::load() {
+            self.win_style = ws;
+        }
         if let Ok(dir) = profiles::data_dir() {
             self.engine.persist_in(&dir);
         }
         self.autostart = effects::autostart_enabled();
         self.disk = system::system_disk().ok();
-        self.read_ledger();
-        FOREGROUND_NOTIFY.store(hwnd as usize, Ordering::Relaxed);
-        self.game_hook = unsafe {
-            SetWinEventHook(
-                EVENT_SYSTEM_FOREGROUND,
-                EVENT_SYSTEM_FOREGROUND,
-                null_mut(),
-                Some(foreground_event),
-                0,
-                0,
-                WINEVENT_OUTOFCONTEXT,
-            )
-        };
-        self.fullscreen = shell::foreground_fullscreen(hwnd);
         // Отладочная сборка открывает страницу из TAKT_UI_PAGE: так страницы
         // проверяются без нажатий мышью по экрану.
         if cfg!(debug_assertions)
@@ -659,13 +717,46 @@ impl App {
         {
             self.navigate(*page);
         }
-        self.timer();
-        self.killswitch_timer();
+        self.update_ui();
+        if unsafe { SetTimer(hwnd, STARTUP_TIMER, 30, None) } == 0 {
+            self.complete_startup();
+        }
+        Ok(())
+    }
+
+    fn complete_startup(&mut self) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        unsafe { KillTimer(self.hwnd, STARTUP_TIMER) };
+        self.read_monitors();
+        if self.page == Page::Optimizer {
+            self.read_optimizer();
+        }
+        if self.visible() {
+            self.read_ledger();
+        }
+        self.sync_global_hooks();
+        FOREGROUND_NOTIFY.store(self.hwnd as usize, Ordering::Relaxed);
+        if self.game_hook.is_null() {
+            self.game_hook = unsafe {
+                SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND,
+                    EVENT_SYSTEM_FOREGROUND,
+                    null_mut(),
+                    Some(foreground_event),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                )
+            };
+        }
+        self.fullscreen = shell::foreground_fullscreen(self.hwnd);
+        self.sync_view_timers();
         self.refresh_killswitch(true);
         self.effects_tick();
         self.effects_timer();
         self.update_ui();
-        Ok(())
     }
 
     /// Применяет оформление: тема, материал, углы окна, прозрачность и фон.
@@ -680,13 +771,33 @@ impl App {
         self.invalidate();
     }
 
+    fn visible(&self) -> bool {
+        !self.hwnd.is_null()
+            && unsafe { IsIconic(self.hwnd) == 0 && IsWindowVisible(self.hwnd) != 0 }
+    }
+
+    fn sampling_active(&self) -> bool {
+        !self.fullscreen && !self.manual_pause && self.visible()
+    }
+
+    fn sync_view_timers(&mut self) {
+        self.timer();
+        self.transfer_timer();
+        self.network_timer();
+        self.killswitch_timer();
+        self.caret_timer();
+        self.app_bg_timer();
+        if !self.visible() || self.fullscreen {
+            self.set_frame_timer(false);
+        }
+    }
+
     pub(super) fn app_bg_timer(&mut self) {
-        let visible = !self.hwnd.is_null()
-            && unsafe { IsIconic(self.hwnd) == 0 && IsWindowVisible(self.hwnd) != 0 };
         let delay = if self.style.background.enabled
             && self.style.background.animate
             && !self.fullscreen
-            && visible
+            && !self.tokens.high_contrast
+            && self.visible()
         {
             self.app_bg.next_delay_ms()
         } else {
@@ -721,10 +832,7 @@ impl App {
     }
 
     fn timer(&mut self) {
-        let active = self.page == Page::Overview
-            && !self.fullscreen
-            && !self.manual_pause
-            && unsafe { IsIconic(self.hwnd) } == 0;
+        let active = self.page == Page::Overview && self.sampling_active();
         if active == self.running_timer {
             return;
         }
@@ -959,7 +1067,8 @@ impl App {
             BenchBefore | BenchAfter => self.tools.bench_job.is_none(),
             SqmCheck | SqmApply => self.tools.sqm_job.is_none(),
             SqmRollback => self.tools.sqm_job.is_none() && diag::has_sqm_rollback(),
-            TcpEcnUndo => diag::has_tcp_rollback(),
+            TcpEcnToggle => self.tools.tcp_job.is_none(),
+            TcpEcnUndo => self.tools.tcp_job.is_none() && self.ledger_flags.tcp,
             AiCheck | AiSave | PickTemplate | DetectZapret | GenerateStrategy => {
                 self.tools.ai_job.is_none()
             }
@@ -1001,6 +1110,18 @@ impl App {
             }
             TbApply => self.shell_draft.is_some() && self.shell_draft != self.shell_current,
             TbUndo => self.shell_undo,
+            OptApply => self
+                .opt_current
+                .zip(self.opt_draft)
+                .is_some_and(|(a, b)| a != b),
+            OptUndo => self.opt_undo,
+            OptTrimRam | OptRefreshProcs => self.tools.opt_proc_job.is_none(),
+            OptElevatedGaming | OptUltimatePlan => self.tools.opt_elevated_job.is_none(),
+            WindowStyleReset => {
+                self.win_style != win_styler::WinStyleConfig::default()
+                    || self.win_styler.styled_count() > 0
+                    || self.win_styler.pinned_count() > 0
+            }
             MenuEdit | MenuDelete => self.selected_command().is_some(),
             MenuRestart => self.tools.explorer_job.is_none(),
             Scan => !matches!(self.scan, crate::ui::Scan::Working(_)),
@@ -1060,7 +1181,7 @@ impl App {
                 }
             }
             Action::ProxyAuth => {
-                if crate::proxy::has_local_auth() {
+                if self.tools.proxy_has_auth {
                     "Пароль: в Windows".into()
                 } else {
                     "Пароль: нет".into()
@@ -1143,6 +1264,13 @@ impl App {
                 "Выключить защиту".into()
             }
             Action::KsSelfTest if self.tools.ks.test_job.is_some() => "Проверка…".into(),
+            Action::OptTrimRam if self.tools.opt_proc_job.is_some() => "Освобождаем…".into(),
+            Action::OptRefreshProcs if self.tools.opt_proc_job.is_some() => "Обновляем…".into(),
+            Action::OptElevatedGaming | Action::OptUltimatePlan
+                if self.tools.opt_elevated_job.is_some() =>
+            {
+                "Выполняем…".into()
+            }
             Action::PowerPlan => "Выбрать схему  ▾".into(),
             Action::Scan if matches!(self.scan, Scan::Working(_)) => "Сканирование…".into(),
             _ => action.initial().into(),
@@ -1155,7 +1283,9 @@ impl App {
     }
 
     fn invalidate(&self) {
-        unsafe { InvalidateRect(self.hwnd, null(), 0) };
+        if !self.hwnd.is_null() {
+            unsafe { InvalidateRect(self.hwnd, null(), 0) };
+        }
     }
 
     fn read_tuning(&mut self) {
@@ -1221,11 +1351,7 @@ impl App {
         self.ui.press = None;
         self.ui.drag = None;
         self.refresh(false);
-        self.timer();
-        self.transfer_timer();
-        self.network_timer();
-        self.killswitch_timer();
-        self.caret_timer();
+        self.sync_view_timers();
         self.invalidate();
     }
 
@@ -1269,7 +1395,7 @@ impl App {
             }
             Page::TrayIcons => self.read_tray_icons(),
             Page::ContextMenu => {
-                self.read_menu();
+                self.read_menu_async();
                 self.shell_inventory = Some(shell::inventory());
             }
             Page::MenuEditor => {}
@@ -1281,12 +1407,18 @@ impl App {
             Page::Network => self.refresh_network(),
             Page::NetDiag => self.refresh_net_diag(),
             Page::Dns => {
+                if !manual {
+                    self.refresh_ledger_dns();
+                }
                 if manual && let Err(error) = self.command_tools(Action::DnsReview) {
                     self.report(Err(error), "");
                 }
                 self.refresh_integrations(manual, false);
             }
-            Page::Proxy => self.refresh_integrations(manual, false),
+            Page::Proxy => {
+                self.tools.proxy_has_auth = crate::proxy::has_local_auth();
+                self.refresh_integrations(manual, false);
+            }
             Page::KillSwitch => {
                 self.refresh_killswitch(true);
                 self.refresh_integrations(manual, false);
@@ -1296,14 +1428,79 @@ impl App {
                 self.refresh_ai();
                 self.refresh_integrations(manual, false);
             }
+            Page::WindowStyle => {}
+            Page::Optimizer => self.read_optimizer(),
+        }
+    }
+
+    pub(super) fn read_optimizer(&mut self) {
+        match optimizer::OptSettings::read() {
+            Ok(cur) => {
+                self.opt_current = Some(cur);
+                if self.opt_draft.is_none() {
+                    self.opt_draft = Some(cur);
+                }
+            }
+            Err(err) => self.report(Err(err), ""),
+        }
+        self.opt_undo = optimizer::OptSettings::has_undo();
+        if !self.hwnd.is_null()
+            && self.tools.opt_proc_job.is_none()
+            && let Ok(rx) = work::spawn(self.hwnd, 13, || {
+                Ok(work::OptProcWork {
+                    ram: system::memory().ok(),
+                    procs: optimizer::list_top_processes(12),
+                    hklm_gaming: optimizer::is_gaming_mmcss_enabled()
+                        && optimizer::is_delivery_opt_disabled(),
+                    trim_note: None,
+                    feedback: None,
+                })
+            })
+        {
+            self.tools.opt_proc_job = Some(rx);
+        }
+    }
+
+    pub(super) fn sync_global_hooks(&mut self) {
+        self.wheel_volume
+            .set_enabled(self.effects.taskbar.wheel_volume);
+        let mut prefs: HashMap<String, String> = HashMap::new();
+        for m in &self.monitors {
+            if let Some(p) = self
+                .monitor_store
+                .profiles
+                .iter()
+                .find(|p| p.device_path == m.device_path)
+            {
+                prefs.insert(m.device.clone(), p.taskbar_preference.clone());
+            }
+        }
+        self.engine.set_monitor_preferences(prefs);
+        if !self.hwnd.is_null() {
+            if self.win_style.hotkey_topmost && !self.hotkey_registered {
+                self.hotkey_registered = unsafe {
+                    RegisterHotKey(
+                        self.hwnd,
+                        HOTKEY_TOPMOST,
+                        MOD_CONTROL | MOD_ALT,
+                        b'T' as u32,
+                    )
+                } != 0;
+            } else if !self.win_style.hotkey_topmost && self.hotkey_registered {
+                unsafe { UnregisterHotKey(self.hwnd, HOTKEY_TOPMOST) };
+                self.hotkey_registered = false;
+            }
         }
     }
 
     fn read_monitors(&mut self) {
         match shell::monitors() {
             Ok(monitors) => {
+                let before = self.monitor_store.profiles.clone();
                 self.monitor_store.sync_connected(&monitors);
-                let _ = self.monitor_store.save();
+                if self.monitor_store.profiles != before {
+                    let _ = self.monitor_store.save();
+                }
                 self.monitors = monitors;
             }
             Err(error) => {
@@ -1389,17 +1586,13 @@ impl App {
     fn start_package_job(&mut self, action: catalogue::PackageAction) {
         let entry = self.catalogue_entry();
         if action == catalogue::PackageAction::Inspect {
-            let (send, receive) = mpsc::channel();
-            let hwnd = self.hwnd as usize;
             let name = entry.name;
-            match std::thread::Builder::new()
-                .name("inventory".into())
-                .spawn(move || {
-                    if send.send(catalogue::inspect_entry(entry)).is_ok() {
-                        unsafe { PostMessageW(hwnd as HWND, CATALOGUE_DONE, 0, 0) };
-                    }
-                }) {
-                Ok(_) => {
+            match background::spawn(
+                "inventory",
+                move || catalogue::inspect_entry(entry),
+                background::notify(self.hwnd as usize, CATALOGUE_DONE, 0),
+            ) {
+                Ok(receive) => {
                     self.catalogue_job = Some(CatalogueJob::Inventory(name, receive));
                     self.feedback = Some((false, format!("Проверяем источники для {name}…")));
                 }
@@ -1410,17 +1603,13 @@ impl App {
         let Some(package) = entry.package else {
             return;
         };
-        let (send, receive) = mpsc::channel();
-        let hwnd = self.hwnd as usize;
-        let result = std::thread::Builder::new()
-            .name("winget".into())
-            .spawn(move || {
-                if send.send(catalogue::run_package(package, action)).is_ok() {
-                    unsafe { PostMessageW(hwnd as HWND, CATALOGUE_DONE, 0, 0) };
-                }
-            });
+        let result = background::spawn(
+            "winget",
+            move || catalogue::run_package(package, action),
+            background::notify(self.hwnd as usize, CATALOGUE_DONE, 0),
+        );
         match result {
-            Ok(_) => {
+            Ok(receive) => {
                 self.catalogue_job = Some(CatalogueJob::Package(package, receive));
                 self.feedback = Some((false, format!("WinGet обрабатывает {}…", entry.name)));
             }
@@ -1603,15 +1792,11 @@ impl App {
             catalogue::BatchOp::Upgrade
         };
         let selected = self.batch_selected.clone();
-        let (send, receive) = mpsc::channel();
-        let hwnd = self.hwnd as usize;
-        std::thread::Builder::new()
-            .name("batch".into())
-            .spawn(move || {
-                if send.send(Ok(catalogue::run_batch(&selected, op))).is_ok() {
-                    unsafe { PostMessageW(hwnd as HWND, CATALOGUE_DONE, 0, 0) };
-                }
-            })?;
+        let receive = background::spawn(
+            "batch",
+            move || Ok(catalogue::run_batch(&selected, op)),
+            background::notify(self.hwnd as usize, CATALOGUE_DONE, 0),
+        )?;
         self.catalogue_job = Some(CatalogueJob::Batch(receive));
         self.feedback = Some((false, format!("Запуск пакета: {preview_summary}")));
         Ok(())
@@ -1713,16 +1898,12 @@ impl App {
         if matches!(self.scan, Scan::Working(_)) {
             return;
         }
-        let (send, receive) = mpsc::channel();
-        let hwnd = self.hwnd as usize;
-        match std::thread::Builder::new()
-            .name("temp-scan".into())
-            .spawn(move || {
-                if send.send(system::scan_temp()).is_ok() {
-                    unsafe { PostMessageW(hwnd as HWND, SCAN_DONE, 0, 0) };
-                }
-            }) {
-            Ok(_) => self.scan = Scan::Working(receive),
+        match background::spawn(
+            "temp-scan",
+            system::scan_temp,
+            background::notify(self.hwnd as usize, SCAN_DONE, 0),
+        ) {
+            Ok(receive) => self.scan = Scan::Working(receive),
             Err(error) => self.scan = Scan::Error(error.to_string()),
         }
     }
@@ -1824,9 +2005,11 @@ impl App {
                 ActivationHelp => self.link(
                     "https://support.microsoft.com/en-us/windows/activation/activate-windows",
                 ),
-                ExplorerReset | ExplorerPreset | TaskbarReset | TbApply | TbUndo | TrayAll
-                | TrayNone | MenuAdd | MenuEdit | MenuDelete | MenuRestart | MenuScope
-                | MenuPosition | MenuSave | MenuCancel => {
+                ExplorerReset | ExplorerPreset | TaskbarReset | TaskbarPreset
+                | WindowStyleReset | OptApply | OptUndo | OptTrimRam | OptPresetGaming
+                | OptPresetLatency | OptRefreshProcs | OptElevatedGaming | OptUltimatePlan
+                | TbApply | TbUndo | TrayAll | TrayNone | MenuAdd | MenuEdit | MenuDelete
+                | MenuRestart | MenuScope | MenuPosition | MenuSave | MenuCancel => {
                     if let Err(error) = self.command_fx(action) {
                         self.report(Err(error), "");
                     }
@@ -2048,6 +2231,13 @@ impl Drop for App {
     fn drop(&mut self) {
         // Окна Проводника и панель обязаны вернуться в исходное состояние.
         self.engine.restore_all();
+        self.win_styler.restore_all();
+        self.wheel_volume.set_enabled(false);
+        self.high_res_timer.set_enabled(false);
+        if self.hotkey_registered && !self.hwnd.is_null() {
+            unsafe { UnregisterHotKey(self.hwnd, HOTKEY_TOPMOST) };
+            self.hotkey_registered = false;
+        }
         self.tray_remove();
         if let Some(job) = &self.tools.download {
             job.control.cancel();
@@ -2135,6 +2325,46 @@ fn instance_lock_name() -> Vec<u16> {
     system::wide(name)
 }
 
+/// Диалоги и TrackPopupMenu запускают вложенный цикл сообщений, пока основной
+/// обработчик ещё держит &mut App. Сохраняем только сигналы без указателей.
+struct WindowState {
+    app: RefCell<App>,
+    pending: RefCell<Vec<(u32, WPARAM)>>,
+}
+
+impl WindowState {
+    fn borrow_for(&self, message: u32, index: WPARAM) -> Option<std::cell::RefMut<'_, App>> {
+        if let Ok(app) = self.app.try_borrow_mut() {
+            return Some(app);
+        }
+        let key = match message {
+            work::WORK_DONE if (1..=work::LAST_JOB).contains(&index) => (message, index),
+            CATALOGUE_DONE
+            | SCAN_DONE
+            | bg::MSG_APP_BG
+            | backdrop::MSG_JOB
+            | backdrop::MSG_FOLLOW
+            | FOREGROUND_CHANGED
+            | SHOW_REQUEST => (message, 0),
+            _ => return None,
+        };
+        let mut pending = self.pending.borrow_mut();
+        if !pending.contains(&key) {
+            pending.push(key);
+        }
+        None
+    }
+
+    fn deliver_pending(&self, hwnd: HWND) {
+        let pending = std::mem::take(&mut *self.pending.borrow_mut());
+        for (message, index) in pending {
+            // Цикл окна уже вернул управление. Канал заново проверяется
+            // через try_recv, даже если сообщение к этому моменту устарело.
+            unsafe { SendMessageW(hwnd, message, index, 0) };
+        }
+    }
+}
+
 pub(super) fn run() -> io::Result<()> {
     unsafe {
         let class = w!("TaktSystemStudio");
@@ -2177,7 +2407,10 @@ pub(super) fn run() -> io::Result<()> {
             bottom: START_H * dpi as i32 / 96,
         };
         AdjustWindowRectExForDpi(&mut bounds, STYLE, 0, WS_EX_APPWINDOW, dpi);
-        let state = RefCell::new(App::new(dpi)?);
+        let state = WindowState {
+            app: RefCell::new(App::new(dpi)?),
+            pending: RefCell::default(),
+        };
         let hwnd = CreateWindowExW(
             WS_EX_APPWINDOW,
             class,
@@ -2190,30 +2423,31 @@ pub(super) fn run() -> io::Result<()> {
             null_mut(),
             null_mut(),
             instance,
-            (&state as *const RefCell<App>).cast(),
+            (&state as *const WindowState).cast(),
         );
         if hwnd.is_null() {
             return Err(io::Error::last_os_error());
         }
-        if let Err(error) = state.borrow_mut().init(hwnd) {
+        if let Err(error) = state.app.borrow_mut().init(hwnd) {
             DestroyWindow(hwnd);
             return Err(error);
         }
         if effects::background_requested() {
-            state.borrow_mut().start_in_tray();
+            state.app.borrow_mut().start_in_tray();
         } else {
             ShowWindow(hwnd, SW_SHOWNORMAL);
             UpdateWindow(hwnd);
         }
         let mut message = MSG::default();
         loop {
+            state.deliver_pending(hwnd);
             match GetMessageW(&mut message, null_mut(), 0, 0) {
                 -1 => {
                     let error = io::Error::last_os_error();
                     DestroyWindow(hwnd);
                     return Err(error);
                 }
-                0 => return Ok(()),
+                0 => return state.app.borrow_mut().flush_effects(),
                 _ => {
                     TranslateMessage(&message);
                     DispatchMessageW(&message);
@@ -2268,6 +2502,10 @@ unsafe extern "system" fn window_message(
                 KillTimer(hwnd, CARET_TIMER);
                 KillTimer(hwnd, FRAME_TIMER);
                 KillTimer(hwnd, APP_BG_TIMER);
+                KillTimer(hwnd, EFFECTS_SAVE_TIMER);
+                KillTimer(hwnd, STARTUP_TIMER);
+                KillTimer(hwnd, RENDER_RETRY);
+                KillTimer(hwnd, EFFECTS_PREVIEW_TIMER);
                 PostQuitMessage(0);
                 return 0;
             }
@@ -2305,9 +2543,9 @@ unsafe extern "system" fn window_message(
                 return 0;
             }
             WM_DPICHANGED => {
-                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<App>;
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowState;
                 if let Some(state) = ptr.as_ref()
-                    && let Ok(mut app) = state.try_borrow_mut()
+                    && let Ok(mut app) = state.app.try_borrow_mut()
                 {
                     app.dpi = (wparam as u32 & 0xffff).max(96);
                 }
@@ -2325,9 +2563,11 @@ unsafe extern "system" fn window_message(
             }
             _ => {}
         }
-        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<App>;
+        // SAFETY: run хранит WindowState по стабильному адресу до завершения
+        // цикла окна. Вложенным вызовам нельзя выдавать вторую ссылку &mut App.
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowState;
         if let Some(state) = ptr.as_ref()
-            && let Ok(mut app) = state.try_borrow_mut()
+            && let Some(mut app) = state.borrow_for(message, wparam)
             && !app.hwnd.is_null()
         {
             match message {
@@ -2449,6 +2689,10 @@ unsafe extern "system" fn window_message(
                     app.mouse_up(x, y);
                     return 0;
                 }
+                WM_CAPTURECHANGED => {
+                    app.lost_capture();
+                    return 0;
+                }
                 WM_XBUTTONUP => {
                     if (wparam >> 16) as u16 == 1 {
                         app.activate(kit::Target::Back);
@@ -2468,6 +2712,11 @@ unsafe extern "system" fn window_message(
                     app.char_input(wparam as u16);
                     return 0;
                 }
+                WM_SYSCOMMAND if (wparam & 0xFFF0) == SC_MINIMIZE as usize => {
+                    app.opaque_preview = true;
+                    InvalidateRect(hwnd, null(), 0);
+                    app.paint();
+                }
                 WM_NCACTIVATE => {
                     let activating = wparam != 0;
                     app.active = activating;
@@ -2475,12 +2724,20 @@ unsafe extern "system" fn window_message(
                         theme::apply_transparency(hwnd, &app.style, &app.tokens, app.active);
                     }
                     app.invalidate();
-                    if !activating && app.style.keep_inactive && !app.tokens.high_contrast {
+                    if !activating
+                        && app.style.keep_inactive
+                        && !app.tokens.high_contrast
+                        && IsIconic(hwnd) == 0
+                    {
                         return DefWindowProcW(hwnd, message, 1, lparam);
                     }
                 }
                 WM_ACTIVATE => {
                     app.active = (wparam & 0xffff) != 0;
+                    app.caret_timer();
+                    if app.active && app.opaque_preview && IsIconic(hwnd) == 0 {
+                        app.opaque_preview = false;
+                    }
                     if !app.style.keep_inactive && app.style.transparency > 0 {
                         theme::apply_transparency(hwnd, &app.style, &app.tokens, app.active);
                     }
@@ -2488,12 +2745,13 @@ unsafe extern "system" fn window_message(
                 }
                 WM_SIZE => {
                     app.maximized = IsZoomed(hwnd) != 0;
-                    app.timer();
-                    app.transfer_timer();
-                    app.network_timer();
-                    app.killswitch_timer();
-                    app.app_bg_timer();
-                    if wparam as u32 != SIZE_MINIMIZED {
+                    app.sync_view_timers();
+                    if wparam as u32 == SIZE_MINIMIZED {
+                        app.opaque_preview = true;
+                    } else {
+                        if app.opaque_preview {
+                            app.opaque_preview = false;
+                        }
                         app.invalidate();
                     }
                     return 0;
@@ -2507,12 +2765,23 @@ unsafe extern "system" fn window_message(
                     return 0;
                 }
                 WM_TIMER if wparam == CARET_TIMER => {
-                    app.ui.caret_on = !app.ui.caret_on;
-                    app.invalidate();
+                    if app.active && app.visible() {
+                        app.ui.caret_on = !app.ui.caret_on;
+                        app.invalidate();
+                    }
                     return 0;
                 }
                 WM_TIMER if wparam == FRAME_TIMER => {
-                    app.invalidate();
+                    if app.frame_timer {
+                        app.invalidate();
+                    }
+                    return 0;
+                }
+                WM_TIMER if wparam == RENDER_RETRY => {
+                    KillTimer(hwnd, RENDER_RETRY);
+                    if app.render_retry_ms != 0 && app.visible() {
+                        app.invalidate();
+                    }
                     return 0;
                 }
                 WM_TIMER if wparam == work::DOWNLOAD_TIMER => {
@@ -2520,13 +2789,8 @@ unsafe extern "system" fn window_message(
                     return 0;
                 }
                 WM_TIMER if wparam == work::NETWORK_TIMER => {
-                    if app.page == Page::Network
-                        && !app.fullscreen
-                        && !app.manual_pause
-                        && IsIconic(hwnd) == 0
-                    {
+                    if app.page == Page::Network && app.sampling_active() {
                         app.refresh_network();
-                        app.invalidate();
                     }
                     return 0;
                 }
@@ -2548,19 +2812,45 @@ unsafe extern "system" fn window_message(
                     return 0;
                 }
                 WM_TIMER if wparam == EFFECTS_TIMER => {
-                    app.effects_tick();
+                    if app.effects_interval != 0 {
+                        app.effects_tick();
+                    }
+                    return 0;
+                }
+                WM_TIMER if wparam == EFFECTS_PREVIEW_TIMER => {
+                    KillTimer(hwnd, EFFECTS_PREVIEW_TIMER);
+                    if std::mem::take(&mut app.effects_preview_pending) {
+                        app.sync_shell_effects(true);
+                    }
                     return 0;
                 }
                 WM_TIMER if wparam == ANIMATION_TIMER => {
-                    app.backdrop_message(0);
+                    if app.animation_running {
+                        app.backdrop_message(0);
+                    }
                     return 0;
                 }
                 WM_TIMER if wparam == APP_BG_TIMER => {
+                    if !app.app_bg_timer_on || !app.visible() {
+                        return 0;
+                    }
                     if let Some(delay) = app.app_bg.advance() {
                         SetTimer(hwnd, APP_BG_TIMER, delay, None);
                         app.invalidate();
                     } else {
                         app.app_bg_timer();
+                    }
+                    return 0;
+                }
+                WM_TIMER if wparam == STARTUP_TIMER => {
+                    app.complete_startup();
+                    return 0;
+                }
+                WM_TIMER if wparam == EFFECTS_SAVE_TIMER => {
+                    app.work_finished(work::EFFECTS_WRITE);
+                    if app.effects_writer.is_none() {
+                        KillTimer(hwnd, EFFECTS_SAVE_TIMER);
+                        app.save_effects_async();
                     }
                     return 0;
                 }
@@ -2577,9 +2867,25 @@ unsafe extern "system" fn window_message(
                     app.backdrop_message(message);
                     return 0;
                 }
+                WM_HOTKEY if wparam as i32 == HOTKEY_TOPMOST => {
+                    if let Some((title, pinned)) = app.win_styler.toggle_foreground_topmost(hwnd) {
+                        app.feedback = Some((
+                            false,
+                            if pinned {
+                                format!("Окно «{title}» закреплено поверх всех (Ctrl+Alt+T).")
+                            } else {
+                                format!("Окно «{title}» откреплено.")
+                            },
+                        ));
+                        app.invalidate();
+                    }
+                    return 0;
+                }
                 _ if message != 0 && message == TASKBAR_CREATED.load(Ordering::Relaxed) => {
-                    // Проводник перезапустился: новые окна панели подхватит движок.
+                    // Проводник перезапустился: сбрасываем устаревшие хэндлы и ждём XAML-инициализации.
                     app.tray_recreate();
+                    app.engine.on_explorer_restart(1200);
+                    app.effects_timer();
                     app.effects_tick();
                     return 0;
                 }
@@ -2612,26 +2918,51 @@ unsafe extern "system" fn window_message(
                 }
                 FOREGROUND_CHANGED => {
                     let fullscreen = shell::foreground_fullscreen(hwnd);
-                    if app.fullscreen != fullscreen {
+                    let fullscreen_changed = app.fullscreen != fullscreen;
+                    if fullscreen_changed {
                         app.fullscreen = fullscreen;
                         if let Some(job) = &app.tools.download {
                             job.control.game(fullscreen || app.manual_pause);
                         }
-                        app.timer();
-                        app.transfer_timer();
-                        app.network_timer();
+                        app.sync_view_timers();
                         app.effects_timer();
-                        app.app_bg_timer();
+                        app.animation_timer();
                         app.invalidate();
                     }
                     // Смена активного окна сразу меняет прозрачность активных и неактивных окон.
                     if !app.fullscreen {
-                        app.effects_tick();
+                        let needs_effects = app.effects.explorer.enabled
+                            || app.effects.explorer.background.enabled
+                            || app.effects.taskbar.enabled
+                            || app.effects.taskbar.background.enabled;
+                        let throttled_ok = fullscreen_changed
+                            || app
+                                .last_fg_tick
+                                .is_none_or(|t| t.elapsed() >= Duration::from_millis(80));
+                        if (needs_effects || (fullscreen_changed && app.effects.active()))
+                            && throttled_ok
+                        {
+                            app.last_fg_tick = Some(Instant::now());
+                            app.effects_tick();
+                        } else if app.win_style.enabled
+                            && (app.win_style.has_visual_rules()
+                                || app.win_styler.styled_count() > 0)
+                            && throttled_ok
+                        {
+                            app.last_fg_tick = Some(Instant::now());
+                            let App {
+                                win_styler,
+                                win_style,
+                                ..
+                            } = &mut *app;
+                            win_styler.tick(win_style, hwnd);
+                        }
                     }
                     return 0;
                 }
                 WM_DISPLAYCHANGE if app.page == Page::Appearance => {
                     app.read_monitors();
+                    app.sync_global_hooks();
                     app.invalidate();
                 }
                 _ => {}
@@ -2654,7 +2985,16 @@ impl App {
                 self.ui.scroll = max;
                 scene = self.build_scene(wd, hd);
             }
-            let clear = self.tokens.clear_for(&self.style, self.active);
+            let needs_opaque = self.opaque_preview
+                || (!self.tokens.solid
+                    && !self.tokens.high_contrast
+                    && !self.active
+                    && !self.style.keep_inactive);
+            let clear = if needs_opaque {
+                self.tokens.window
+            } else {
+                self.tokens.clear_for(&self.style, self.active)
+            };
             let solid_translucent = self.tokens.solid
                 && !self.tokens.high_contrast
                 && self.style.transparency > 0
@@ -2687,22 +3027,48 @@ impl App {
                 dim,
                 &scene.items,
             );
+            if self.scene.ledger != scene.ledger {
+                let indexed = |target| {
+                    matches!(
+                        target,
+                        kit::Target::Undo(_) | kit::Target::UndoAll | kit::Target::LedgerPage(_)
+                    )
+                };
+                if self.ui.press.is_some_and(indexed) {
+                    self.ui.press = None;
+                }
+                if self.ui.focus.is_some_and(indexed) {
+                    self.ui.focus = None;
+                }
+            }
             self.scene = scene;
-            if !drawn {
-                self.invalidate();
+            if drawn {
+                if self.render_retry_ms != 0 {
+                    unsafe { KillTimer(self.hwnd, RENDER_RETRY) };
+                    self.render_retry_ms = 0;
+                }
+            } else {
+                // Не ставим WM_PAINT в бесконечный цикл при потере устройства.
+                self.render_retry_ms = (self.render_retry_ms * 2).clamp(50, 2000);
+                unsafe { SetTimer(self.hwnd, RENDER_RETRY, self.render_retry_ms, None) };
             }
         }
         unsafe { EndPaint(self.hwnd, &paint) };
-        let live = self.ui.anim.take_live();
+        let live = self.ui.anim.take_live()
+            && self.render_retry_ms == 0
+            && !self.fullscreen
+            && self.visible();
+        self.set_frame_timer(live);
+    }
+
+    fn set_frame_timer(&mut self, live: bool) {
         if live != self.frame_timer {
-            unsafe {
-                if live {
-                    SetTimer(self.hwnd, FRAME_TIMER, 16, None);
-                } else {
-                    KillTimer(self.hwnd, FRAME_TIMER);
-                }
+            if live {
+                self.frame_timer = unsafe { SetTimer(self.hwnd, FRAME_TIMER, 16, None) } != 0;
+            } else {
+                unsafe { KillTimer(self.hwnd, FRAME_TIMER) };
+                self.frame_timer = false;
             }
-            self.frame_timer = live;
         }
     }
 
@@ -2713,14 +3079,14 @@ impl App {
             Some(kit::Target::Search | kit::Target::Field(_))
         );
         unsafe {
-            if text {
+            if text && self.active && !self.fullscreen && self.visible() {
                 SetTimer(
                     self.hwnd,
                     CARET_TIMER,
                     GetCaretBlinkTime().clamp(300, 1200),
                     None,
                 );
-            } else {
+            } else if !self.hwnd.is_null() {
                 KillTimer(self.hwnd, CARET_TIMER);
             }
         }
@@ -2759,6 +3125,37 @@ mod tests {
                 "{page:?}"
             );
         }
+    }
+
+    #[test]
+    fn explorer_palette_shows_transparency_and_obeys_surface_modes() -> io::Result<()> {
+        use fx::id::*;
+        let mut app = App::new(96)?;
+        app.effects.explorer = effects::ExplorerFx::default();
+        let rows = app.rows_explorer();
+        let palette = EX_HOVER_COLOR..=EX_COLUMNS_TRANSPARENCY;
+        assert_eq!(
+            rows.iter()
+                .filter(|r| palette.contains(&r.id) && !r.enabled)
+                .count(),
+            8
+        );
+        let fx = &mut app.effects.explorer;
+        fx.dll_enhance = true;
+        fx.hover.opacity = 7;
+        fx.selection.color = 0x123456;
+        fx.header_style = effects::ExplorerHeaderStyle::Transparent;
+        fx.command_bar = effects::ExplorerCommandBar::System;
+        let rows = app.rows_explorer();
+        let row = |id| rows.iter().find(|r| r.id == id).unwrap();
+        assert!(matches!(
+            row(EX_HOVER_TRANSPARENCY).kind,
+            rows::Kind::Slider { value: 93, .. }
+        ));
+        assert_eq!(row(EX_SELECTION_COLOR).kind, rows::Kind::Color(0x123456));
+        assert!(row(EX_HOVER_COLOR).enabled && row(EX_SELECTION_TRANSPARENCY).enabled);
+        assert!(!row(EX_COLUMNS_COLOR).enabled && !row(EX_COMMANDS_TRANSPARENCY).enabled);
+        Ok(())
     }
 
     #[test]
@@ -2888,6 +3285,216 @@ mod tests {
         })();
         let cleanup = reg::delete_tree(HKEY_CURRENT_USER, &root);
         result.and(cleanup)
+    }
+
+    #[test]
+    fn offscreen_content_keeps_focus_but_needs_no_draw_or_animation() -> io::Result<()> {
+        use gfx::{Align, Font, Rect};
+        let mut app = App::new(96)?;
+        app.tokens.motion_move = true;
+        let mut ui = kit::Ui::new(app.tokens, &app.gfx, &app.ui, Rect::new(0., 0., 500., 480.));
+        let row = Rect::new(0., 550., 400., 32.);
+        ui.text(
+            row,
+            "Скрыто прокруткой",
+            Font::BODY,
+            app.tokens.text,
+            Align::Left,
+        );
+        ui.progress(10., row.y, 100., None);
+        ui.hit(row, kit::Target::Search, kit::HitKind::Text, true);
+        assert_eq!(ui.scene.focus.len(), 1);
+        assert!(ui.scene.hits.is_empty());
+        assert!(ui.scene.items.is_empty());
+        assert!(!app.ui.anim.take_live());
+        ui.progress(10., 100., 100., None);
+        assert!(app.ui.anim.take_live());
+        Ok(())
+    }
+
+    #[test]
+    fn refreshed_ledger_never_reuses_a_button_for_a_different_change() -> io::Result<()> {
+        let mut app = App::new(96)?;
+        app.tools
+            .takt_dns_rules
+            .push(("demo.test".into(), [192, 0, 2, 1].into()));
+        app.scene = app.build_scene(1200., 780.);
+        app.tools.takt_dns_rules.clear();
+        app.ledger_flags.sqm = true;
+        app.activate(kit::Target::LedgerPage(0));
+        assert_eq!(app.page, Page::Overview);
+        assert!(
+            app.feedback
+                .as_ref()
+                .is_some_and(|(failed, message)| *failed && message.contains("Журнал"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn failed_ledger_scan_keeps_last_snapshot_and_allows_retry() -> io::Result<()> {
+        let mut app = App::new(96)?;
+        let (sender, rx) = mpsc::channel();
+        app.tools.ledger_dns = Some(rx);
+        app.tools
+            .takt_dns_rules
+            .push(("demo.test".into(), [192, 0, 2, 1].into()));
+        app.work_finished(work::LEDGER_DNS);
+        assert!(app.tools.ledger_dns.is_some());
+        sender.send(Err(io::Error::other("timeout"))).unwrap();
+        app.work_finished(work::LEDGER_DNS);
+        assert!(app.tools.ledger_dns.is_none());
+        assert_eq!(app.tools.takt_dns_rules.len(), 1);
+        assert_eq!(app.tools.dns_error.as_deref(), Some("timeout"));
+        let (sender, rx) = mpsc::channel();
+        app.tools.ledger_dns = Some(rx);
+        sender.send(Ok(Vec::new())).unwrap();
+        app.work_finished(work::LEDGER_DNS);
+        assert!(app.tools.takt_dns_rules.is_empty());
+        assert!(app.tools.dns_error.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn nested_dispatch_retains_notifications_once_and_ignores_foreign_messages() -> io::Result<()> {
+        let state = WindowState {
+            app: RefCell::new(App::new(96)?),
+            pending: RefCell::default(),
+        };
+        let borrow = state.app.borrow_mut();
+        for _ in 0..32 {
+            assert!(state.borrow_for(work::WORK_DONE, 3).is_none());
+            assert!(state.borrow_for(work::WORK_DONE, usize::MAX).is_none());
+            assert!(state.borrow_for(bg::MSG_APP_BG, 0).is_none());
+            assert!(state.borrow_for(WM_PAINT, 0).is_none());
+        }
+        drop(borrow);
+        assert_eq!(
+            *state.pending.borrow(),
+            vec![(work::WORK_DONE, 3), (bg::MSG_APP_BG, 0)]
+        );
+        assert!(state.borrow_for(work::WORK_DONE, 3).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn hidden_window_stops_sampling_and_caret() -> io::Result<()> {
+        let mut app = App::new(96)?;
+        let window = unsafe {
+            CreateWindowExW(
+                0,
+                w!("STATIC"),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                64,
+                64,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            )
+        };
+        assert!(!window.is_null());
+        app.hwnd = window;
+        app.ui.focus = Some(kit::Target::Search);
+        app.timer();
+        app.caret_timer();
+        let caret = unsafe { KillTimer(window, CARET_TIMER) };
+        unsafe { DestroyWindow(window) };
+        app.hwnd = null_mut();
+        assert!(!app.running_timer);
+        assert_eq!(caret, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn pending_shell_save_waits_for_the_writer_and_preserves_the_final_value() -> io::Result<()> {
+        let mut app = App::new(96)?;
+        let (sender, writer) = mpsc::channel();
+        app.effects_writer = Some(writer);
+        let mut final_value = effects::Effects::default();
+        final_value.taskbar.opacity = 67;
+        app.effects_save_pending = Some(final_value.clone());
+        app.save_effects_async();
+        app.work_finished(work::EFFECTS_WRITE);
+        assert!(app.effects_writer.is_some());
+        assert_eq!(app.effects_save_pending.as_ref(), Some(&final_value));
+        sender
+            .send(Err(io::Error::other("test write error")))
+            .unwrap();
+        app.work_finished(work::EFFECTS_WRITE);
+        assert!(app.effects_writer.is_none());
+        assert_eq!(app.effects_save_pending.take(), Some(final_value));
+        assert!(
+            app.feedback
+                .as_ref()
+                .is_some_and(|(failed, msg)| *failed && msg.contains("test write error"))
+        );
+        let (sender, writer) = mpsc::channel();
+        app.effects_writer = Some(writer);
+        sender.send(Ok(())).unwrap();
+        app.flush_effects()?;
+        assert!(app.effects_writer.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn panicking_worker_reports_a_result_instead_of_leaving_controls_busy() -> io::Result<()> {
+        let rx = work::spawn::<()>(null_mut(), 1, || panic!("synthetic failure"))?;
+        let result = rx.recv_timeout(Duration::from_secs(3));
+        assert!(matches!(result, Ok(Err(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_render_target_requests_recovery() -> io::Result<()> {
+        let mut app = App::new(96)?;
+        assert!(
+            !app.gfx
+                .render(0, 96, (64, 64), app.tokens.window, None, None, None, &[])
+        );
+        let window = unsafe {
+            CreateWindowExW(
+                0,
+                w!("STATIC"),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                64,
+                64,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            )
+        };
+        assert!(!window.is_null());
+        let recovered = app.gfx.render(
+            window as isize,
+            96,
+            (64, 64),
+            app.tokens.window,
+            None,
+            None,
+            None,
+            &[],
+        );
+        let resized = app.gfx.render(
+            window as isize,
+            144,
+            (96, 96),
+            app.tokens.window,
+            None,
+            None,
+            None,
+            &[],
+        );
+        unsafe { DestroyWindow(window) };
+        assert!(recovered && resized);
+        Ok(())
     }
 
     #[test]

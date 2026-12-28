@@ -6,6 +6,7 @@ use std::io;
 use std::mem::size_of;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use windows_sys::Win32::Devices::Display::*;
 use windows_sys::Win32::Foundation::*;
@@ -23,6 +24,55 @@ const EXPLORER_ADV_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explo
 const SEARCH_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Search";
 const VERB_OWNER: &str = "Takt/SystemStudio/ShellVerb/v1";
 const VERB_PREFIX: &str = "TaktVerb_";
+
+/// HWND_BROADCAST может ждать каждое занятое окно по отдельности. Записи и
+/// проверка реестра остаются последовательными. В фоне только уведомление,
+/// причём на время текущей рассылки достаточно одного следующего запроса.
+#[derive(Default)]
+struct TrayRefresh(AtomicU8);
+
+impl TrayRefresh {
+    const IDLE: u8 = 0;
+    const SENDING: u8 = 1;
+    const PENDING: u8 = 2;
+
+    fn request(&self) -> bool {
+        self.0.swap(Self::PENDING, Ordering::AcqRel) == Self::IDLE
+    }
+
+    fn deliver(&self, mut broadcast: impl FnMut()) {
+        loop {
+            self.0.swap(Self::SENDING, Ordering::AcqRel);
+            broadcast();
+            if self
+                .0
+                .compare_exchange(
+                    Self::SENDING,
+                    Self::IDLE,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
+}
+
+fn refresh_tray() {
+    static REFRESH: TrayRefresh = TrayRefresh(AtomicU8::new(TrayRefresh::IDLE));
+    let send = || REFRESH.deliver(|| system::broadcast_setting_change("TraySettings"));
+    if REFRESH.request()
+        && std::thread::Builder::new()
+            .name("takt-tray-refresh".into())
+            .spawn(send)
+            .is_err()
+    {
+        // Если Windows не смогла создать поток, сохраняем доставку изменений.
+        send();
+    }
+}
 
 fn taskbar_data() -> io::Result<APPBARDATA> {
     let hwnd = unsafe { FindWindowW(w!("Shell_TrayWnd"), null()) };
@@ -204,6 +254,13 @@ pub(crate) fn inventory() -> ShellInventory {
 
     let capabilities = vec![
         CapabilityItem {
+            surface: "Проводник и панель задач",
+            title: "Стилизация WinUI 3 / UWP XAML и UxTheme-перехваты (takt_tap.dll)",
+            status: CapabilityStatus::Available,
+            reason: "Перехваты Delay-Load IAT UxTheme.dll, сабклассинг SysHeader32/ScrollBar/SysTreeView32 и XAML Diagnostics правят вкладки, Command Bar, колонки и скроллбары."
+                .into(),
+        },
+        CapabilityItem {
             surface: "Панель задач",
             title: "Автоскрытие и кнопки панели",
             status: if taskbar_ok {
@@ -269,7 +326,7 @@ pub(crate) fn inventory() -> ShellInventory {
             surface: "Проводник",
             title: "Свой фон окон: цвет, картинка, GIF, размытие, прозрачность",
             status: CapabilityStatus::Available,
-            reason: "Прозрачные области окна показывают подложку Такта; полоса адреса и команд (остров WinUI) остаётся непрозрачной."
+            reason: "Прозрачные области окна показывают подложку Такта; takt_tap.dll также стилизует вкладки, Command Bar, колонки и скроллбары."
                 .into(),
         },
         CapabilityItem {
@@ -280,7 +337,7 @@ pub(crate) fn inventory() -> ShellInventory {
                 .into(),
         },
         CapabilityItem {
-            surface: "Панель задач",
+            surface: "Параметры панели",
             title: "положение панели (сверху, сбоку) и её ширина",
             status: CapabilityStatus::Research,
             reason: "Проводник возвращает окну панели ширину и положение; штатное положение меняется только в параметрах Windows."
@@ -602,45 +659,68 @@ impl MonitorStore {
 
 const END_TASK_KEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced\TaskbarDeveloperSettings";
+const CABINET_STATE_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\CabinetState";
 
 /// Описание одного значения реестра, которым управляет `ShellSettings`.
 struct Spec {
     key: &'static str,
     name: &'static str,
     default: u32,
+    min: u32,
     max: u32,
 }
 
-const fn spec(key: &'static str, name: &'static str, default: u32, max: u32) -> Spec {
+const fn spec(key: &'static str, name: &'static str, default: u32, min: u32, max: u32) -> Spec {
     Spec {
         key,
         name,
         default,
+        min,
         max,
     }
 }
 
 /// Порядок совпадает с `ShellSettings::values`. Все имена подтверждены в
-/// `SettingsHandlers_DesktopTaskbar.dll` / `Taskbar.dll` сборки 28000.
+/// `SettingsHandlers_DesktopTaskbar.dll` / `Taskbar.dll` / `shell32.dll` сборки 28000.
 const SPECS: [Spec; SETTING_COUNT] = [
-    spec(EXPLORER_ADV_KEY, "TaskbarAl", 1, 1),
-    spec(SEARCH_KEY, "SearchboxTaskbarMode", 2, 3),
-    spec(EXPLORER_ADV_KEY, "ShowTaskViewButton", 1, 1),
-    spec(EXPLORER_ADV_KEY, "TaskbarDa", 1, 1),
-    spec(EXPLORER_ADV_KEY, "MMTaskbarEnabled", 1, 1),
-    spec(EXPLORER_ADV_KEY, "UseCompactMode", 0, 1),
-    spec(EXPLORER_ADV_KEY, "TaskbarGlomLevel", 0, 2),
-    spec(EXPLORER_ADV_KEY, "MMTaskbarGlomLevel", 0, 2),
-    spec(EXPLORER_ADV_KEY, "MMTaskbarMode", 0, 2),
-    spec(EXPLORER_ADV_KEY, "TaskbarBadges", 1, 1),
-    spec(EXPLORER_ADV_KEY, "TaskbarFlashing", 1, 1),
-    spec(EXPLORER_ADV_KEY, "ShowSecondsInSystemClock", 0, 1),
-    spec(EXPLORER_ADV_KEY, "TaskbarSd", 0, 1),
-    spec(END_TASK_KEY, "TaskbarEndTask", 0, 1),
+    spec(EXPLORER_ADV_KEY, "TaskbarAl", 1, 0, 1),
+    spec(SEARCH_KEY, "SearchboxTaskbarMode", 2, 0, 3),
+    spec(EXPLORER_ADV_KEY, "ShowTaskViewButton", 1, 0, 1),
+    spec(EXPLORER_ADV_KEY, "TaskbarDa", 1, 0, 1),
+    spec(EXPLORER_ADV_KEY, "MMTaskbarEnabled", 1, 0, 1),
+    spec(EXPLORER_ADV_KEY, "UseCompactMode", 0, 0, 1),
+    spec(EXPLORER_ADV_KEY, "TaskbarGlomLevel", 0, 0, 2),
+    spec(EXPLORER_ADV_KEY, "MMTaskbarGlomLevel", 0, 0, 2),
+    spec(EXPLORER_ADV_KEY, "MMTaskbarMode", 0, 0, 2),
+    spec(EXPLORER_ADV_KEY, "TaskbarBadges", 1, 0, 1),
+    spec(EXPLORER_ADV_KEY, "TaskbarFlashing", 1, 0, 1),
+    spec(EXPLORER_ADV_KEY, "ShowSecondsInSystemClock", 0, 0, 1),
+    spec(EXPLORER_ADV_KEY, "TaskbarSd", 0, 0, 1),
+    spec(END_TASK_KEY, "TaskbarEndTask", 0, 0, 1),
+    spec(EXPLORER_ADV_KEY, "TaskbarSi", 1, 0, 2),
+    spec(EXPLORER_ADV_KEY, "ExtendedUIHoverTime", 400, 0, 5000),
+    spec(EXPLORER_ADV_KEY, "LastActiveClick", 0, 0, 1),
+    spec(EXPLORER_ADV_KEY, "HideFileExt", 1, 0, 1),
+    spec(EXPLORER_ADV_KEY, "Hidden", 2, 1, 2),
+    spec(EXPLORER_ADV_KEY, "LaunchTo", 2, 1, 2),
+    spec(EXPLORER_ADV_KEY, "AutoCheckSelect", 0, 0, 1),
+    spec(CABINET_STATE_KEY, "FullPath", 0, 0, 1),
 ];
-const SETTING_COUNT: usize = 14;
+const SETTING_COUNT: usize = 22;
 /// Версия набора полей. В профилях и журналах Такта 0.5 её нет (читается как 0).
-const SETTINGS_REVISION: u8 = 2;
+const SETTINGS_REVISION: u8 = 3;
+
+fn default_one() -> u32 {
+    1
+}
+
+fn default_two() -> u32 {
+    2
+}
+
+fn default_hover_ms() -> u32 {
+    400
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -673,6 +753,30 @@ pub(crate) struct ShellSettings {
     /// Команда «Завершить задачу» в меню кнопки приложения.
     #[serde(default)]
     pub end_task: bool,
+    /// Размер панели задач (`TaskbarSi`: 0 — маленькая, 1 — обычная, 2 — крупная).
+    #[serde(default = "default_one")]
+    pub taskbar_size: u32,
+    /// Задержка предпросмотра при наведении (`ExtendedUIHoverTime`, мс).
+    #[serde(default = "default_hover_ms")]
+    pub hover_preview_delay: u32,
+    /// Клик по сгруппированной иконке открывает последнее активное окно.
+    #[serde(default)]
+    pub last_active_click: bool,
+    /// Скрывать расширения зарегистрированных типов файлов (`HideFileExt`).
+    #[serde(default = "default_true")]
+    pub hide_file_ext: bool,
+    /// Скрытые файлы и папки (`Hidden`: 1 — показывать, 2 — скрывать).
+    #[serde(default = "default_two")]
+    pub show_hidden: u32,
+    /// Начальная папка Проводника (`LaunchTo`: 1 — Этот компьютер, 2 — Главная).
+    #[serde(default = "default_two")]
+    pub launch_to: u32,
+    /// Флажки для выбора элементов в Проводнике (`AutoCheckSelect`).
+    #[serde(default)]
+    pub auto_check_select: bool,
+    /// Полный путь в заголовке Проводника (`CabinetState\FullPath`).
+    #[serde(default)]
+    pub full_path_title: bool,
     /// 0 — запись из Такта 0.5 без расширенных полей.
     #[serde(default)]
     pub revision: u8,
@@ -695,6 +799,14 @@ impl ShellSettings {
             u32::from(self.clock_seconds),
             u32::from(self.show_desktop_corner),
             u32::from(self.end_task),
+            self.taskbar_size,
+            self.hover_preview_delay,
+            u32::from(self.last_active_click),
+            u32::from(self.hide_file_ext),
+            self.show_hidden,
+            self.launch_to,
+            u32::from(self.auto_check_select),
+            u32::from(self.full_path_title),
         ]
     }
 
@@ -714,6 +826,14 @@ impl ShellSettings {
             clock_seconds: values[11] != 0,
             show_desktop_corner: values[12] != 0,
             end_task: values[13] != 0,
+            taskbar_size: values[14],
+            hover_preview_delay: values[15],
+            last_active_click: values[16] != 0,
+            hide_file_ext: values[17] != 0,
+            show_hidden: values[18],
+            launch_to: values[19],
+            auto_check_select: values[20] != 0,
+            full_path_title: values[21] != 0,
             revision: SETTINGS_REVISION,
         }
     }
@@ -726,7 +846,7 @@ impl ShellSettings {
     fn clamped(self) -> Self {
         let mut values = self.values();
         for (value, spec) in values.iter_mut().zip(&SPECS) {
-            *value = (*value).min(spec.max);
+            *value = (*value).clamp(spec.min, spec.max);
         }
         Self::from_values(values)
     }
@@ -739,7 +859,12 @@ impl ShellSettings {
         }
         let mut values = self.values();
         let now = current.values();
-        values[6..].copy_from_slice(&now[6..]);
+        if self.revision < 2 {
+            values[6..14].copy_from_slice(&now[6..14]);
+        }
+        if self.revision < 3 {
+            values[14..].copy_from_slice(&now[14..]);
+        }
         Self::from_values(values)
     }
 
@@ -748,7 +873,7 @@ impl ShellSettings {
         for (value, spec) in values.iter_mut().zip(&SPECS) {
             *value = system::read_hkcu_dword(spec.key, spec.name)?
                 .unwrap_or(spec.default)
-                .min(spec.max);
+                .clamp(spec.min, spec.max);
         }
         Ok(Self::from_values(values))
     }
@@ -771,7 +896,6 @@ impl ShellSettings {
                     system::write_hkcu_dword(spec.key, spec.name, new[index])?;
                 }
             }
-            system::broadcast_setting_change("TraySettings");
             if Self::read()?.values() != new {
                 return Err(io::Error::other(
                     "Windows не подтвердила параметры оболочки.",
@@ -784,9 +908,10 @@ impl ShellSettings {
                 let spec = &SPECS[index];
                 let _ = system::write_hkcu_dword(spec.key, spec.name, previous);
             }
-            system::broadcast_setting_change("TraySettings");
+            refresh_tray();
             return Err(error);
         }
+        refresh_tray();
         Ok(())
     }
 
@@ -948,7 +1073,41 @@ pub(crate) fn tray_icons() -> io::Result<Vec<TrayIcon>> {
 
 pub(crate) fn set_tray_promoted(id: &str, promoted: bool) -> io::Result<()> {
     set_tray_promoted_under(NOTIFY_KEY, id, promoted)?;
-    system::broadcast_setting_change("TraySettings");
+    refresh_tray();
+    Ok(())
+}
+
+pub(crate) fn set_all_tray_promoted(icons: &[TrayIcon], promoted: bool) -> io::Result<()> {
+    set_tray_batch(NOTIFY_KEY, icons, promoted, refresh_tray)
+}
+
+fn set_tray_batch(
+    base: &str,
+    icons: &[TrayIcon],
+    promoted: bool,
+    refresh: impl FnOnce(),
+) -> io::Result<()> {
+    let mut changed = false;
+    let mut failures = 0;
+    let mut first = None;
+    for icon in icons.iter().filter(|icon| icon.promoted != promoted) {
+        match set_tray_promoted_under(base, &icon.id, promoted) {
+            Ok(()) => changed = true,
+            Err(err) => {
+                failures += 1;
+                first.get_or_insert(err);
+            }
+        }
+    }
+    if changed {
+        refresh();
+    }
+    if let Some(error) = first {
+        return Err(io::Error::new(
+            error.kind(),
+            format!("Не удалось изменить значков: {failures}. {error}"),
+        ));
+    }
     Ok(())
 }
 
@@ -1275,6 +1434,23 @@ mod tests {
                 .iter()
                 .any(|item| item.status == CapabilityStatus::Research)
         );
+        let mut seen_titles = std::collections::HashSet::new();
+        for item in &inv.capabilities {
+            assert!(
+                seen_titles.insert((item.surface, item.title)),
+                "duplicate capability: {} / {}",
+                item.surface,
+                item.title
+            );
+        }
+        if taskbar_rect().is_some() {
+            assert!(
+                !inv.capabilities
+                    .iter()
+                    .any(|item| item.surface == "Панель задач"
+                        && item.status == CapabilityStatus::Research)
+            );
+        }
         let settings = ShellSettings::read().unwrap();
         assert!(settings.search_mode <= 3);
     }
@@ -1398,8 +1574,31 @@ mod tests {
             completed.completed_from(ShellSettings::default()),
             completed
         );
+        // Поля rev 3 сохраняют свои значения по умолчанию на старых профилях.
+        assert_eq!(parsed.taskbar_size, 1);
+        assert_eq!(parsed.hover_preview_delay, 400);
+        assert!(!parsed.full_path_title);
         // Неизвестные поля по-прежнему отвергаются.
         assert!(serde_json::from_str::<ShellSettings>(r#"{"surprise":1}"#).is_err());
+    }
+
+    #[test]
+    fn a_busy_shell_gets_one_followup_and_can_be_notified_again() {
+        let refresh = TrayRefresh::default();
+        assert!(refresh.request());
+        let mut calls = 0;
+        refresh.deliver(|| {
+            calls += 1;
+            if calls == 1 {
+                for _ in 0..90 {
+                    assert!(!refresh.request());
+                }
+            }
+        });
+        assert_eq!(calls, 2);
+        assert!(refresh.request());
+        refresh.deliver(|| calls += 1);
+        assert_eq!(calls, 3);
     }
 
     #[test]
@@ -1458,6 +1657,25 @@ mod tests {
         let icons = list_tray_icons_under(&base).unwrap();
         assert!(icons.iter().find(|icon| icon.id == "100").unwrap().promoted);
         assert!(!icons.iter().find(|icon| icon.id == "200").unwrap().promoted);
+
+        let mut calls = 0;
+        set_tray_batch(&base, &icons, true, || calls += 1).unwrap();
+        let mut visible = list_tray_icons_under(&base).unwrap();
+        assert!(visible.iter().all(|icon| icon.promoted));
+        set_tray_batch(&base, &visible, true, || calls += 1).unwrap();
+        assert_eq!(calls, 1);
+        visible[0].id = "999".into();
+        let error = set_tray_batch(&base, &visible, false, || calls += 1).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(calls, 2);
+        assert_eq!(
+            list_tray_icons_under(&base)
+                .unwrap()
+                .iter()
+                .filter(|icon| icon.promoted)
+                .count(),
+            1
+        );
 
         assert!(
             set_tray_promoted_under(&base, "12x", true).is_err(),

@@ -2,18 +2,24 @@
 //! откатить. Записи собираются из настоящего состояния, а не из истории действий.
 
 use super::*;
-use crate::{ai, diag, dns, integrations, menu};
+use crate::{ai, diag, integrations, menu};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Undo {
     ExplorerFx,
     ExplorerBg,
+    ExplorerDll,
     TaskbarBg,
     TaskbarFx,
     TaskbarShape,
+    TaskbarXaml,
+    WheelVolume,
+    WindowStyler,
     MenuBg,
     Tuning,
     ShellOptions,
+    Optimizer,
+    HighResTimer,
     Cursor,
     Font,
     ClassicMenu,
@@ -29,6 +35,7 @@ pub(super) enum Undo {
     Autostart,
 }
 
+#[derive(PartialEq, Eq)]
 pub(super) struct Entry {
     pub kind: Undo,
     pub title: String,
@@ -115,6 +122,21 @@ impl App {
                 true,
             );
         }
+        if fx.explorer.dll_enhance {
+            push(
+                Undo::ExplorerDll,
+                "Исправления Проводника (takt_tap.dll)",
+                format!(
+                    "Панель команд: {}, заголовки: {}, скроллбар: {}",
+                    fx.explorer.command_bar.label().to_lowercase(),
+                    fx.explorer.header_style.label().to_lowercase(),
+                    fx.explorer.scrollbar_style.label().to_lowercase(),
+                ),
+                LIVE,
+                Page::ExplorerFx,
+                true,
+            );
+        }
         if fx.taskbar.background.enabled {
             push(
                 Undo::TaskbarBg,
@@ -165,6 +187,54 @@ impl App {
                 true,
             );
         }
+        if fx.taskbar.xaml_native {
+            push(
+                Undo::TaskbarXaml,
+                "XAML-стилизация панели задач (takt_tap.dll)",
+                format!(
+                    "Индикатор: {}, отступ {} px",
+                    fx.taskbar.xaml_indicator.label().to_lowercase(),
+                    fx.taskbar.xaml_icon_spacing
+                ),
+                LIVE,
+                Page::TaskbarFx,
+                true,
+            );
+        }
+        if fx.taskbar.wheel_volume {
+            push(
+                Undo::WheelVolume,
+                "Громкость колёсиком над панелью задач",
+                "Прокрутка и средняя кнопка над панелью управляют звуком".into(),
+                LIVE,
+                Page::TaskbarFx,
+                true,
+            );
+        }
+        if self.win_style.enabled {
+            push(
+                Undo::WindowStyler,
+                "Кастомизация сторонних окон (DWM)",
+                format!(
+                    "{}, {}",
+                    self.win_style.backdrop.label(),
+                    self.win_style.corners.label().to_lowercase()
+                ),
+                LIVE,
+                Page::WindowStyle,
+                true,
+            );
+        }
+        if self.high_res_timer.is_active() {
+            push(
+                Undo::HighResTimer,
+                "Таймер Windows высокой точности (1 мс)",
+                "Уменьшает задержку планировщика, снимается при выходе".into(),
+                LIVE,
+                Page::Optimizer,
+                true,
+            );
+        }
         if self.cursor_preview {
             push(
                 Undo::Cursor,
@@ -182,6 +252,16 @@ impl App {
                 "Последний записанный набор: схема питания, анимация, прозрачность".into(),
                 WINDOWS,
                 Page::Tuning,
+                true,
+            );
+        }
+        if self.ledger_flags.optimizer {
+            push(
+                Undo::Optimizer,
+                "Оптимизации отзывчивости Windows",
+                "Последний сохранённый профиль реестра в «Оптимизации ПО»".into(),
+                WINDOWS,
+                Page::Optimizer,
                 true,
             );
         }
@@ -336,6 +416,7 @@ impl App {
         self.ledger_flags = LedgerFlags {
             tuning: system::has_undo(),
             shell: shell::ShellSettings::has_undo(),
+            optimizer: optimizer::OptSettings::has_undo(),
             font: input_style::can_undo_font(),
             tcp: diag::has_tcp_rollback(),
             sqm: diag::has_sqm_rollback(),
@@ -349,24 +430,42 @@ impl App {
         };
         self.autostart = effects::autostart_enabled();
         self.font_family = input_style::current_family().ok();
-        if let Ok(rules) = dns::list_takt_rules() {
-            self.tools.takt_dns_rules = rules;
-        }
-        self.read_menu();
+        self.refresh_ledger_dns();
+        self.read_menu_async();
     }
 
     fn rollback(&mut self, kind: Undo) -> io::Result<Restore> {
         match kind {
             Undo::ExplorerFx
             | Undo::ExplorerBg
+            | Undo::ExplorerDll
             | Undo::TaskbarBg
             | Undo::TaskbarFx
             | Undo::TaskbarShape
+            | Undo::TaskbarXaml
+            | Undo::WheelVolume
             | Undo::MenuBg => {
                 self.set_ledger_effect(kind, false)?;
                 Ok(Restore::Flag(kind))
             }
+            Undo::WindowStyler => {
+                self.win_style.enabled = false;
+                self.win_style.save()?;
+                self.win_styler.restore_all();
+                self.sync_global_hooks();
+                Ok(Restore::Flag(Undo::WindowStyler))
+            }
+            Undo::HighResTimer => {
+                self.high_res_timer.set_enabled(false);
+                Ok(Restore::Flag(Undo::HighResTimer))
+            }
             Undo::Tuning => system::undo().map(|()| Restore::None),
+            Undo::Optimizer => {
+                let res = optimizer::OptSettings::undo();
+                self.opt_draft = None;
+                self.read_optimizer();
+                res.map(|()| Restore::None)
+            }
             Undo::ShellOptions => {
                 let result = shell::ShellSettings::undo();
                 self.shell_draft = None;
@@ -404,7 +503,7 @@ impl App {
                 menu::delete_command(&self.menu_hive, command.scope, &command.id)?;
                 Ok(Restore::MenuCommand(command.clone()))
             }
-            Undo::Tcp => diag::rollback_tcp_ecn(self.hwnd).map(|_| Restore::None),
+            Undo::Tcp => Err(io::Error::other("Откат TCP выполняется отдельно.")),
             Undo::Zapret => ai::rollback_draft().map(|()| Restore::None),
             Undo::DpiLists => integrations::dpi::rollback_user_lists().map(|()| Restore::None),
             Undo::KillSwitch => self.disable_ks_sync().map(|()| Restore::None),
@@ -418,13 +517,17 @@ impl App {
         let flag = match kind {
             Undo::ExplorerFx => &mut next.explorer.enabled,
             Undo::ExplorerBg => &mut next.explorer.background.enabled,
+            Undo::ExplorerDll => &mut next.explorer.dll_enhance,
             Undo::TaskbarBg => &mut next.taskbar.background.enabled,
             Undo::TaskbarFx => &mut next.taskbar.enabled,
             Undo::TaskbarShape => &mut next.taskbar.shape.enabled,
+            Undo::TaskbarXaml => &mut next.taskbar.xaml_native,
+            Undo::WheelVolume => &mut next.taskbar.wheel_volume,
             Undo::MenuBg => &mut next.menu_background.enabled,
             _ => return Err(io::Error::other("Эффект больше недоступен.")),
         };
         *flag = enabled;
+        self.flush_effects()?;
         next.save()?;
         self.effects = next;
         self.effects_changed(false);
@@ -438,6 +541,12 @@ impl App {
         };
         if !entry.direct {
             self.go(entry.page);
+            return;
+        }
+        if entry.kind == Undo::Tcp {
+            if let Err(err) = self.start_tcp_change(true) {
+                self.report(Err(err), "");
+            }
             return;
         }
         let title = entry.title.clone();
@@ -497,6 +606,17 @@ impl App {
         }
         let undone = self.ledger_undone.remove(index);
         let result = match &undone.restore {
+            Restore::Flag(Undo::WindowStyler) => {
+                self.win_style.enabled = true;
+                let res = self.win_style.save();
+                self.sync_global_hooks();
+                self.effects_changed(false);
+                res
+            }
+            Restore::Flag(Undo::HighResTimer) => {
+                self.high_res_timer.set_enabled(true);
+                Ok(())
+            }
             Restore::Flag(kind) => self.set_ledger_effect(*kind, true),
             Restore::Autostart => effects::set_autostart(true),
             Restore::ClassicMenu => menu::set_classic(&self.menu_hive, true),
@@ -533,6 +653,7 @@ impl App {
 pub(super) struct LedgerFlags {
     pub tuning: bool,
     pub shell: bool,
+    pub optimizer: bool,
     pub font: bool,
     pub tcp: bool,
     pub sqm: bool,

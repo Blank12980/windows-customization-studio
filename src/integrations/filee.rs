@@ -4,6 +4,7 @@
 
 use super::svc;
 use crate::killswitch::procs::{RawProc, is_pe_console_subsystem};
+use crate::probe::ProbeCommand;
 use crate::{menu, profiles};
 use std::collections::HashMap;
 use std::env;
@@ -61,7 +62,7 @@ fn find_cli_in_path() -> Option<PathBuf> {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
-            .output()
+            .probe_output(5)
         else {
             continue;
         };
@@ -95,7 +96,7 @@ fn query_cli_version(cli: &Path) -> Option<String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW)
-        .output()
+        .probe_output(5)
         .ok()?;
     if !out.status.success() {
         return None;
@@ -258,7 +259,7 @@ pub(crate) fn query_formats(cli: Option<&Path>, source_ext: &str) -> Vec<String>
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
-            .output()
+            .probe_output(5)
         && out.status.success()
     {
         return parse_formats_output(&String::from_utf8_lossy(&out.stdout), &clean);

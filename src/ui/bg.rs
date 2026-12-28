@@ -3,11 +3,11 @@
 use super::gfx::BgDraw;
 use super::theme::AppBackground;
 use crate::backdrop;
+use crate::background::{self, ImageJob};
 use crate::media::{self, Fit, Media};
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use windows_sys::Win32::UI::WindowsAndMessaging::WM_APP;
 
 /// Фоновая подготовка изображения окна закончилась.
 pub(super) const MSG_APP_BG: u32 = WM_APP + 12;
@@ -32,19 +32,13 @@ struct PrepKey {
     blur: u8,
 }
 
-struct JobResult {
-    key: PrepKey,
-    media: Option<Arc<Media>>,
-    frames: Result<Vec<BgFrame>, String>,
-}
-
 /// Состояние фонового изображения окна Такта и кэш декодированных кадров.
 #[derive(Default)]
 pub(super) struct AppBg {
     media: Option<(String, (u64, u64), Arc<Media>)>,
     wanted: Option<PrepKey>,
     ready: Option<PrepKey>,
-    job: Option<Arc<Mutex<Option<JobResult>>>>,
+    job: Option<ImageJob<PrepKey, Vec<BgFrame>>>,
     frames: Vec<BgFrame>,
     width: u32,
     height: u32,
@@ -105,6 +99,7 @@ impl AppBg {
         if !cfg.enabled || cfg.image.is_empty() {
             let had = !self.frames.is_empty() || self.error.is_some();
             self.frames.clear();
+            self.media = None;
             self.width = 0;
             self.height = 0;
             self.frame_index = 0;
@@ -133,61 +128,55 @@ impl AppBg {
             .as_ref()
             .filter(|(path, stamp, _)| *path == key.path && *stamp == key.stamp)
             .map(|(_, _, media)| Arc::clone(media));
-        let slot = Arc::new(Mutex::new(None));
-        let worker_slot = Arc::clone(&slot);
-        let notify_raw = notify as isize;
-        std::thread::spawn(move || {
-            let (media, frames) = match cached {
-                Some(media) => (Some(Arc::clone(&media)), Ok(media)),
-                None => match Media::load(Path::new(&key.path)) {
-                    Ok(media) => {
-                        let media = Arc::new(media);
-                        (Some(Arc::clone(&media)), Ok(media))
-                    }
-                    Err(error) => (None, Err(error)),
-                },
-            };
-            let frames = frames.map(|media| prepare_frames(&media, key.blur));
-            if let Ok(mut guard) = worker_slot.lock() {
-                *guard = Some(JobResult { key, media, frames });
-            }
-            if notify_raw != 0 {
-                unsafe { PostMessageW(notify_raw as HWND, MSG_APP_BG, 0, 0) };
-            }
-        });
-        self.job = Some(slot);
+        let blur = key.blur;
+        match ImageJob::start(
+            key.clone(),
+            key.path.clone(),
+            cached,
+            move |media| prepare_frames(media, blur),
+            background::notify(notify as usize, MSG_APP_BG, 0),
+        ) {
+            Ok(job) => self.job = Some(job),
+            Err(err) => self.error = Some(format!("Не удалось запустить подготовку фона. {err}")),
+        }
     }
 
-    /// Забирает готовые кадры из фонового потока. `true`, если состояние обновилось.
+    /// Применяем только последний выбор. При изменении размытия исходник
+    /// можно использовать повторно, но показывать промежуточные кадры нельзя.
     pub fn poll(&mut self, cfg: &AppBackground, notify: HWND) -> bool {
-        let result = self
-            .job
-            .as_ref()
-            .and_then(|slot| slot.lock().ok().and_then(|mut guard| guard.take()));
-        let Some(result) = result else {
+        let Some(job) = &self.job else { return false };
+        let Some(result) = job.poll() else {
             return false;
         };
+        let key = job.key.clone();
         self.job = None;
-        if let Some(media) = result.media {
-            self.width = media.width;
-            self.height = media.height;
-            self.media = Some((result.key.path.clone(), result.key.stamp, media));
+        if let Ok((media, _)) = &result
+            && self
+                .wanted
+                .as_ref()
+                .is_some_and(|w| w.path == key.path && w.stamp == key.stamp)
+        {
+            self.media = Some((key.path.clone(), key.stamp, Arc::clone(media)));
         }
-        self.ready = Some(result.key);
+        if self.wanted.as_ref() != Some(&key) {
+            self.sync(cfg, notify);
+            return true;
+        }
+        self.ready = Some(key);
         self.frame_index = 0;
         self.serial = self.serial.wrapping_add(1);
-        match result.frames {
-            Ok(frames) => {
+        match result {
+            Ok((media, frames)) => {
+                self.width = media.width;
+                self.height = media.height;
                 self.frames = frames;
                 self.error = None;
             }
             Err(error) => {
+                self.media = None;
                 self.frames.clear();
-                self.error = Some(error);
+                self.error = Some(error.to_string());
             }
-        }
-        if self.wanted != self.ready {
-            self.sync(cfg, notify);
         }
         true
     }
@@ -237,6 +226,36 @@ impl AppBg {
 mod tests {
     use super::*;
     use crate::media::Frame;
+
+    #[test]
+    fn disabling_background_discards_inflight_results_and_cached_media() {
+        let mut bg = AppBg::default();
+        let mut cfg = AppBackground {
+            enabled: true,
+            image: "missing-file-for-takt-bg-test.png".into(),
+            ..Default::default()
+        };
+        let cached = Arc::new(Media {
+            width: 1,
+            height: 1,
+            frames: vec![Frame {
+                rgba: vec![0; 4],
+                delay_ms: 0,
+            }],
+        });
+        bg.media = Some((cfg.image.clone(), (0, 0), cached));
+        bg.sync(&cfg, std::ptr::null_mut());
+        assert!(bg.status().preparing);
+        cfg.enabled = false;
+        bg.sync(&cfg, std::ptr::null_mut());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while bg.status().preparing && std::time::Instant::now() < deadline {
+            bg.poll(&cfg, std::ptr::null_mut());
+            std::thread::yield_now();
+        }
+        assert_eq!(bg.status(), BgStatus::default());
+        assert!(bg.media.is_none());
+    }
 
     #[test]
     fn rgba_to_premul_bgra_swaps_channels_and_premultiplies() {

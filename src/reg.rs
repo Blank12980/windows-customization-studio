@@ -194,6 +194,12 @@ impl Key {
         }))
     }
 
+    pub fn binary(&self, name: &str) -> io::Result<Option<Vec<u8>>> {
+        Ok(self
+            .query(name)?
+            .and_then(|(kind, data)| (kind == REG_BINARY).then_some(data)))
+    }
+
     pub fn set_string(&self, name: &str, value: &str) -> io::Result<()> {
         let data = wide(value);
         check(unsafe {
@@ -217,6 +223,19 @@ impl Key {
                 REG_DWORD,
                 (&value as *const u32).cast(),
                 4,
+            )
+        })
+    }
+
+    pub fn set_binary(&self, name: &str, value: &[u8]) -> io::Result<()> {
+        check(unsafe {
+            RegSetValueExW(
+                self.0,
+                wide(name).as_ptr(),
+                0,
+                REG_BINARY,
+                value.as_ptr(),
+                value.len() as u32,
             )
         })
     }
@@ -291,6 +310,18 @@ mod tests {
         set_dword(HKEY_CURRENT_USER, &base, "Число", 0xDEAD_BEEF).unwrap();
         let sub = format!(r"{base}\дочерний");
         set_dword(HKEY_CURRENT_USER, &sub, "X", 1).unwrap();
+        Key::create(HKEY_CURRENT_USER, &base)
+            .unwrap()
+            .set_binary("Байт", &[2, 0, 0, 3])
+            .unwrap();
+        assert_eq!(
+            Key::open_read(HKEY_CURRENT_USER, &base)
+                .unwrap()
+                .unwrap()
+                .binary("Байт")
+                .unwrap(),
+            Some(vec![2, 0, 0, 3])
+        );
 
         assert_eq!(
             get_string(HKEY_CURRENT_USER, &base, "").unwrap().as_deref(),
@@ -313,7 +344,7 @@ mod tests {
         assert_eq!(key.subkeys().unwrap(), vec!["дочерний".to_owned()]);
         let mut names = key.value_names().unwrap();
         names.sort();
-        assert_eq!(names, vec!["", "Имя", "Число"]);
+        assert_eq!(names, vec!["", "Байт", "Имя", "Число"]);
         assert!(key.has_value("Имя").unwrap());
         assert!(!key.has_value("нет").unwrap());
         drop(key);

@@ -5,7 +5,7 @@
 //! пишет и для этого не годится. Все координаты — в DIP: цель знает DPI окна.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use windows::Win32::Foundation::HWND as WinHwnd;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -248,7 +248,7 @@ pub(super) enum Item {
     Unclip,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq)]
 struct LayoutKey {
     text: String,
     font: Font,
@@ -256,6 +256,18 @@ struct LayoutKey {
     wrap: bool,
     trim: bool,
     width: u32,
+}
+
+fn layout_hash(text: &str, font: Font, align: Align, wrap: bool, trim: bool, width: u32) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    font.hash(&mut h);
+    align.hash(&mut h);
+    wrap.hash(&mut h);
+    trim.hash(&mut h);
+    width.hash(&mut h);
+    h.finish()
 }
 
 /// Размеры текста.
@@ -283,6 +295,9 @@ struct BgCache {
     bitmaps: Vec<Option<ID2D1Bitmap>>,
 }
 
+type LayoutBucket = Vec<(LayoutKey, IDWriteTextLayout, Metrics)>;
+const MAX_LAYOUTS: usize = 3000;
+
 pub(super) struct Gfx {
     d2d: ID2D1Factory,
     dw: IDWriteFactory,
@@ -291,7 +306,8 @@ pub(super) struct Gfx {
     bg_cache: Option<BgCache>,
     size: (u32, u32),
     formats: RefCell<HashMap<(Font, Align, bool, bool), IDWriteTextFormat>>,
-    layouts: RefCell<HashMap<LayoutKey, (IDWriteTextLayout, Metrics)>>,
+    layouts: RefCell<HashMap<u64, LayoutBucket>>,
+    layout_order: RefCell<VecDeque<u64>>,
     text_family: HSTRING,
     display_family: HSTRING,
     icon_family: HSTRING,
@@ -331,6 +347,7 @@ impl Gfx {
                 size: (0, 0),
                 formats: RefCell::new(HashMap::new()),
                 layouts: RefCell::new(HashMap::new()),
+                layout_order: RefCell::default(),
                 text_family: pick("Segoe UI Variable Text", "Segoe UI"),
                 display_family: pick("Segoe UI Variable Display", "Segoe UI"),
                 icon_family,
@@ -403,16 +420,19 @@ impl Gfx {
         trim: bool,
         width: f32,
     ) -> Option<(IDWriteTextLayout, Metrics)> {
-        let key = LayoutKey {
-            text: text.to_owned(),
-            font,
-            align,
-            wrap,
-            trim,
-            width: (width.max(0.0) * 4.0) as u32,
-        };
-        if let Some(found) = self.layouts.borrow().get(&key) {
-            return Some(found.clone());
+        let width_q = (width.max(0.0) * 4.0) as u32;
+        let hash = layout_hash(text, font, align, wrap, trim, width_q);
+        if let Some(bucket) = self.layouts.borrow().get(&hash)
+            && let Some((_, layout, metrics)) = bucket.iter().find(|(k, _, _)| {
+                k.width == width_q
+                    && k.font == font
+                    && k.align == align
+                    && k.wrap == wrap
+                    && k.trim == trim
+                    && k.text == text
+            })
+        {
+            return Some((layout.clone(), *metrics));
         }
         let format = self.format(font, align, wrap, trim)?;
         let utf16: Vec<u16> = text.encode_utf16().collect();
@@ -428,11 +448,33 @@ impl Gfx {
             h: m.height,
             lines: m.lineCount,
         };
+        // При изменении ширины окна вытесняем по одной старой раскладке.
+        // Массовое освобождение тысяч COM-объектов задерживало один кадр.
         let mut cache = self.layouts.borrow_mut();
-        if cache.len() > 3000 {
-            cache.clear();
+        let mut order = self.layout_order.borrow_mut();
+        if order.len() >= MAX_LAYOUTS
+            && let Some(oldest) = order.pop_front()
+            && let Some(bucket) = cache.get_mut(&oldest)
+        {
+            if bucket.len() == 1 {
+                cache.remove(&oldest);
+            } else {
+                bucket.remove(0);
+            }
         }
-        cache.insert(key, (layout.clone(), metrics));
+        let key = LayoutKey {
+            text: text.to_owned(),
+            font,
+            align,
+            wrap,
+            trim,
+            width: width_q,
+        };
+        cache
+            .entry(hash)
+            .or_default()
+            .push((key, layout.clone(), metrics));
+        order.push_back(hash);
         Some((layout, metrics))
     }
 
@@ -534,17 +576,22 @@ impl Gfx {
             };
             match unsafe { self.d2d.CreateHwndRenderTarget(&props, &hwnd_props) } {
                 Ok(target) => {
-                    self.brush =
-                        unsafe { target.CreateSolidColorBrush(&Color::WHITE.d2d(), None) }.ok();
+                    let Ok(brush) =
+                        (unsafe { target.CreateSolidColorBrush(&Color::WHITE.d2d(), None) })
+                    else {
+                        return false;
+                    };
+                    self.brush = Some(brush);
                     self.target = Some(target);
                     self.bg_cache = None;
                     self.size = size;
                 }
-                Err(_) => return true,
+                Err(_) => return false,
             }
         }
         let (Some(target), Some(brush)) = (self.target.clone(), self.brush.clone()) else {
-            return true;
+            self.discard_device();
+            return false;
         };
         let bitmap = match bg.as_ref() {
             Some(bg) => self.ensure_bg_bitmap(&target, bg),
@@ -557,10 +604,16 @@ impl Gfx {
         let full = Rect::new(0.0, 0.0, size.0 as f32 * scale, size.1 as f32 * scale);
         unsafe {
             if self.size != size {
-                let _ = target.Resize(&D2D_SIZE_U {
-                    width: size.0,
-                    height: size.1,
-                });
+                if target
+                    .Resize(&D2D_SIZE_U {
+                        width: size.0,
+                        height: size.1,
+                    })
+                    .is_err()
+                {
+                    self.discard_device();
+                    return false;
+                }
                 self.size = size;
             }
             target.SetDpi(dpi as f32, dpi as f32);
@@ -612,22 +665,27 @@ impl Gfx {
                 brush.SetColor(&dim_color.d2d());
                 target.FillRectangle(&full.d2d(), &brush);
             }
-            let mut clips = 0;
+            let mut clip_stack = vec![full];
             for item in items {
-                self.draw(&target, &brush, item, &mut clips);
+                self.draw(&target, &brush, item, &mut clip_stack);
             }
-            while clips > 0 {
+            while clip_stack.len() > 1 {
                 target.PopAxisAlignedClip();
-                clips -= 1;
+                clip_stack.pop();
             }
             if target.EndDraw(None, None).is_err() {
-                self.target = None;
-                self.brush = None;
-                self.bg_cache = None;
+                self.discard_device();
                 return false;
             }
         }
         true
+    }
+
+    fn discard_device(&mut self) {
+        self.bg_cache = None;
+        self.brush = None;
+        self.target = None;
+        self.size = (0, 0);
     }
 
     fn ensure_bg_bitmap(
@@ -636,6 +694,10 @@ impl Gfx {
         bg: &BgDraw<'_>,
     ) -> Option<ID2D1Bitmap> {
         if bg.width == 0 || bg.height == 0 || bg.frame_count == 0 {
+            return None;
+        }
+        let pitch = bg.width.checked_mul(4)?;
+        if (pitch as usize).checked_mul(bg.height as usize)? != bg.bgra.len() {
             return None;
         }
         let reset = self
@@ -668,7 +730,7 @@ impl Gfx {
                     height: bg.height,
                 },
                 Some(bg.bgra.as_ptr().cast()),
-                bg.width * 4,
+                pitch,
                 &props,
             )
         }
@@ -682,13 +744,17 @@ impl Gfx {
         target: &ID2D1HwndRenderTarget,
         brush: &ID2D1SolidColorBrush,
         item: &Item,
-        clips: &mut u32,
+        clip_stack: &mut Vec<Rect>,
     ) {
+        let active_clip = clip_stack
+            .last()
+            .copied()
+            .unwrap_or(Rect::new(0.0, 0.0, 1e6, 1e6));
         let paint = |color: Color| unsafe { brush.SetColor(&color.d2d()) };
         unsafe {
             match item {
                 Item::Fill { r, radius, color } => {
-                    if color.a <= 0.0 || r.is_empty() {
+                    if color.a <= 0.0 || r.is_empty() || active_clip.intersect(*r).is_empty() {
                         return;
                     }
                     paint(*color);
@@ -711,7 +777,7 @@ impl Gfx {
                     color,
                     width,
                 } => {
-                    if color.a <= 0.0 || r.is_empty() {
+                    if color.a <= 0.0 || r.is_empty() || active_clip.intersect(*r).is_empty() {
                         return;
                     }
                     paint(*color);
@@ -728,6 +794,10 @@ impl Gfx {
                     );
                 }
                 Item::Ellipse { c, rx, ry, color } => {
+                    let bounds = Rect::new(c.0 - rx, c.1 - ry, rx * 2.0, ry * 2.0);
+                    if color.a <= 0.0 || active_clip.intersect(bounds).is_empty() {
+                        return;
+                    }
                     paint(*color);
                     target.FillEllipse(
                         &D2D1_ELLIPSE {
@@ -746,7 +816,11 @@ impl Gfx {
                     align,
                     wrap,
                 } => {
-                    if text.is_empty() || color.a <= 0.0 || r.w <= 0.0 {
+                    if text.is_empty()
+                        || color.a <= 0.0
+                        || r.w <= 0.0
+                        || active_clip.intersect(*r).is_empty()
+                    {
                         return;
                     }
                     let Some((layout, m)) = self.layout(text, *font, *align, *wrap, true, r.w)
@@ -818,12 +892,12 @@ impl Gfx {
                 }
                 Item::Clip(r) => {
                     target.PushAxisAlignedClip(&r.d2d(), D2D1_ANTIALIAS_MODE_ALIASED);
-                    *clips += 1;
+                    clip_stack.push(active_clip.intersect(*r));
                 }
                 Item::Unclip => {
-                    if *clips > 0 {
+                    if clip_stack.len() > 1 {
                         target.PopAxisAlignedClip();
-                        *clips -= 1;
+                        clip_stack.pop();
                     }
                 }
             }

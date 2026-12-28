@@ -1,3 +1,4 @@
+use crate::probe::ProbeCommand;
 use crate::profiles;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -327,19 +328,23 @@ fn read_hklm_dword(subkey: &str, name: &str) -> Option<u32> {
 }
 
 /// Reads local Windows TCP, offload, SMB Multichannel, and Delivery Optimization parameters.
-pub(crate) fn read_tcp_diagnostics() -> TcpDiagnostics {
+pub(crate) fn read_tcp_diagnostics() -> io::Result<TcpDiagnostics> {
     let mut autotuning = "неизвестно".to_owned();
     let mut ecn = "неизвестно".to_owned();
     let mut rsc = "неизвестно".to_owned();
 
-    if let Ok(out) = Command::new("netsh")
+    let out = Command::new("netsh")
         .args(["interface", "tcp", "show", "global"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        && out.status.success()
+        .probe_output(8)?;
+    if !out.status.success() {
+        return Err(io::Error::other(
+            "Не удалось прочитать настройки TCP через netsh.",
+        ));
+    }
     {
         let text = String::from_utf8_lossy(&out.stdout);
         for line in text.lines() {
@@ -374,14 +379,14 @@ pub(crate) fn read_tcp_diagnostics() -> TcpDiagnostics {
         None => "по умолчанию (обновления Windows)".into(),
     };
 
-    TcpDiagnostics {
+    Ok(TcpDiagnostics {
         autotuning,
         ecn,
         rsc,
         smb_multichannel,
         delivery_opt,
         mptcp_note: "MPTCP и bonding одного потока требуют поддержки на обоих концах / шлюзе (отдельный этап).",
-    }
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -2,6 +2,7 @@
 
 mod ai;
 mod backdrop;
+mod background;
 mod catalogue;
 mod cred;
 mod diag;
@@ -15,19 +16,26 @@ mod killswitch;
 mod media;
 mod menu;
 mod network;
+mod optimizer;
+mod probe;
 mod profiles;
 mod proxy;
 mod reg;
 mod shell;
+mod shell_hook;
 mod system;
 mod taskbar_shape;
 mod transfer;
 mod ui;
 mod uia;
 mod wgc;
+mod win_styler;
 
 fn main() {
     if let Some(code) = glass::guard_mode() {
+        std::process::exit(code);
+    }
+    if let Some(code) = optimizer::helper_mode() {
         std::process::exit(code);
     }
     if let Some(code) = dns::helper_mode() {
@@ -47,7 +55,7 @@ fn main() {
     }
     if let Err(error) = ui::run() {
         let title = system::wide("Такт");
-        let message = system::wide(format!("Не удалось запустить приложение.\n{error}"));
+        let message = system::wide(format!("Ошибка приложения.\n{error}"));
         unsafe {
             windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
                 std::ptr::null_mut(),

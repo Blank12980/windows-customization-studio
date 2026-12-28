@@ -137,7 +137,11 @@ impl App {
         if self.tools.adapters.is_empty() {
             ui.status(
                 icon::INFO,
-                "Сведения об активных адаптерах отсутствуют.",
+                if self.tools.adapter_job.is_some() {
+                    "Читаем список сетевых адаптеров…"
+                } else {
+                    "Сведения об активных адаптерах отсутствуют."
+                },
                 t.text2,
             );
             return;
@@ -307,7 +311,7 @@ impl App {
         }
         ui.group("TCP и SMB");
         let tcp = self.tools.tcp_diag.as_ref().map_or_else(
-            || "Диагностика TCP загружается.".into(),
+            || "Параметры TCP пока недоступны".into(),
             |d| {
                 format!(
                     "AutoTuning {} · ECN {} · RSC {} · SMB {} · оптимизация доставки {} · {}",
@@ -315,6 +319,11 @@ impl App {
                 )
             },
         );
+        if let Some(error) = &self.tools.tcp_error {
+            ui.status(icon::WARNING, error, t.text2);
+        } else if self.tools.tcp_job.is_some() {
+            ui.status(icon::INFO, "Проверяем параметры TCP…", t.text2);
+        }
         ui.setting(
             Setting::new(
                 "TCP ECN",
@@ -324,7 +333,7 @@ impl App {
                         "Переключить".into(),
                         Target::Act(Action::TcpEcnToggle),
                         Btn::Standard,
-                        true,
+                        self.enabled(Action::TcpEcnToggle),
                     ),
                     (
                         "Откатить".into(),
@@ -462,13 +471,17 @@ impl App {
             }
         }
         ui.group("Правила Такта");
-        if self.tools.takt_dns_rules.is_empty() {
+        self.dns_status(ui);
+        if self.tools.takt_dns_rules.is_empty()
+            && self.tools.ledger_dns.is_none()
+            && self.tools.dns_error.is_none()
+        {
             ui.status(
                 icon::INFO,
                 "Сохранённых правил нет. Список обновляется после проверки домена.",
                 t.text2,
             );
-        } else {
+        } else if !self.tools.takt_dns_rules.is_empty() {
             let start = ui.card_begin();
             for (i, (domain, ip)) in self.tools.takt_dns_rules.iter().enumerate() {
                 let s = Setting::new(
@@ -627,7 +640,7 @@ impl App {
             )
             .icon(icon::GLOBE),
         );
-        let has_auth = crate::proxy::has_local_auth();
+        let has_auth = self.tools.proxy_has_auth;
         ui.setting(
             Setting::new(
                 "Учётные данные прокси",

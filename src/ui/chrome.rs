@@ -93,8 +93,14 @@ pub(super) fn info(page: Page) -> PageInfo {
         ),
         Startup => p(
             "Автозагрузка",
-            "Записи Run в реестре. Включить или выключить запуск можно в параметрах Windows.",
+            "Записи Run в реестре. Элементы пользователя (HKCU) можно включать и выключать прямо здесь.",
             icon::POWER,
+            Some(SecSystem),
+        ),
+        Optimizer => p(
+            "Оптимизация ПО",
+            "Очистка рабочего набора RAM, EcoQoS для процессов, таймер 1 мс и обратимые твики отзывчивости Windows.",
+            icon::TUNE,
             Some(SecSystem),
         ),
         ExplorerFx => p(
@@ -132,6 +138,12 @@ pub(super) fn info(page: Page) -> PageInfo {
             "Название, команда, значок и область, где пункт показывается. Команда запускается без прав администратора.",
             icon::EDIT,
             Some(ContextMenu),
+        ),
+        WindowStyle => p(
+            "Окна и DWM",
+            "Глобальная кастомизация окон программ: Mica, акрил, тёмный заголовок, скругление, рамки и закрепление поверх всех.",
+            icon::DISPLAY,
+            Some(SecShell),
         ),
         InputStyle => p(
             "Курсор и шрифты",
@@ -201,9 +213,9 @@ pub(super) fn section(page: Page) -> Page {
     use Page::*;
     match page {
         Overview => Overview,
-        SecSystem | Tuning | Storage | Startup => SecSystem,
+        SecSystem | Tuning | Storage | Startup | Optimizer => SecSystem,
         SecShell | ExplorerFx | TaskbarFx | TaskbarOptions | TrayIcons | ContextMenu
-        | MenuEditor | InputStyle | Appearance => SecShell,
+        | MenuEditor | WindowStyle | InputStyle | Appearance => SecShell,
         SecNet | Network | NetDiag | Dns | Proxy | KillSwitch => SecNet,
         SecAi | Ai | Strategy => SecAi,
         Catalogue => Catalogue,
@@ -227,12 +239,31 @@ const INDEX: &[(&str, Page)] = &[
     ("Записи автозагрузки", Page::Startup),
     ("Прозрачные окна Проводника", Page::ExplorerFx),
     ("Свой фон окон Проводника", Page::ExplorerFx),
+    (
+        "Исправление вкладок и полос Проводника (takt_tap.dll)",
+        Page::ExplorerFx,
+    ),
+    ("Скроллбар и заголовки колонок Проводника", Page::ExplorerFx),
     ("Заголовок окна Проводника", Page::ExplorerFx),
     ("Компактный вид Проводника", Page::ExplorerFx),
     ("Свой фон панели задач", Page::TaskbarFx),
-    ("Форма панели: скругление и зазор", Page::TaskbarFx),
+    ("Форма панели: скругление, контур и зазор", Page::TaskbarFx),
+    ("Динамическая панель при развёрнутом окне", Page::TaskbarFx),
+    ("XAML-стилизация панели задач и индикаторы", Page::TaskbarFx),
+    (
+        "Громкость колёсиком мыши над панелью задач",
+        Page::TaskbarFx,
+    ),
     ("Док по значкам", Page::TaskbarFx),
     ("Прозрачность панели целиком", Page::TaskbarFx),
+    ("Окна и DWM: Mica, акрил, рамки и углы", Page::WindowStyle),
+    ("Поверх всех окон (Ctrl+Alt+T)", Page::WindowStyle),
+    ("Оптимизация ПО: RAM, EcoQoS, таймер 1 мс", Page::Optimizer),
+    (
+        "Отзывчивость Windows, MMCSS и игровой пресет",
+        Page::Optimizer,
+    ),
+    ("Размер панели и расширения файлов", Page::TaskbarOptions),
     ("Выравнивание значков", Page::TaskbarOptions),
     ("Поиск на панели", Page::TaskbarOptions),
     ("Объединение кнопок", Page::TaskbarOptions),
@@ -659,6 +690,7 @@ impl App {
         match self.ui.drag {
             Some(Drag::Slider {
                 row,
+                ref mut last_value,
                 x0,
                 x1,
                 min,
@@ -666,8 +698,10 @@ impl App {
             }) => {
                 let ratio = ((x - x0) / (x1 - x0).max(1.0)).clamp(0.0, 1.0);
                 let value = min + (ratio * (max - min) as f32).round() as i32;
+                if last_value.replace(value) == Some(value) {
+                    return;
+                }
                 self.row_event(row, Event::Set(value));
-                self.invalidate();
                 return;
             }
             Some(Drag::Thumb {
@@ -709,8 +743,7 @@ impl App {
         self.ui.focus_visible = false;
         let Some(hit) = self.scene.hit(x, y) else {
             if self.ui.focus.is_some() {
-                self.ui.focus = None;
-                self.invalidate();
+                self.set_focus(None);
             }
             if self.ui.nav_open {
                 self.ui.nav_open = false;
@@ -724,9 +757,10 @@ impl App {
         match hit.kind {
             HitKind::Slider { x0, x1, min, max } => {
                 if let Target::Slide(row) = hit.target {
-                    self.ui.focus = Some(hit.target);
+                    self.set_focus(Some(hit.target));
                     self.ui.drag = Some(Drag::Slider {
                         row,
+                        last_value: None,
                         x0,
                         x1,
                         min,
@@ -765,12 +799,14 @@ impl App {
     }
 
     pub(super) fn mouse_up(&mut self, x: f32, y: f32) {
+        if matches!(self.ui.drag, Some(Drag::Slider { .. })) {
+            self.mouse_move(x, y);
+        }
         let drag = self.ui.drag.take();
         let pressed = self.ui.press.take();
         unsafe { ReleaseCapture() };
         if let Some(Drag::Slider { row, .. }) = drag {
             self.row_event(row, Event::Commit);
-            self.invalidate();
             return;
         }
         if drag.is_some() {
@@ -784,6 +820,14 @@ impl App {
             self.activate(target);
         }
         self.ui.hover = self.scene.hit(x, y).map(|hit| hit.target);
+        self.invalidate();
+    }
+
+    pub(super) fn lost_capture(&mut self) {
+        self.ui.press = None;
+        if let Some(Drag::Slider { row, .. }) = self.ui.drag.take() {
+            self.row_event(row, Event::Commit);
+        }
         self.invalidate();
     }
 
@@ -1200,6 +1244,16 @@ impl App {
 
     /// Нажатие на элемент сцены.
     pub(super) fn activate(&mut self, target: Target) {
+        if matches!(
+            target,
+            Target::Undo(_) | Target::UndoAll | Target::LedgerPage(_)
+        ) && (self.page != Page::Overview || self.scene.ledger != self.ledger())
+        {
+            // До следующего WM_PAINT индекс может указывать на другую операцию.
+            self.feedback = Some((true, "Журнал обновился. Выберите изменение ещё раз.".into()));
+            self.invalidate();
+            return;
+        }
         match target {
             Target::Nav(page) => {
                 self.ui.nav_open = false;

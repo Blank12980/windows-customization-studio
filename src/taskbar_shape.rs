@@ -10,10 +10,11 @@ use crate::uia::Item;
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
-    CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, RGN_OR, SetWindowRgn,
+    CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, RDW_FRAME, RDW_INVALIDATE, RGN_OR,
+    RedrawWindow, SetWindowRgn,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetWindowRect, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+    GetWindowRect, IsHungAppWindow, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +58,36 @@ pub(crate) struct Shape {
     pub dock_padding: u8,
     /// Отдельный остров для трея и часов в режиме «Док».
     pub tray_island: bool,
+    /// Автоматически возвращать полную ширину при разворачивании окна на весь экран.
+    #[serde(default)]
+    pub dynamic_maximized: bool,
+    /// Тонкая рамка (контур) вокруг островов панели задач.
+    #[serde(default)]
+    pub border_enabled: bool,
+    /// Цвет рамки (0xRRGGBB).
+    #[serde(default = "default_border_color")]
+    pub border_color: u32,
+    /// Прозрачность рамки (10..=100 %).
+    #[serde(default = "default_border_opacity")]
+    pub border_opacity: u8,
+    /// Толщина рамки (1..=3 DIP).
+    #[serde(default = "default_border_width")]
+    pub border_width: u8,
+    /// Скрывать верхнюю системную линию 1 px на панели задач.
+    #[serde(default)]
+    pub strip_top_line: bool,
+}
+
+fn default_border_color() -> u32 {
+    0xFFFFFF
+}
+
+fn default_border_opacity() -> u8 {
+    30
+}
+
+fn default_border_width() -> u8 {
+    1
 }
 
 impl Default for Shape {
@@ -72,6 +103,12 @@ impl Default for Shape {
             side_shift: 0,
             dock_padding: 10,
             tray_island: true,
+            dynamic_maximized: false,
+            border_enabled: false,
+            border_color: default_border_color(),
+            border_opacity: default_border_opacity(),
+            border_width: default_border_width(),
+            strip_top_line: false,
         }
     }
 }
@@ -92,6 +129,27 @@ impl Shape {
         self.side_margin = self.side_margin.min(Self::MAX_MARGIN);
         self.edge_gap = self.edge_gap.min(Self::MAX_GAP);
         self.dock_padding = self.dock_padding.min(Self::MAX_PADDING);
+        self.border_color &= 0x00FF_FFFF;
+        self.border_opacity = self.border_opacity.clamp(10, 100);
+        self.border_width = self.border_width.clamp(1, 3);
+    }
+
+    /// Возвращает эффективную форму с учётом развёрнутых окон.
+    pub fn effective_for_maximized(&self, any_maximized: bool) -> Self {
+        if self.enabled && self.dynamic_maximized && any_maximized {
+            let mut full = self.clone();
+            full.mode = Mode::Full;
+            full.side_margin = 0;
+            full.edge_gap = 0;
+            full.inset_top = 0;
+            full.inset_bottom = 0;
+            full.side_shift = 0;
+            full.radius = 0;
+            full.border_enabled = false;
+            full
+        } else {
+            self.clone()
+        }
     }
 
     /// Включена, но ничего не меняет: окно остаётся как есть.
@@ -301,6 +359,9 @@ fn window_rect(hwnd: HWND) -> Option<Rect> {
 }
 
 fn move_window(hwnd: HWND, rect: Rect) {
+    if unsafe { IsHungAppWindow(hwnd) } != 0 {
+        return;
+    }
     unsafe {
         SetWindowPos(
             hwnd,
@@ -309,7 +370,7 @@ fn move_window(hwnd: HWND, rect: Rect) {
             rect.top,
             rect.width(),
             rect.height(),
-            SWP_NOACTIVATE | SWP_NOZORDER,
+            SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS,
         );
     }
 }
@@ -348,6 +409,9 @@ pub(crate) fn apply(
     original: Rect,
     previous: Option<&Applied>,
 ) -> Option<Applied> {
+    if unsafe { IsHungAppWindow(hwnd) } != 0 {
+        return None;
+    }
     if window_rect(hwnd)? != plan.window {
         move_window(hwnd, plan.window);
     }
@@ -355,10 +419,18 @@ pub(crate) fn apply(
     let unchanged = previous.is_some_and(|applied| applied.plan == *plan);
     if !unchanged {
         let region = build_region(plan);
-        if unsafe { SetWindowRgn(hwnd, region, 1) } == 0 {
+        if unsafe { SetWindowRgn(hwnd, region, 0) } == 0 {
             unsafe { DeleteObject(region) };
             return None;
         }
+        unsafe {
+            RedrawWindow(
+                hwnd,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                RDW_INVALIDATE | RDW_FRAME,
+            )
+        };
         // После успеха область принадлежит системе: удалять её нельзя.
     }
     Some(Applied {
@@ -369,7 +441,18 @@ pub(crate) fn apply(
 
 /// Возвращает панель к исходной форме и размеру.
 pub(crate) fn reset(hwnd: HWND, original: Rect) {
-    unsafe { SetWindowRgn(hwnd, std::ptr::null_mut(), 1) };
+    if unsafe { IsHungAppWindow(hwnd) } != 0 {
+        return;
+    }
+    unsafe {
+        SetWindowRgn(hwnd, std::ptr::null_mut(), 0);
+        RedrawWindow(
+            hwnd,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            RDW_INVALIDATE | RDW_FRAME,
+        );
+    }
     if window_rect(hwnd).is_some_and(|current| current != original) {
         move_window(hwnd, original);
     }
@@ -401,6 +484,7 @@ mod tests {
             side_shift: 0,
             dock_padding: 10,
             tray_island: true,
+            ..Shape::default()
         }
     }
 

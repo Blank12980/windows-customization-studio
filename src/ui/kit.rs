@@ -154,6 +154,7 @@ pub(super) struct Hit {
 #[derive(Default)]
 pub(super) struct Scene {
     pub items: Vec<Item>,
+    pub ledger: Vec<super::ledger::Entry>,
     pub hits: Vec<Hit>,
     /// Порядок обхода клавишей Tab и полные (не обрезанные) границы.
     pub focus: Vec<(Target, Rect)>,
@@ -438,10 +439,12 @@ impl Anim {
             );
             return to;
         };
-        let current = Self::at(track, now);
+        if track.from == to && track.to == to {
+            return to;
+        }
         if !enabled || (track.to - to).abs() > f32::EPSILON {
             *track = Track {
-                from: if enabled { current } else { to },
+                from: if enabled { Self::at(track, now) } else { to },
                 to,
                 start: now,
                 ms,
@@ -450,8 +453,11 @@ impl Anim {
         let value = Self::at(track, now);
         if (value - track.to).abs() > 0.001 {
             self.live.set(true);
+            value
+        } else {
+            track.from = track.to;
+            track.to
         }
-        value
     }
 
     fn at(track: &Track, now: Instant) -> f32 {
@@ -476,6 +482,7 @@ impl Anim {
 pub(super) enum Drag {
     Slider {
         row: u32,
+        last_value: Option<i32>,
         x0: f32,
         x1: f32,
         min: i32,
@@ -627,11 +634,21 @@ impl<'a> Ui<'a> {
 
     // ---- примитивы ----------------------------------------------------------
 
+    fn visible(&self, r: Rect) -> bool {
+        !r.intersect(self.clip).is_empty()
+    }
+
     pub fn fill(&mut self, r: Rect, radius: f32, color: Color) {
+        if color.a <= 0.0 || !self.visible(r) {
+            return;
+        }
         self.scene.items.push(Item::Fill { r, radius, color });
     }
 
     pub fn stroke(&mut self, r: Rect, radius: f32, color: Color, width: f32) {
+        if color.a <= 0.0 || !self.visible(r) {
+            return;
+        }
         self.scene.items.push(Item::Stroke {
             r,
             radius,
@@ -645,6 +662,9 @@ impl<'a> Ui<'a> {
     }
 
     pub fn text(&mut self, r: Rect, text: &str, font: Font, color: Color, align: Align) {
+        if text.is_empty() || color.a <= 0.0 || !self.visible(r) {
+            return;
+        }
         self.scene.items.push(Item::Text {
             r,
             text: text.to_owned(),
@@ -662,6 +682,9 @@ impl<'a> Ui<'a> {
         }
         let m = self.g.measure(text, font, true, w);
         let h = (m.lines.max(1) as f32 * font.line()).max(m.h);
+        if !self.visible(Rect::new(x, y, w, h)) {
+            return h;
+        }
         self.scene.items.push(Item::Text {
             r: Rect::new(x, y, w, h),
             text: text.to_owned(),
@@ -682,6 +705,9 @@ impl<'a> Ui<'a> {
     }
 
     pub fn glyph(&mut self, r: Rect, glyph: char, size: u16, color: Color) {
+        if !self.visible(r) {
+            return;
+        }
         self.text(
             r,
             &glyph.to_string(),
@@ -1313,6 +1339,9 @@ impl<'a> Ui<'a> {
 
     /// Индикатор выполнения: `Some(доля)` или бегущий отрезок.
     pub fn progress(&mut self, x: f32, y: f32, w: f32, value: Option<f32>) {
+        if !self.visible(Rect::new(x, y, w, 3.0)) {
+            return;
+        }
         let t = self.t;
         self.fill(Rect::new(x, y + 1.0, w, 1.0), 0.0, t.strong.fade(0.6));
         match value {
@@ -1370,6 +1399,9 @@ impl<'a> Ui<'a> {
 
     pub fn card_end(&mut self, start: (usize, f32), fill: Color) {
         let r = Rect::new(self.x, start.1, self.w, self.y - start.1);
+        if !self.visible(r) {
+            return;
+        }
         let stroke = self.t.card_stroke;
         self.scene.items.insert(
             start.0,

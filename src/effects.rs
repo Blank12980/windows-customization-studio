@@ -10,7 +10,7 @@
 //! менял, и возвращает их в исходное состояние при отключении и выходе.
 
 use crate::media::IRect;
-use crate::{backdrop, glass, profiles, reg, taskbar_shape as shape, uia};
+use crate::{backdrop, glass, profiles, reg, shell_hook, taskbar_shape as shape, uia};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -23,7 +23,8 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, SetWindowRgn,
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
+    RDW_FRAME, RDW_INVALIDATE, RedrawWindow, SetWindowRgn,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Registry::HKEY_CURRENT_USER;
@@ -88,6 +89,196 @@ impl Targets {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ExplorerCommandBar {
+    #[default]
+    Glass,
+    System,
+    Hidden,
+}
+
+impl ExplorerCommandBar {
+    pub const ALL: [Self; 3] = [Self::Glass, Self::System, Self::Hidden];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Glass => "Стеклянная",
+            Self::System => "Как в Windows",
+            Self::Hidden => "Скрыть",
+        }
+    }
+
+    pub fn code(self) -> u8 {
+        match self {
+            Self::System => 0,
+            Self::Glass => 1,
+            Self::Hidden => 2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ExplorerHeaderStyle {
+    #[default]
+    Glass,
+    Transparent,
+    System,
+}
+
+impl ExplorerHeaderStyle {
+    pub const ALL: [Self; 3] = [Self::Glass, Self::Transparent, Self::System];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Glass => "Стекло",
+            Self::Transparent => "Прозрачный",
+            Self::System => "Как в Windows",
+        }
+    }
+
+    pub fn code(self) -> u8 {
+        match self {
+            Self::System => 0,
+            Self::Glass => 1,
+            Self::Transparent => 2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ExplorerScrollbarStyle {
+    #[default]
+    Thin,
+    Hidden,
+    System,
+}
+
+impl ExplorerScrollbarStyle {
+    pub const ALL: [Self; 3] = [Self::Thin, Self::Hidden, Self::System];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Thin => "Тонкая Fluent",
+            Self::Hidden => "Скрыть",
+            Self::System => "Как в Windows",
+        }
+    }
+
+    pub fn code(self) -> u8 {
+        match self {
+            Self::System => 0,
+            Self::Thin => 1,
+            Self::Hidden => 2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ExplorerSelectionStyle {
+    #[default]
+    FluentPill,
+    Glass,
+    System,
+}
+
+impl ExplorerSelectionStyle {
+    pub const ALL: [Self; 3] = [Self::FluentPill, Self::Glass, Self::System];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FluentPill => "Пилюля Fluent",
+            Self::Glass => "Мягкое стекло",
+            Self::System => "Как в Windows",
+        }
+    }
+
+    pub fn code(self) -> u8 {
+        match self {
+            Self::System => 0,
+            Self::FluentPill => 1,
+            Self::Glass => 2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TaskbarIndicator {
+    #[default]
+    System,
+    WidePill,
+    CompactDot,
+    Hidden,
+}
+
+impl TaskbarIndicator {
+    pub const ALL: [Self; 4] = [Self::System, Self::WidePill, Self::CompactDot, Self::Hidden];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "Как в Windows",
+            Self::WidePill => "Длинная капсула",
+            Self::CompactDot => "Точка",
+            Self::Hidden => "Скрыть",
+        }
+    }
+
+    pub fn code(self) -> u8 {
+        match self {
+            Self::System => 0,
+            Self::WidePill => 1,
+            Self::CompactDot => 2,
+            Self::Hidden => 3,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_chrome_alpha() -> u8 {
+    26
+}
+
+fn default_selected_tab_alpha() -> u8 {
+    54
+}
+
+fn default_max_see_through() -> u8 {
+    15
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct ExplorerPaint {
+    pub color: u32,
+    pub opacity: u8,
+}
+
+impl Default for ExplorerPaint {
+    fn default() -> Self {
+        Self {
+            color: 0x60cdff,
+            opacity: 20,
+        }
+    }
+}
+
+impl ExplorerPaint {
+    pub fn alpha(&self) -> u8 {
+        ((u32::from(self.opacity.min(100)) * 255 + 50) / 100) as u8
+    }
+
+    fn argb(&self) -> u32 {
+        u32::from(self.alpha()) << 24 | (self.color & 0xff_ffff)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct ExplorerFx {
@@ -99,6 +290,25 @@ pub(crate) struct ExplorerFx {
     pub skip_maximized: bool,
     /// Подложка под прозрачным фоном окна: цвет, изображение или GIF.
     pub background: backdrop::Settings,
+    /// Внутрипроцессное исправление вкладок, Command Bar, колонок и скроллбаров (`takt_tap.dll`).
+    #[serde(default)]
+    pub dll_enhance: bool,
+    #[serde(default)]
+    pub command_bar: ExplorerCommandBar,
+    #[serde(default)]
+    pub header_style: ExplorerHeaderStyle,
+    #[serde(default)]
+    pub scrollbar_style: ExplorerScrollbarStyle,
+    #[serde(default)]
+    pub selection_style: ExplorerSelectionStyle,
+    #[serde(default = "default_chrome_alpha")]
+    pub chrome_alpha: u8,
+    #[serde(default = "default_selected_tab_alpha")]
+    pub selected_tab_alpha: u8,
+    pub hover: ExplorerPaint,
+    pub selection: ExplorerPaint,
+    pub commands: ExplorerPaint,
+    pub columns: ExplorerPaint,
 }
 
 impl Default for ExplorerFx {
@@ -109,6 +319,29 @@ impl Default for ExplorerFx {
             inactive: 75,
             skip_maximized: false,
             background: backdrop::Settings::default(),
+            dll_enhance: false,
+            command_bar: ExplorerCommandBar::default(),
+            header_style: ExplorerHeaderStyle::default(),
+            scrollbar_style: ExplorerScrollbarStyle::default(),
+            selection_style: ExplorerSelectionStyle::default(),
+            chrome_alpha: default_chrome_alpha(),
+            selected_tab_alpha: default_selected_tab_alpha(),
+            hover: ExplorerPaint {
+                color: 0x8ad9ff,
+                opacity: 15,
+            },
+            selection: ExplorerPaint {
+                color: 0x54b5ff,
+                opacity: 32,
+            },
+            commands: ExplorerPaint {
+                color: 0x263957,
+                opacity: 36,
+            },
+            columns: ExplorerPaint {
+                color: 0x344763,
+                opacity: 28,
+            },
         }
     }
 }
@@ -132,6 +365,28 @@ pub(crate) struct TaskbarFx {
     /// Свой фон панели: цвет, картинка или GIF под значками. Прозрачность и размытие
     /// относятся только к фону, значки остаются чёткими.
     pub background: backdrop::Settings,
+    /// Плавно уменьшать прозрачность своего фона при наведении курсора.
+    #[serde(default)]
+    pub bg_reveal_on_hover: bool,
+    /// Своя прозрачность подложки при развёрнутом окне на мониторе.
+    #[serde(default)]
+    pub bg_maximized_own: bool,
+    #[serde(default = "default_max_see_through")]
+    pub bg_maximized_see_through: u8,
+    /// Внутрипроцессная XAML-стилизация панели (`takt_tap.dll`).
+    #[serde(default)]
+    pub xaml_native: bool,
+    #[serde(default = "default_true")]
+    pub xaml_hide_border: bool,
+    #[serde(default)]
+    pub xaml_icon_spacing: i8,
+    #[serde(default)]
+    pub xaml_indicator: TaskbarIndicator,
+    #[serde(default)]
+    pub xaml_compact_tray: bool,
+    /// Громкость колёсиком мыши и беззвучный режим средней кнопкой над панелью задач.
+    #[serde(default)]
+    pub wheel_volume: bool,
 }
 
 impl Default for TaskbarFx {
@@ -148,6 +403,15 @@ impl Default for TaskbarFx {
             targets: Targets::All,
             shape: shape::Shape::default(),
             background: backdrop::Settings::default(),
+            bg_reveal_on_hover: false,
+            bg_maximized_own: false,
+            bg_maximized_see_through: default_max_see_through(),
+            xaml_native: false,
+            xaml_hide_border: true,
+            xaml_icon_spacing: 0,
+            xaml_indicator: TaskbarIndicator::System,
+            xaml_compact_tray: false,
+            wheel_volume: false,
         }
     }
 }
@@ -222,8 +486,25 @@ impl Effects {
         self.taskbar.tint_color &= 0x00ff_ffff;
         self.taskbar.shape.sanitize();
         self.taskbar.background.sanitize();
+        self.taskbar.bg_maximized_see_through = self
+            .taskbar
+            .bg_maximized_see_through
+            .min(backdrop::Settings::MAX_SEE_THROUGH);
+        self.taskbar.xaml_icon_spacing = self.taskbar.xaml_icon_spacing.clamp(-4, 16);
         self.menu_background.sanitize();
         self.explorer.background.sanitize();
+        self.explorer.chrome_alpha = self.explorer.chrome_alpha.min(160);
+        self.explorer.selected_tab_alpha = self.explorer.selected_tab_alpha.clamp(16, 180);
+        let ex = &mut self.explorer;
+        for paint in [
+            &mut ex.hover,
+            &mut ex.selection,
+            &mut ex.commands,
+            &mut ex.columns,
+        ] {
+            paint.opacity = paint.opacity.min(100);
+            paint.color &= 0xff_ffff;
+        }
         self.version = 1;
     }
 
@@ -231,15 +512,19 @@ impl Effects {
     pub fn active(&self) -> bool {
         self.explorer.enabled
             || self.explorer.background.enabled
+            || self.explorer.dll_enhance
             || self.taskbar.enabled
             || self.taskbar.background.enabled
+            || self.taskbar.xaml_native
             || self.menu_background.enabled
             || !self.taskbar.shape.is_noop()
     }
 
     /// Нужен ли быстрый опрос положения курсора.
     pub fn wants_fast_tick(&self) -> bool {
-        self.taskbar.enabled && self.taskbar.reveal_on_hover
+        (self.taskbar.enabled && self.taskbar.reveal_on_hover)
+            || (self.taskbar.background.enabled && self.taskbar.bg_reveal_on_hover)
+            || self.taskbar.shape.dynamic_maximized
     }
 }
 
@@ -304,6 +589,7 @@ pub(crate) enum Kind {
 
 struct Touched {
     kind: Kind,
+    pid: u32,
     /// Слой добавили мы, значит и снимать его нам.
     layered_added: bool,
     alpha: u8,
@@ -325,10 +611,10 @@ const ITEMS_TTL: Duration = Duration::from_millis(500);
 #[derive(Default)]
 pub(crate) struct Engine {
     touched: HashMap<isize, Touched>,
+    last_applied: Option<Effects>,
     tick: u64,
     stats: Stats,
-    probe: Option<uia::Probe>,
-    probe_unavailable: bool,
+    async_probe: Option<uia::AsyncProbe>,
     items: HashMap<isize, (Instant, Option<Vec<uia::Item>>)>,
     /// Подмена источников геометрии: тесты не должны трогать настоящую панель.
     strip_source: Option<StripSource>,
@@ -337,8 +623,46 @@ pub(crate) struct Engine {
     backdrop: backdrop::Manager,
     /// Своя подложка панели задач: поток с окнами-наложениями.
     glass: glass::Glass,
+    /// Контроллер внутрипроцессной библиотеки `takt_tap.dll`.
+    shell_hook: shell_hook::Controller,
+    /// Индивидуальные правила мониторов (`\\.\DISPLAYx` -> `"always"` / `"never"` / `"system"`).
+    monitor_prefs: HashMap<String, String>,
     /// Главное окно: ему подложки отправляют сообщения о событиях.
     notify: isize,
+    /// PID последнего процесса `explorer.exe`, владевшего основной панелью задач.
+    last_taskbar_pid: Option<u32>,
+    /// Видели ли исчезновение `Shell_TrayWnd` (перезапуск Проводника).
+    saw_taskbar_gone: bool,
+    /// До какого момента не трогаем панель после перезапуска Проводника (ждём XAML-инициализации).
+    taskbar_settle_until: Option<Instant>,
+}
+
+fn window_pid(hwnd: HWND) -> u32 {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    pid
+}
+
+fn window_has_sane_size(hwnd: HWND) -> bool {
+    let mut rect = RECT::default();
+    (unsafe { GetWindowRect(hwnd, &mut rect) } != 0)
+        && (rect.right - rect.left) >= 16
+        && (rect.bottom - rect.top) >= 16
+}
+
+fn monitor_device_name(hwnd: HWND) -> Option<String> {
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    if unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) } == 0 {
+        return None;
+    }
+    let len = info
+        .szDevice
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(info.szDevice.len());
+    Some(String::from_utf16_lossy(&info.szDevice[..len]))
 }
 
 /// Полоса панели на её мониторе. Рабочая область не меняется от размера окна панели.
@@ -364,8 +688,22 @@ fn abgr(rgb: u32, strength: u8) -> u32 {
     alpha << 24 | blue << 16 | green << 8 | red
 }
 
+fn encode_utf16_stack(text: &str, out: &mut [u16; 64]) -> usize {
+    let mut len = 0usize;
+    for unit in text.encode_utf16() {
+        if len >= out.len() {
+            break;
+        }
+        out[len] = unit;
+        len += 1;
+    }
+    len
+}
+
 struct Scan {
-    classes: [Vec<u16>; 3],
+    classes: [[u16; 64]; 3],
+    class_lens: [usize; 3],
+    need_maximized: bool,
     explorer: Vec<HWND>,
     primary: Vec<HWND>,
     secondary: Vec<HWND>,
@@ -381,17 +719,16 @@ unsafe extern "system" fn scan_window(hwnd: HWND, param: LPARAM) -> BOOL {
     let mut buffer = [0u16; 64];
     let len = unsafe { GetClassNameW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32) };
     let name = &buffer[..len.max(0) as usize];
-    let is_explorer = name == scan.classes[0].as_slice();
-    if is_explorer {
+    if name == &scan.classes[0][..scan.class_lens[0]] {
         scan.explorer.push(hwnd);
-    } else if name == scan.classes[1].as_slice() {
+    } else if name == &scan.classes[1][..scan.class_lens[1]] {
         scan.primary.push(hwnd);
         return 1;
-    } else if name == scan.classes[2].as_slice() {
+    } else if name == &scan.classes[2][..scan.class_lens[2]] {
         scan.secondary.push(hwnd);
         return 1;
     }
-    if unsafe { IsZoomed(hwnd) } != 0 && unsafe { IsIconic(hwnd) } == 0 {
+    if scan.need_maximized && unsafe { IsZoomed(hwnd) } != 0 && unsafe { IsIconic(hwnd) } == 0 {
         let mut cloaked = 0u32;
         let hr = unsafe {
             DwmGetWindowAttribute(
@@ -409,13 +746,17 @@ unsafe extern "system" fn scan_window(hwnd: HWND, param: LPARAM) -> BOOL {
     1
 }
 
-fn scan(classes: &Classes) -> Scan {
+fn scan(classes: &Classes, need_maximized: bool) -> Scan {
+    let mut c0 = [0u16; 64];
+    let mut c1 = [0u16; 64];
+    let mut c2 = [0u16; 64];
+    let l0 = encode_utf16_stack(classes.explorer, &mut c0);
+    let l1 = encode_utf16_stack(classes.tray, &mut c1);
+    let l2 = encode_utf16_stack(classes.secondary, &mut c2);
     let mut scan = Scan {
-        classes: [
-            classes.explorer.encode_utf16().collect(),
-            classes.tray.encode_utf16().collect(),
-            classes.secondary.encode_utf16().collect(),
-        ],
+        classes: [c0, c1, c2],
+        class_lens: [l0, l1, l2],
+        need_maximized,
         explorer: Vec::new(),
         primary: Vec::new(),
         secondary: Vec::new(),
@@ -432,7 +773,9 @@ fn scan(classes: &Classes) -> Scan {
 
 /// Дополняет список окнами класса, которые перечисление пропустило.
 fn add_found(list: &mut Vec<HWND>, class: &str) {
-    let name: Vec<u16> = class.encode_utf16().chain([0]).collect();
+    let mut name = [0u16; 64];
+    let len = encode_utf16_stack(class, &mut name).min(name.len() - 1);
+    name[len] = 0;
     let mut after: HWND = std::ptr::null_mut();
     loop {
         after =
@@ -480,6 +823,9 @@ fn composition_api() -> Option<SetCompositionAttribute> {
 
 /// Отправляет политику акцента окну. Состояние 0 снимает акцент.
 fn set_accent(hwnd: HWND, state: u32, color: u32) -> bool {
+    if unsafe { IsHungAppWindow(hwnd) } != 0 {
+        return false;
+    }
     let Some(api) = composition_api() else {
         return false;
     };
@@ -502,6 +848,9 @@ fn ex_style(hwnd: HWND) -> u32 {
 }
 
 fn set_ex_style(hwnd: HWND, style: u32) {
+    if unsafe { IsHungAppWindow(hwnd) } != 0 {
+        return;
+    }
     unsafe {
         SetWindowLongW(hwnd, GWL_EXSTYLE, style as i32);
         SetWindowPos(
@@ -511,7 +860,12 @@ fn set_ex_style(hwnd: HWND, style: u32) {
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            SWP_NOMOVE
+                | SWP_NOSIZE
+                | SWP_NOZORDER
+                | SWP_NOACTIVATE
+                | SWP_FRAMECHANGED
+                | SWP_ASYNCWINDOWPOS,
         );
     }
 }
@@ -570,137 +924,327 @@ impl Engine {
         self.backdrop.animate()
     }
 
-    /// Один проход: приводит окна в соответствие с настройками.
+    pub fn set_monitor_preferences(&mut self, prefs: HashMap<String, String>) {
+        if self.monitor_prefs != prefs {
+            self.last_applied = None;
+            self.monitor_prefs = prefs;
+        }
+    }
+
+    pub fn shell_style_active(&self) -> bool {
+        self.shell_hook.is_active() || self.last_applied.as_ref().is_some_and(Effects::active)
+    }
+
+    pub fn dll_status(&self) -> shell_hook::Status {
+        self.shell_hook.status()
+    }
+
+    pub fn taskbar_settling(&self) -> bool {
+        self.taskbar_settle_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    /// Вызывается перед принудительным перезапуском Проводника из интерфейса Такта.
+    pub fn prepare_explorer_restart(&mut self) {
+        self.last_applied = None;
+        self.release(Kind::Taskbar);
+        self.glass.reset_taskbars();
+        self.backdrop.restore_all();
+        self.shell_hook.deactivate();
+        self.items.clear();
+        if let Some(probe) = &self.async_probe {
+            probe.clear();
+        }
+        self.last_taskbar_pid = None;
+        self.saw_taskbar_gone = false;
+        self.taskbar_settle_until = Some(Instant::now() + Duration::from_millis(2500));
+    }
+
+    /// Вызывается при обнаружении перезапуска Проводника (`TaskbarCreated` или смена PID).
+    pub fn on_explorer_restart(&mut self, settle_ms: u64) {
+        self.last_applied = None;
+        self.release(Kind::Taskbar);
+        self.glass.reset_taskbars();
+        self.items.clear();
+        if let Some(probe) = &self.async_probe {
+            probe.clear();
+        }
+        self.shell_hook.on_explorer_restart();
+        self.last_taskbar_pid = None;
+        self.saw_taskbar_gone = false;
+        self.taskbar_settle_until = if settle_ms > 0 {
+            Some(Instant::now() + Duration::from_millis(settle_ms))
+        } else {
+            None
+        };
+    }
+
+    /// Изменения из интерфейса не ускоряют периодические проверки Windows.
+    /// Отпускание ползунка может подтвердить уже показанное значение.
+    pub fn apply_changes(&mut self, cfg: &Effects, classes: &Classes) {
+        if self.last_applied.as_ref() != Some(cfg) {
+            self.reconcile(cfg, classes, true);
+        }
+    }
+
+    /// Периодический проход проверяет и те окна, которые изменились вне Такта.
     pub fn tick(&mut self, cfg: &Effects, classes: &Classes) {
         self.tick += 1;
-        self.touched
-            .retain(|&handle, _| unsafe { IsWindow(handle as HWND) } != 0);
-        let scan = scan(classes);
-        let foreground = unsafe { GetForegroundWindow() };
-        let foreground_owner = if foreground.is_null() {
-            foreground
-        } else {
-            unsafe { GetAncestor(foreground, GA_ROOTOWNER) }
-        };
+        self.reconcile(cfg, classes, false);
+    }
+
+    fn reconcile(&mut self, cfg: &Effects, classes: &Classes, incremental: bool) {
+        let previous = self.last_applied.as_ref().filter(|_| incremental);
+        let update_explorer = previous.is_none_or(|p| p.explorer != cfg.explorer);
+        let update_taskbar = previous
+            .is_none_or(|p| p.taskbar != cfg.taskbar || p.menu_background != cfg.menu_background)
+            || self.taskbar_settle_until.is_some();
+        self.touched.retain(|&handle, touched| {
+            let hwnd = handle as HWND;
+            (unsafe { IsWindow(hwnd) } != 0)
+                && (touched.pid == 0 || window_pid(hwnd) == touched.pid)
+        });
+        let need_maximized = update_taskbar
+            && ((cfg.taskbar.enabled && cfg.taskbar.maximized_own)
+                || cfg.taskbar.shape.dynamic_maximized
+                || (cfg.taskbar.background.enabled && cfg.taskbar.bg_maximized_own));
+        let scan = scan(classes, need_maximized);
+        let primary_pid = scan
+            .primary
+            .first()
+            .map(|&h| window_pid(h))
+            .filter(|&p| p != 0);
+        if scan.primary.is_empty() {
+            if self.last_taskbar_pid.is_some() {
+                self.saw_taskbar_gone = true;
+            }
+        } else if let Some(pid) = primary_pid {
+            if self.last_taskbar_pid.is_some_and(|old| old != pid) || self.saw_taskbar_gone {
+                self.on_explorer_restart(1200);
+            }
+            self.last_taskbar_pid = Some(pid);
+            self.saw_taskbar_gone = false;
+        }
+        let settling = self.taskbar_settling();
+        if !settling {
+            self.taskbar_settle_until = None;
+        }
+        let update_taskbar = update_taskbar || settling;
         let mut stats = Stats {
             explorer_found: scan.explorer.len(),
             taskbars_found: scan.primary.len() + scan.secondary.len(),
-            ..Stats::default()
+            ..self.stats
         };
 
-        for &hwnd in &scan.explorer {
-            let fx = &cfg.explorer;
-            let maximized = unsafe { IsZoomed(hwnd) } != 0;
-            let percent = if !fx.enabled || (fx.skip_maximized && maximized) {
-                100
-            } else if hwnd == foreground || hwnd == foreground_owner {
-                fx.active
+        if update_explorer {
+            stats.explorer_applied = 0;
+            let foreground = unsafe { GetForegroundWindow() };
+            let foreground_owner = if foreground.is_null() {
+                foreground
             } else {
-                fx.inactive
+                unsafe { GetAncestor(foreground, GA_ROOTOWNER) }
             };
-            if self.set_alpha(hwnd, Kind::Explorer, percent) && percent < 100 {
-                stats.explorer_applied += 1;
+            for &hwnd in &scan.explorer {
+                let fx = &cfg.explorer;
+                let maximized = unsafe { IsZoomed(hwnd) } != 0;
+                let percent = if !fx.enabled || (fx.skip_maximized && maximized) {
+                    100
+                } else if hwnd == foreground || hwnd == foreground_owner {
+                    fx.active
+                } else {
+                    fx.inactive
+                };
+                if self.set_alpha(hwnd, Kind::Explorer, percent) && percent < 100 {
+                    stats.explorer_applied += 1;
+                }
             }
-        }
-        if !cfg.explorer.enabled {
-            self.release(Kind::Explorer);
-        }
-        self.backdrop.sync(
-            &cfg.explorer.background,
-            &scan.explorer,
-            self.notify as HWND,
-        );
-
-        let mut cursor = POINT { x: 0, y: 0 };
-        let has_cursor = unsafe { GetCursorPos(&mut cursor) } != 0;
-        let trays = scan
-            .primary
-            .iter()
-            .map(|&hwnd| (hwnd, true))
-            .chain(scan.secondary.iter().map(|&hwnd| (hwnd, false)));
-        let mut glass_targets: Vec<glass::TargetSpec> = Vec::new();
-        for (hwnd, primary) in trays {
-            let fx = &cfg.taskbar;
-            let targeted = fx.targets.includes(primary);
-            if self.set_shape(hwnd, targeted.then_some(&fx.shape)) {
-                stats.taskbars_shaped += 1;
+            if !cfg.explorer.enabled {
+                self.release(Kind::Explorer);
             }
-            if targeted && fx.background.enabled {
-                // Свой фон заменяет и прозрачность панели целиком, и оттенок: слой и
-                // акцент на настоящей панели мешали бы наложению.
-                glass_targets.push(self.glass_target(hwnd));
-                self.set_alpha(hwnd, Kind::Taskbar, 100);
-                self.set_tint(hwnd, Kind::Taskbar, Tint::Off, 0, 0);
-                continue;
-            }
-            if !fx.enabled || !targeted {
-                self.heal_hidden(hwnd);
-                self.set_alpha(hwnd, Kind::Taskbar, 100);
-                self.set_tint(hwnd, Kind::Taskbar, Tint::Off, 0, 0);
-                continue;
-            }
-            let mut bounds = RECT::default();
-            let hovered = has_cursor
-                && unsafe { GetWindowRect(hwnd, &mut bounds) } != 0
-                && cursor.x >= bounds.left
-                && cursor.x < bounds.right
-                && cursor.y >= bounds.top
-                && cursor.y < bounds.bottom;
-            let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-            let maximized = scan.maximized.contains(&(monitor as isize));
-            let percent = if fx.reveal_on_hover && hovered {
-                100
-            } else if fx.maximized_own && maximized {
-                fx.maximized_opacity
-            } else {
-                fx.opacity
-            };
-            if self.set_alpha(hwnd, Kind::Taskbar, percent) && percent < 100 {
-                stats.taskbars_applied += 1;
-            }
-            self.set_tint(
-                hwnd,
-                Kind::Taskbar,
-                fx.tint,
-                fx.tint_color,
-                fx.tint_strength,
+            self.backdrop.sync(
+                &cfg.explorer.background,
+                &scan.explorer,
+                self.notify as HWND,
             );
         }
-        let glass_spec = glass::Spec {
-            targets: glass_targets,
-            layer: cfg.taskbar.background.clone(),
-            menu: cfg
-                .menu_background
-                .enabled
-                .then(|| cfg.menu_background.clone()),
-        };
-        self.glass
-            .sync((!glass_spec.is_empty()).then_some(glass_spec));
-        if !cfg.taskbar.enabled && !cfg.taskbar.background.enabled && cfg.taskbar.shape.is_noop() {
-            self.release(Kind::Taskbar);
+
+        if update_taskbar {
+            stats.taskbars_applied = 0;
+            stats.taskbars_shaped = 0;
+            let mut cursor = POINT { x: 0, y: 0 };
+            let has_cursor = unsafe { GetCursorPos(&mut cursor) } != 0;
+            let trays = scan
+                .primary
+                .iter()
+                .map(|&hwnd| (hwnd, true))
+                .chain(scan.secondary.iter().map(|&hwnd| (hwnd, false)));
+            let mut glass_targets: Vec<glass::TargetSpec> = Vec::new();
+
+            for (hwnd, primary) in trays {
+                if settling {
+                    self.heal_hidden(hwnd);
+                    continue;
+                }
+                let fx = &cfg.taskbar;
+                let mon_pref = monitor_device_name(hwnd)
+                    .and_then(|dev| self.monitor_prefs.get(&dev).map(String::as_str));
+                let targeted = match mon_pref {
+                    Some("always") => true,
+                    Some("never") => false,
+                    _ => fx.targets.includes(primary),
+                };
+                let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+                let maximized = scan.maximized.contains(&(monitor as isize));
+                let eff_shape = fx.shape.effective_for_maximized(maximized);
+                if self.set_shape(hwnd, targeted.then_some(&eff_shape)) {
+                    stats.taskbars_shaped += 1;
+                }
+                let mut bounds = RECT::default();
+                let hovered = has_cursor
+                    && unsafe { GetWindowRect(hwnd, &mut bounds) } != 0
+                    && cursor.x >= bounds.left
+                    && cursor.x < bounds.right
+                    && cursor.y >= bounds.top
+                    && cursor.y < bounds.bottom;
+                if targeted && fx.background.enabled {
+                    // Каждый захват самостоятельно возвращает свою панель при сбое.
+                    // Общая ошибка не должна снимать оформление соседнего монитора.
+                    if window_has_sane_size(hwnd) {
+                        let see_through_override = if fx.bg_reveal_on_hover && hovered {
+                            Some((fx.background.see_through / 3).min(20))
+                        } else if fx.bg_maximized_own && maximized {
+                            Some(fx.bg_maximized_see_through)
+                        } else {
+                            None
+                        };
+                        // Свой фон заменяет и прозрачность панели целиком, и оттенок: слой и
+                        // акцент на настоящей панели мешали бы наложению.
+                        glass_targets.push(self.glass_target(
+                            hwnd,
+                            &eff_shape,
+                            see_through_override,
+                        ));
+                    }
+                    self.set_alpha(hwnd, Kind::Taskbar, 100);
+                    self.set_tint(hwnd, Kind::Taskbar, Tint::Off, 0, 0);
+                    continue;
+                }
+                self.heal_hidden(hwnd);
+                if !fx.enabled || !targeted {
+                    self.set_alpha(hwnd, Kind::Taskbar, 100);
+                    self.set_tint(hwnd, Kind::Taskbar, Tint::Off, 0, 0);
+                    continue;
+                }
+                let percent = if fx.reveal_on_hover && hovered {
+                    100
+                } else if fx.maximized_own && maximized {
+                    fx.maximized_opacity
+                } else {
+                    fx.opacity
+                };
+                if self.set_alpha(hwnd, Kind::Taskbar, percent) && percent < 100 {
+                    stats.taskbars_applied += 1;
+                }
+                self.set_tint(
+                    hwnd,
+                    Kind::Taskbar,
+                    fx.tint,
+                    fx.tint_color,
+                    fx.tint_strength,
+                );
+            }
+            let glass_spec = glass::Spec {
+                targets: glass_targets,
+                layer: cfg.taskbar.background.clone(),
+                menu: cfg
+                    .menu_background
+                    .enabled
+                    .then(|| cfg.menu_background.clone()),
+            };
+            self.glass
+                .sync((!glass_spec.is_empty()).then_some(glass_spec));
+            if !cfg.taskbar.enabled
+                && !cfg.taskbar.background.enabled
+                && cfg.taskbar.shape.is_noop()
+            {
+                self.release(Kind::Taskbar);
+            }
         }
+
+        let taskbar_xaml = cfg.taskbar.xaml_native && !settling;
+        let taskbar_bg_argb = if cfg.taskbar.tint != Tint::Off && cfg.taskbar.tint_strength > 0 {
+            let a = u32::from(cfg.taskbar.tint_strength.min(100)) * 255 / 100;
+            (a << 24) | (cfg.taskbar.tint_color & 0x00FF_FFFF)
+        } else if cfg.taskbar.enabled
+            && cfg.taskbar.opacity < 100
+            && !cfg.taskbar.background.enabled
+        {
+            0x0000_0000
+        } else {
+            shell_hook::TASKBAR_BG_UNCHANGED
+        };
+        let hook_cfg = shell_hook::ShellConfig {
+            active: u32::from(cfg.explorer.dll_enhance || taskbar_xaml),
+            explorer_enabled: u32::from(cfg.explorer.dll_enhance),
+            explorer_dark: 2,
+            explorer_chrome_alpha: cfg.explorer.chrome_alpha,
+            explorer_selected_tab_alpha: cfg.explorer.selected_tab_alpha,
+            explorer_hover_alpha: cfg.explorer.hover.alpha(),
+            explorer_hover_rgb: cfg.explorer.hover.color,
+            explorer_selection_argb: cfg.explorer.selection.argb(),
+            explorer_commands_argb: cfg.explorer.commands.argb(),
+            explorer_columns_argb: cfg.explorer.columns.argb(),
+            explorer_command_bar: cfg.explorer.command_bar.code(),
+            explorer_header_style: cfg.explorer.header_style.code(),
+            explorer_scrollbar: cfg.explorer.scrollbar_style.code(),
+            explorer_selection_style: cfg.explorer.selection_style.code(),
+            explorer_address_glass: u8::from(
+                cfg.explorer.dll_enhance && cfg.explorer.background.enabled,
+            ),
+            accent_rgb: 0x0060_CDFF,
+            chrome_tint_rgb: cfg.explorer.background.color & 0x00FF_FFFF,
+            taskbar_xaml_enabled: u32::from(taskbar_xaml),
+            taskbar_bg_argb,
+            taskbar_hide_border: u8::from(cfg.taskbar.xaml_hide_border),
+            taskbar_icon_spacing: cfg.taskbar.xaml_icon_spacing,
+            taskbar_indicator_style: cfg.taskbar.xaml_indicator.code(),
+            taskbar_compact_tray: u8::from(cfg.taskbar.xaml_compact_tray),
+            ..shell_hook::ShellConfig::default()
+        };
+        let hook_taskbars: Vec<_> = if taskbar_xaml {
+            scan.primary
+                .iter()
+                .chain(&scan.secondary)
+                .copied()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.shell_hook
+            .sync(hook_cfg, &scan.explorer, &hook_taskbars);
+
         self.stats = stats;
+        if self.last_applied.as_ref() != Some(cfg) {
+            self.last_applied = Some(cfg.clone());
+        }
     }
 
     /// Панель, которую прошлый запуск спрятал (альфа 1) и не успел вернуть, а охранник
     /// не сработал, возвращается без участия пользователя. Альфа 1 больше ничем не
     /// ставится, поэтому по ней оставшееся после Такта состояние узнаётся надёжно.
     fn heal_hidden(&self, hwnd: HWND) {
-        let (mut key, mut alpha, mut flags) = (0u32, 0u8, 0u32);
-        let layered = ex_style(hwnd) & WS_EX_LAYERED != 0;
-        // SAFETY: Указатели Win32 ведут к трём локальным выходным значениям.
-        // Результаты читаются только после успешного GetLayeredWindowAttributes.
-        if layered
-            && unsafe { GetLayeredWindowAttributes(hwnd, &mut key, &mut alpha, &mut flags) } != 0
-            && flags & LWA_ALPHA != 0
-            && alpha == glass::HIDDEN_ALPHA
-        {
+        if glass::is_takt_hidden(hwnd) {
             glass::restore_real(hwnd, true);
         }
     }
 
     /// Форма панели для наложения: те же острова и радиус, что у области окна.
-    fn glass_target(&self, hwnd: HWND) -> glass::TargetSpec {
+    fn glass_target(
+        &self,
+        hwnd: HWND,
+        shape_cfg: &shape::Shape,
+        see_through_override: Option<u8>,
+    ) -> glass::TargetSpec {
         let mask = self
             .touched
             .get(&(hwnd as isize))
@@ -716,9 +1260,22 @@ impl Engine {
                 radius: applied.plan.radius,
             })
             .unwrap_or_default();
+        let border = if shape_cfg.enabled && shape_cfg.border_enabled {
+            glass::BorderSpec {
+                color: shape_cfg.border_color,
+                alpha: (u32::from(shape_cfg.border_opacity) * 255 / 100) as u8,
+                width: shape_cfg.border_width,
+            }
+        } else {
+            glass::BorderSpec::default()
+        };
         glass::TargetSpec {
             hwnd: hwnd as isize,
+            pid: window_pid(hwnd),
             mask,
+            border,
+            strip_top_line: shape_cfg.strip_top_line,
+            see_through_override,
         }
     }
 
@@ -726,11 +1283,12 @@ impl Engine {
     /// поверхности, даже если их изменил прошлый запуск Такта, не успевший вернуть
     /// состояние (например, процесс завершили в диспетчере задач).
     pub fn force_reset(&mut self, kind: Kind, classes: &Classes) {
+        self.last_applied = None;
         if kind == Kind::Taskbar {
             self.glass.stop();
         }
         self.release(kind);
-        let scan = scan(classes);
+        let scan = scan(classes, false);
         if kind == Kind::Explorer {
             self.backdrop.force_reset(&scan.explorer);
         }
@@ -739,6 +1297,9 @@ impl Engine {
             Kind::Taskbar => scan.primary.into_iter().chain(scan.secondary).collect(),
         };
         for hwnd in windows {
+            if unsafe { IsHungAppWindow(hwnd) } != 0 {
+                continue;
+            }
             if kind == Kind::Taskbar {
                 set_accent(hwnd, 0, 0);
                 // Прошлый запуск мог оставить область и увеличенный размер окна.
@@ -746,7 +1307,13 @@ impl Engine {
                 match source(hwnd) {
                     Some((_, strip, _)) => shape::reset(hwnd, strip),
                     None => unsafe {
-                        SetWindowRgn(hwnd, std::ptr::null_mut(), 1);
+                        SetWindowRgn(hwnd, std::ptr::null_mut(), 0);
+                        RedrawWindow(
+                            hwnd,
+                            std::ptr::null(),
+                            std::ptr::null_mut(),
+                            RDW_INVALIDATE | RDW_FRAME,
+                        );
                     },
                 }
             }
@@ -759,12 +1326,14 @@ impl Engine {
 
     /// Возвращает все изменённые окна в исходное состояние.
     pub fn restore_all(&mut self) {
+        self.last_applied = None;
         let handles: Vec<isize> = self.touched.keys().copied().collect();
         for handle in handles {
             self.restore(handle);
         }
         self.backdrop.restore_all();
         self.glass.stop();
+        self.shell_hook.deactivate();
         self.stats = Stats::default();
     }
 
@@ -812,26 +1381,21 @@ impl Engine {
         }
     }
 
-    /// Границы значков панели с кэшем на полсекунды. `None`, если UI Automation не помогла.
+    /// Границы значков панели без блокировки UI: запрос к UI Automation идёт в фоне.
     fn items_for(&mut self, hwnd: HWND) -> Option<Vec<uia::Item>> {
         let handle = hwnd as isize;
-        if let Some((read_at, items)) = self.items.get(&handle)
-            && read_at.elapsed() < ITEMS_TTL
-        {
-            return items.clone();
-        }
-        let items = match self.items_source {
-            Some(source) => source(hwnd),
-            None => {
-                if self.probe.is_none() && !self.probe_unavailable {
-                    self.probe = uia::Probe::new();
-                    self.probe_unavailable = self.probe.is_none();
-                }
-                self.probe.as_ref().and_then(|probe| probe.items(handle))
+        if let Some(source) = self.items_source {
+            if let Some((read_at, items)) = self.items.get(&handle)
+                && read_at.elapsed() < ITEMS_TTL
+            {
+                return items.clone();
             }
-        };
-        self.items.insert(handle, (Instant::now(), items.clone()));
-        items
+            let items = source(hwnd);
+            self.items.insert(handle, (Instant::now(), items.clone()));
+            return items;
+        }
+        let probe = self.async_probe.get_or_insert_with(uia::AsyncProbe::new);
+        probe.cached_or_request(handle, ITEMS_TTL)
     }
 
     /// Применяет или снимает форму панели. `true`, если форма сейчас выставлена.
@@ -865,6 +1429,7 @@ impl Engine {
             Some(applied) => {
                 let entry = self.touched.entry(handle).or_insert(Touched {
                     kind: Kind::Taskbar,
+                    pid: window_pid(hwnd),
                     layered_added: false,
                     alpha: 255,
                     tint: None,
@@ -881,6 +1446,12 @@ impl Engine {
 
     /// Выставляет общую непрозрачность окна. `true`, если окно в нужном состоянии.
     fn set_alpha(&mut self, hwnd: HWND, kind: Kind, percent: u8) -> bool {
+        if percent >= 100 && !self.touched.contains_key(&(hwnd as isize)) {
+            return true;
+        }
+        if unsafe { IsHungAppWindow(hwnd) } != 0 {
+            return false;
+        }
         let handle = hwnd as isize;
         let style = ex_style(hwnd);
         let had_layer = style & WS_EX_LAYERED != 0;
@@ -919,6 +1490,7 @@ impl Engine {
                 handle,
                 Touched {
                     kind,
+                    pid: window_pid(hwnd),
                     layered_added: false,
                     alpha: 255,
                     tint: None,
@@ -931,6 +1503,7 @@ impl Engine {
         }
         let entry = self.touched.entry(handle).or_insert(Touched {
             kind,
+            pid: window_pid(hwnd),
             layered_added: false,
             alpha,
             tint: None,
@@ -962,6 +1535,7 @@ impl Engine {
                 if set_accent(hwnd, state, color) {
                     let entry = self.touched.entry(handle).or_insert(Touched {
                         kind,
+                        pid: window_pid(hwnd),
                         layered_added: false,
                         alpha: 255,
                         tint: None,
@@ -1291,6 +1865,74 @@ mod tests {
     }
 
     #[test]
+    fn explorer_palette_loads_old_profiles_and_preserves_independent_values() {
+        let old = Effects::parse(
+            br#"{"version":1,"explorer":{"chrome_alpha":51,"selected_tab_alpha":72}}"#,
+        )
+        .unwrap();
+        let snapshot = serde_json::to_value(&old).unwrap();
+        assert_eq!(snapshot["explorer"]["chrome_alpha"], 51);
+        assert_eq!(snapshot["explorer"]["selected_tab_alpha"], 72);
+        let custom = Effects::parse(
+            br#"{"version":1,"explorer":{
+            "hover":{"color":1193046,"opacity":23},"selection":{"color":4548489,"opacity":53},
+            "commands":{"color":1111111,"opacity":66},"columns":{"color":2222222,"opacity":75}
+        }}"#,
+        )
+        .unwrap();
+        let json = serde_json::to_value(&custom).unwrap();
+        for (key, color, opacity) in [
+            ("hover", 1193046, 23),
+            ("selection", 4548489, 53),
+            ("commands", 1111111, 66),
+            ("columns", 2222222, 75),
+        ] {
+            assert_eq!(json["explorer"][key]["color"], color);
+            assert_eq!(json["explorer"][key]["opacity"], opacity);
+        }
+        assert_eq!(
+            Effects::parse(&serde_json::to_vec(&custom).unwrap()).unwrap(),
+            custom
+        );
+    }
+
+    #[test]
+    fn explorer_slider_does_not_reapply_taskbar_geometry_or_advance_the_heartbeat() {
+        thread_local! {static READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };}
+        fn strip(hwnd: HWND) -> Option<(shape::Edge, shape::Rect, f64)> {
+            READS.set(READS.get() + 1);
+            fake_strip(hwnd)
+        }
+        let names = test_classes();
+        let classes = names.classes();
+        let explorer = window(names.explorer, 0);
+        let tray = window(names.tray, 0);
+        let mut engine = engine_with(strip, None);
+        let mut cfg = Effects::default();
+        cfg.taskbar.shape.enabled = true;
+        cfg.taskbar.shape.radius = 10;
+        cfg.explorer.enabled = true;
+        engine.tick(&cfg, &classes);
+        let initial = region_box(tray.0).unwrap();
+        for opacity in 40..=80 {
+            cfg.explorer.inactive = opacity;
+            engine.apply_changes(&cfg, &classes);
+        }
+        engine.apply_changes(&cfg, &classes);
+        assert_eq!(alpha_of(explorer.0), Some(204));
+        assert_eq!(region_box(tray.0), Some(initial));
+        assert_eq!((READS.get(), engine.tick), (1, 1));
+        cfg.taskbar.shape.enabled = false;
+        engine.apply_changes(&cfg, &classes);
+        assert_eq!(region_box(tray.0), None);
+        assert_eq!(alpha_of(explorer.0), Some(204));
+        cfg.explorer.enabled = false;
+        engine.apply_changes(&cfg, &classes);
+        assert_eq!(ex_style(explorer.0) & WS_EX_LAYERED, 0);
+        engine.restore_all();
+    }
+
+    #[test]
     fn taskbar_shape_is_applied_switched_and_fully_withdrawn() {
         let names = test_classes();
         let classes = names.classes();
@@ -1509,5 +2151,70 @@ mod tests {
         assert!(!old.taskbar.background.enabled);
         assert!(!old.menu_background.enabled);
         assert_eq!(old.taskbar.shape.inset_top, 0);
+        assert!(!old.explorer.dll_enhance);
+        assert!(!old.taskbar.xaml_native);
+    }
+
+    #[test]
+    fn defaults_remain_inactive_and_new_fields_clamp() {
+        let def = Effects::default();
+        assert!(!def.active());
+        assert!(!def.wants_fast_tick());
+
+        let mut custom = Effects::default();
+        custom.explorer.dll_enhance = true;
+        custom.explorer.chrome_alpha = 250;
+        custom.explorer.selected_tab_alpha = 2;
+        custom.taskbar.xaml_native = true;
+        custom.taskbar.xaml_icon_spacing = 99;
+        custom.taskbar.bg_maximized_see_through = 255;
+        custom.sanitize();
+
+        assert!(custom.active());
+        assert_eq!(custom.explorer.chrome_alpha, 160);
+        assert_eq!(custom.explorer.selected_tab_alpha, 16);
+        assert_eq!(custom.taskbar.xaml_icon_spacing, 16);
+        assert_eq!(
+            custom.taskbar.bg_maximized_see_through,
+            backdrop::Settings::MAX_SEE_THROUGH
+        );
+    }
+
+    #[test]
+    fn explorer_restart_resets_taskbar_settles_and_heals_hidden_layer() {
+        let names = test_classes();
+        let classes = names.classes();
+        let tray = window(names.tray, 0);
+        let mut engine = engine_with(fake_strip, None);
+        let mut cfg = Effects::default();
+        cfg.taskbar.shape.enabled = true;
+
+        engine.tick(&cfg, &classes);
+        assert_eq!(engine.stats().taskbars_shaped, 1);
+        assert!(region_box(tray.0).is_some());
+
+        // Имитируем перезапуск Проводника: форма сбрасывается, включается окно ожидания.
+        engine.on_explorer_restart(1200);
+        assert!(engine.taskbar_settling());
+        assert_eq!(region_box(tray.0), None);
+
+        // Если панель осталась со слоем HIDDEN_ALPHA, во время ожидания он лечится,
+        // а форма и эффекты ещё не применяются.
+        set_ex_style(tray.0, ex_style(tray.0) | WS_EX_LAYERED);
+        unsafe { SetLayeredWindowAttributes(tray.0, 0, glass::HIDDEN_ALPHA, LWA_ALPHA) };
+        assert!(glass::is_takt_hidden(tray.0));
+
+        engine.tick(&cfg, &classes);
+        assert_eq!(engine.stats().taskbars_shaped, 0);
+        assert!(!glass::is_takt_hidden(tray.0));
+
+        // После окончания ожидания кастомизация применяется заново.
+        engine.taskbar_settle_until = Some(Instant::now() - Duration::from_millis(1));
+        assert!(!engine.taskbar_settling());
+        engine.tick(&cfg, &classes);
+        assert_eq!(engine.stats().taskbars_shaped, 1);
+        assert!(region_box(tray.0).is_some());
+
+        engine.restore_all();
     }
 }

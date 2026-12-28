@@ -1,3 +1,4 @@
+use crate::probe::ProbeCommand;
 use crate::{http, profiles, system, transfer};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1116,7 +1117,7 @@ fn inspect(package: &str) -> io::Result<Installed> {
             "winget",
             "--disable-interactivity",
         ])
-        .output()?;
+        .probe_output(30)?;
     if result.status.code().map(|code| code as u32) == Some(0x8a150014) {
         return Ok(Installed::Missing);
     }
@@ -1432,7 +1433,7 @@ fn run_cli_probe(cmd: &str, args: &[&str]) -> Option<String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW)
-        .output()
+        .probe_output(5)
         .ok()?;
     if !out.status.success() {
         return None;
@@ -1490,7 +1491,7 @@ pub(crate) fn parse_cli_version(probe: CliProbe) -> Option<String> {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .creation_flags(CREATE_NO_WINDOW)
-                .output()
+                .probe_output(5)
                 .ok()?;
             if !out.status.success() {
                 return None;

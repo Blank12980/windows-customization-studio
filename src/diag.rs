@@ -15,7 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use url::Url;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_CANCELLED, HANDLE, HWND, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    CloseHandle, ERROR_CANCELLED, HANDLE, HWND, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     ICMP_ECHO_REPLY, IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho,
@@ -24,7 +24,7 @@ use windows_sys::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, GetExitCodeProcess, INFINITE, WaitForSingleObject,
+    CREATE_NO_WINDOW, GetExitCodeProcess, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::{
     SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
@@ -727,34 +727,49 @@ fn elevate_net_ecn(owner: HWND, value: &str) -> io::Result<()> {
         return Err(io::Error::other("Не удалось запустить службу сети."));
     }
     let mut code = 13u32;
-    let ok = unsafe {
-        let res = WaitForSingleObject(info.hProcess, INFINITE) == WAIT_OBJECT_0
-            && GetExitCodeProcess(info.hProcess, &mut code) != 0;
+    let wait = unsafe {
+        let wait = WaitForSingleObject(info.hProcess, 60_000);
+        if wait == WAIT_OBJECT_0 {
+            GetExitCodeProcess(info.hProcess, &mut code);
+        }
         CloseHandle(info.hProcess);
-        res
+        wait
     };
-    if ok && code == 0 {
+    if wait == WAIT_TIMEOUT {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Windows не подтвердила изменение ECN за минуту. Обновите состояние перед повтором.",
+        ))
+    } else if wait == WAIT_OBJECT_0 && code == 0 {
         Ok(())
     } else {
         Err(io::Error::other("Windows не изменила параметр TCP ECN."))
     }
 }
 
-pub(crate) fn toggle_tcp_ecn(owner: HWND) -> io::Result<String> {
-    let before = network::read_tcp_diagnostics().ecn;
-    let prev = if before.eq_ignore_ascii_case("enabled") {
-        "enabled"
+fn ecn_transition(before: &str) -> io::Result<(&'static str, &'static str)> {
+    if before.eq_ignore_ascii_case("enabled") {
+        Ok(("enabled", "disabled"))
+    } else if before.eq_ignore_ascii_case("disabled") {
+        Ok(("disabled", "enabled"))
     } else {
-        "disabled"
-    };
-    let next = if prev == "enabled" {
-        "disabled"
-    } else {
-        "enabled"
-    };
+        Err(io::Error::other(
+            "Исходное состояние TCP ECN неизвестно. Параметр не изменён.",
+        ))
+    }
+}
+
+pub(crate) fn toggle_tcp_ecn(owner: HWND) -> io::Result<(network::TcpDiagnostics, String)> {
+    let (prev, next) = ecn_transition(&network::read_tcp_diagnostics()?.ecn)?;
     fs::create_dir_all(profiles::data_dir()?)?;
+    let path = tcp_rollback_path()?;
+    let original = match fs::read(&path) {
+        Ok(data) => Some(data),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
     profiles::write_atomic(
-        &tcp_rollback_path()?,
+        &path,
         &serde_json::to_vec(&TcpRollback {
             previous_ecn: prev.into(),
             applied_ecn: next.into(),
@@ -762,27 +777,50 @@ pub(crate) fn toggle_tcp_ecn(owner: HWND) -> io::Result<String> {
         .map_err(io::Error::other)?,
     )?;
     if let Err(err) = elevate_net_ecn(owner, next) {
-        let _ = fs::remove_file(tcp_rollback_path()?);
+        if err.kind() != io::ErrorKind::TimedOut {
+            let restored = match original {
+                Some(data) => profiles::write_atomic(&path, &data),
+                None => fs::remove_file(path),
+            };
+            if let Err(restore) = restored {
+                return Err(io::Error::other(format!(
+                    "{err} Не удалось вернуть журнал ECN. {restore}"
+                )));
+            }
+        }
         return Err(err);
     }
-    let after = network::read_tcp_diagnostics().ecn;
-    if !after.eq_ignore_ascii_case(next) {
-        let _ = elevate_net_ecn(owner, prev);
-        return Err(io::Error::other("ECN не подтверждён, выполнен откат."));
+    let after = network::read_tcp_diagnostics();
+    if !after
+        .as_ref()
+        .is_ok_and(|d| d.ecn.eq_ignore_ascii_case(next))
+    {
+        let reason = after
+            .err()
+            .map_or_else(|| "ECN не подтверждён.".into(), |e| e.to_string());
+        return match elevate_net_ecn(owner, prev) {
+            Ok(()) => Err(io::Error::other(format!(
+                "{reason} Отправлена команда отката ECN."
+            ))),
+            Err(e) => Err(io::Error::other(format!(
+                "{reason} Откат ECN не выполнен. {e}"
+            ))),
+        };
     }
-    Ok(format!("TCP ECN: {prev} → {after}"))
+    Ok((after?, format!("TCP ECN: {prev} → {next}")))
 }
 
-pub(crate) fn rollback_tcp_ecn(owner: HWND) -> io::Result<String> {
+pub(crate) fn rollback_tcp_ecn(owner: HWND) -> io::Result<(network::TcpDiagnostics, String)> {
     let path = tcp_rollback_path()?;
     let rb: TcpRollback = serde_json::from_slice(&fs::read(&path)?).map_err(io::Error::other)?;
     elevate_net_ecn(owner, &rb.previous_ecn)?;
-    let after = network::read_tcp_diagnostics().ecn;
-    if !after.eq_ignore_ascii_case(&rb.previous_ecn) {
+    let after = network::read_tcp_diagnostics()?;
+    if !after.ecn.eq_ignore_ascii_case(&rb.previous_ecn) {
         return Err(io::Error::other("Не удалось подтвердить откат TCP ECN."));
     }
     fs::remove_file(path)?;
-    Ok(format!("TCP ECN восстановлен: {after}"))
+    let message = format!("TCP ECN восстановлен: {}", after.ecn);
+    Ok((after, message))
 }
 
 #[cfg(test)]
@@ -791,6 +829,14 @@ mod tests {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::sync::Mutex;
+
+    #[test]
+    fn ecn_requires_an_unambiguous_previous_value() {
+        assert_eq!(ecn_transition("ENABLED").unwrap(), ("enabled", "disabled"));
+        assert_eq!(ecn_transition("disabled").unwrap(), ("disabled", "enabled"));
+        assert!(ecn_transition("неизвестно").is_err());
+        assert!(ecn_transition("").is_err());
+    }
 
     #[test]
     fn benchmark_measures_goodput_rtt_cpu_and_before_after_delta() {

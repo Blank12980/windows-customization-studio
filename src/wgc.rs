@@ -9,8 +9,10 @@
 //! работает и для панели, спрятанной альфой 1/255.
 
 use std::ffi::c_void;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
@@ -30,25 +32,199 @@ use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 use windows::core::{IInspectable, Interface, factory};
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_APP};
 
-/// Устройство Direct3D, одно на поток.
-pub(crate) struct Device {
+/// У меню отдельный лимит: зависание службы при закрытии всплывающего
+/// окна не должно исчерпать все места для захвата панелей.
+static BARS: AtomicUsize = AtomicUsize::new(0);
+static POPUPS: AtomicUsize = AtomicUsize::new(0);
+
+struct Permit(&'static AtomicUsize);
+
+impl Permit {
+    fn acquire(counter: &'static AtomicUsize) -> Option<Self> {
+        counter
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < 8).then_some(n + 1)
+            })
+            .ok()?;
+        Some(Self(counter))
+    }
+}
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct Apartment;
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        // SAFETY: Владелец создаётся только после RoInitialize в том же потоке.
+        unsafe { RoUninitialize() };
+    }
+}
+
+struct Slot {
+    frame: Vec<u8>,
+    fresh: bool,
+    progress: Instant,
+}
+
+/// Только передача готовых пикселей. Ни один вызов WGC, включая Close,
+/// не выполняется в потоке наложений или с захваченным мьютексом.
+pub(crate) struct Feed {
+    slot: Arc<Mutex<Slot>>,
+    cancelled: Arc<AtomicBool>,
+    worker: JoinHandle<()>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Poll {
+    Frame,
+    Idle,
+    Lost,
+}
+
+impl Feed {
+    pub fn start(
+        hwnd: isize,
+        pid: u32,
+        width: i32,
+        height: i32,
+        owner: u32,
+        taskbar: bool,
+    ) -> Option<Self> {
+        let permit = Permit::acquire(if taskbar { &BARS } else { &POPUPS })?;
+        Self::spawn(move |slot, cancelled| {
+            let _permit = permit;
+            if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
+                return;
+            }
+            let _apartment = Apartment;
+            let Some(device) = Device::new() else { return };
+            let mut actual_pid = 0;
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
+                    hwnd as _,
+                    &mut actual_pid,
+                )
+            };
+            if cancelled.load(Ordering::Acquire) || actual_pid == 0 || actual_pid != pid {
+                return;
+            }
+            let Some(mut source) = Grabber::new(&device, hwnd, width, height) else {
+                return;
+            };
+            let mut pixels = Vec::new();
+            let mut failures = 0;
+            let mut pending = false;
+            while !cancelled.load(Ordering::Acquire) {
+                let ready = source.take_ready();
+                let updated = ready && source.latest(&mut pixels);
+                if updated {
+                    failures = 0;
+                    pending = true;
+                } else if ready {
+                    failures += 1;
+                    if failures >= 3 {
+                        break;
+                    }
+                }
+                if cancelled.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut wake = false;
+                if let Ok(mut current) = slot.try_lock() {
+                    current.progress = Instant::now();
+                    if pending {
+                        pending = false;
+                        std::mem::swap(&mut current.frame, &mut pixels);
+                        wake = !current.fresh;
+                        current.fresh = true;
+                    }
+                }
+                if wake && owner != 0 {
+                    unsafe { PostThreadMessageW(owner, WM_APP, 0, 0) };
+                }
+                thread::park_timeout(Duration::from_millis(if pending { 1 } else { 125 }));
+            }
+        })
+    }
+
+    fn spawn(run: impl FnOnce(Arc<Mutex<Slot>>, Arc<AtomicBool>) + Send + 'static) -> Option<Self> {
+        let slot = Arc::new(Mutex::new(Slot {
+            frame: Vec::new(),
+            fresh: false,
+            progress: Instant::now(),
+        }));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (output, stop) = (Arc::clone(&slot), Arc::clone(&cancelled));
+        let worker = thread::Builder::new()
+            .name("takt-capture".into())
+            .spawn(move || run(output, stop))
+            .ok()?;
+        Some(Self {
+            slot,
+            cancelled,
+            worker,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stalled() -> (
+        Self,
+        std::sync::mpsc::Sender<()>,
+        std::sync::mpsc::Receiver<bool>,
+    ) {
+        let (resume, gate) = std::sync::mpsc::channel();
+        let (done, closed) = std::sync::mpsc::channel();
+        let feed = Self::spawn(move |_, stop| {
+            let resumed = gate.recv_timeout(Duration::from_secs(3)).is_ok();
+            let _ = done.send(resumed && stop.load(Ordering::Acquire));
+        })
+        .unwrap();
+        (feed, resume, closed)
+    }
+
+    pub fn poll(&self, out: &mut Vec<u8>) -> Poll {
+        if self.worker.is_finished() {
+            return Poll::Lost;
+        }
+        let Ok(mut slot) = self.slot.try_lock() else {
+            return Poll::Idle;
+        };
+        if slot.progress.elapsed() >= Duration::from_millis(900) {
+            return Poll::Lost;
+        }
+        if !slot.fresh {
+            return Poll::Idle;
+        }
+        std::mem::swap(&mut slot.frame, out);
+        slot.fresh = false;
+        Poll::Frame
+    }
+}
+
+impl Drop for Feed {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.worker.thread().unpark();
+        // Не ждём Close: служба захвата Windows может не отвечать. Сеанс и
+        // разрешение принадлежат рабочему потоку до фактического завершения.
+    }
+}
+
+struct Device {
     d3d: ID3D11Device,
     context: ID3D11DeviceContext,
     winrt: IDirect3DDevice,
 }
 
 impl Device {
-    /// Готовит WinRT в этом потоке и создаёт устройство. Аппаратное, а если его нет,
-    /// программное.
-    pub fn new() -> Option<Self> {
-        unsafe {
-            // Повторная инициализация в том же режиме безвредна.
-            let _ = RoInitialize(RO_INIT_MULTITHREADED);
-        }
+    fn new() -> Option<Self> {
         let mut created = None;
         for driver in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
             let mut device = None;
@@ -88,7 +264,7 @@ impl Device {
 }
 
 /// Захват одного окна. Живёт, пока нужен, и закрывает сеанс при удалении.
-pub(crate) struct Grabber {
+struct Grabber {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     pool: Direct3D11CaptureFramePool,
@@ -101,15 +277,8 @@ pub(crate) struct Grabber {
 }
 
 impl Grabber {
-    /// Начинает захват окна `hwnd` размером `width × height`. После каждого нового
-    /// кадра в очередь потока `thread_id` отправляется `WM_APP`.
-    pub fn new(
-        device: &Device,
-        hwnd: isize,
-        width: i32,
-        height: i32,
-        thread_id: u32,
-    ) -> Option<Self> {
+    /// Обратный вызов только будит поток, владеющий сеансом.
+    pub fn new(device: &Device, hwnd: isize, width: i32, height: i32) -> Option<Self> {
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().ok()?;
         let item: GraphicsCaptureItem =
             unsafe { interop.CreateForWindow(HWND(hwnd as *mut c_void)) }.ok()?;
@@ -125,12 +294,12 @@ impl Grabber {
         .ok()?;
         let ready = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&ready);
+        let worker = thread::current();
         let token = pool
             .FrameArrived(
                 &TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |_, _| {
-                    flag.store(true, Ordering::Release);
-                    if thread_id != 0 {
-                        unsafe { PostThreadMessageW(thread_id, WM_APP, 0, 0) };
+                    if !flag.swap(true, Ordering::AcqRel) {
+                        worker.unpark();
                     }
                     Ok(())
                 }),
@@ -163,12 +332,22 @@ impl Grabber {
     /// вниз, `width × height`). `false`, если кадра нет или он другого размера.
     pub fn latest(&mut self, out: &mut Vec<u8>) -> bool {
         let mut newest = None;
-        while let Ok(frame) = self.pool.TryGetNextFrame() {
+        // В пуле два буфера. При непрерывном потоке не задерживаем отмену.
+        for _ in 0..2 {
+            let Ok(frame) = self.pool.TryGetNextFrame() else {
+                break;
+            };
             newest = Some(frame);
         }
         let Some(frame) = newest else {
             return false;
         };
+        if !frame
+            .ContentSize()
+            .is_ok_and(|size| (size.Width, size.Height) == (self.width, self.height))
+        {
+            return false;
+        }
         let Ok(surface) = frame.Surface() else {
             return false;
         };
@@ -235,5 +414,46 @@ impl Drop for Grabber {
         let _ = self.pool.RemoveFrameArrived(self.token);
         let _ = self.session.Close();
         let _ = self.pool.Close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watchdog_distinguishes_a_quiet_stream_from_a_stuck_worker() {
+        let (feed, resume, closed) = Feed::stalled();
+        let mut pixels = vec![4];
+        assert_eq!(feed.poll(&mut pixels), Poll::Idle);
+        {
+            let mut slot = feed.slot.try_lock().unwrap();
+            slot.frame = vec![1, 2, 3];
+            slot.fresh = true;
+            assert_eq!(feed.poll(&mut pixels), Poll::Idle);
+        }
+        assert_eq!(feed.poll(&mut pixels), Poll::Frame);
+        assert_eq!(pixels, [1, 2, 3]);
+        assert_eq!(feed.poll(&mut pixels), Poll::Idle);
+        feed.slot.try_lock().unwrap().progress = Instant::now() - Duration::from_secs(2);
+        assert_eq!(feed.poll(&mut pixels), Poll::Lost);
+        drop(feed);
+        resume.send(()).unwrap();
+        assert!(closed.recv_timeout(Duration::from_secs(2)).unwrap());
+    }
+
+    #[test]
+    fn capture_capacity_is_bounded_and_separate_for_popups() {
+        static TEST_POPUPS: AtomicUsize = AtomicUsize::new(0);
+        static TEST_BARS: AtomicUsize = AtomicUsize::new(0);
+        let mut permits: Vec<_> = (0..8)
+            .map(|_| Permit::acquire(&TEST_POPUPS).unwrap())
+            .collect();
+        assert!(Permit::acquire(&TEST_POPUPS).is_none());
+        assert!(Permit::acquire(&TEST_BARS).is_some());
+        permits.pop();
+        assert!(Permit::acquire(&TEST_POPUPS).is_some());
+        drop(permits);
+        assert_eq!(TEST_POPUPS.load(Ordering::Acquire), 0);
     }
 }

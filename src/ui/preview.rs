@@ -43,7 +43,14 @@ fn desktop(ui: &mut Ui, r: Rect) {
 }
 
 /// Окно Проводника на схеме: строка заголовка, панель папок и строки файлов.
-fn explorer_window(ui: &mut Ui, r: Rect, alpha: f32, body: Option<Color>, active: bool) {
+fn explorer_window(
+    ui: &mut Ui,
+    r: Rect,
+    alpha: f32,
+    body: Option<Color>,
+    active: bool,
+    fx: &crate::effects::ExplorerFx,
+) {
     let t = ui.t;
     let frame = if t.dark {
         Color::hex(0x202020)
@@ -66,10 +73,59 @@ fn explorer_window(ui: &mut Ui, r: Rect, alpha: f32, body: Option<Color>, active
     ui.fill(Rect::new(r.x, r.y, r.w, 18.0), 6.0, frame.fade(alpha));
     ui.fill(Rect::new(r.x + 8.0, r.y + 7.0, 34.0, 4.0), 2.0, ink);
     let side = r.w * 0.26;
+    let mut top = r.y + 22.0;
+    let paint = |setting: &crate::effects::ExplorerPaint| {
+        Color::hex(setting.color).fade(f32::from(setting.opacity) / 100.0)
+    };
+    let custom = fx.dll_enhance && fx.selection_style != effects::ExplorerSelectionStyle::System;
+    if fx.dll_enhance {
+        if fx.command_bar != effects::ExplorerCommandBar::Hidden {
+            let tint = if fx.command_bar == effects::ExplorerCommandBar::Glass {
+                paint(&fx.commands)
+            } else {
+                frame
+            };
+            ui.fill(Rect::new(r.x + 1.0, top - 4.0, r.w - 2.0, 11.0), 0.0, tint);
+            for j in 0..5 {
+                ui.fill(
+                    Rect::new(r.x + 8.0 + 14.0 * j as f32, top, 6.0, 4.0),
+                    1.5,
+                    ink,
+                );
+            }
+            top += 11.0;
+        }
+        let columns = match fx.header_style {
+            effects::ExplorerHeaderStyle::System => frame,
+            effects::ExplorerHeaderStyle::Glass => paint(&fx.columns),
+            effects::ExplorerHeaderStyle::Transparent => frame.fade(0.0),
+        };
+        ui.fill(
+            Rect::new(r.x + side, top - 4.0, r.w - side - 1.0, 10.0),
+            0.0,
+            columns,
+        );
+        for j in 0..3 {
+            let step = (r.w - side) / 3.0;
+            ui.fill(
+                Rect::new(r.x + side + 6.0 + step * j as f32, top, step * 0.53, 2.0),
+                1.0,
+                ink,
+            );
+        }
+        top += 10.0;
+    }
     for i in 0..4 {
-        let y = r.y + 28.0 + i as f32 * 14.0;
+        let y = top + 5.0 + i as f32 * 14.0;
         if y + 6.0 > r.b() - 6.0 {
             break;
+        }
+        if custom && i == 0 {
+            ui.fill(
+                Rect::new(r.x + 3.0, y - 4.0, side - 6.0, 12.0),
+                3.0,
+                paint(&fx.selection),
+            );
         }
         ui.fill(Rect::new(r.x + 8.0, y, side - 18.0, 4.0), 2.0, ink);
     }
@@ -79,9 +135,27 @@ fn explorer_window(ui: &mut Ui, r: Rect, alpha: f32, body: Option<Color>, active
         t.divider,
     );
     for i in 0..6 {
-        let y = r.y + 28.0 + i as f32 * 14.0;
+        let y = top + 5.0 + i as f32 * 14.0;
         if y + 6.0 > r.b() - 6.0 {
             break;
+        }
+        if custom && i < 2 {
+            let tint = if i == 0 { &fx.selection } else { &fx.hover };
+            ui.fill(
+                Rect::new(r.x + side + 3.0, y - 3.0, r.w - side - 7.0, 12.0),
+                3.0,
+                paint(tint),
+            );
+            if i == 0
+                && tint.opacity > 0
+                && fx.selection_style == effects::ExplorerSelectionStyle::FluentPill
+            {
+                ui.fill(
+                    Rect::new(r.x + side + 5.0, y - 1.0, 2.0, 8.0),
+                    1.0,
+                    Color::hex(tint.color),
+                );
+            }
         }
         let w = (r.w - side - 24.0) * if i % 2 == 0 { 0.8 } else { 0.6 };
         ui.fill(
@@ -136,6 +210,7 @@ impl App {
             Page::TaskbarFx => self.preview_taskbar(ui, r),
             Page::ContextMenu => self.preview_menu(ui, r),
             Page::InputStyle => self.preview_input(ui, r),
+            Page::WindowStyle => self.preview_window_style(ui, r),
             Page::Personalize => self.preview_window(ui, r),
             _ => {}
         }
@@ -170,6 +245,7 @@ impl App {
             inactive * see,
             body,
             false,
+            fx,
         );
         explorer_window(
             ui,
@@ -182,6 +258,7 @@ impl App {
             active * see,
             body,
             true,
+            fx,
         );
         let label = if fx.enabled {
             format!("Активное {}% · без фокуса {}%", fx.active, fx.inactive)
@@ -262,14 +339,23 @@ impl App {
             );
         };
         let center = scene.cx();
+        let border_col = (shaped && shape.border_enabled)
+            .then(|| Color::hex(shape.border_color).fade(f32::from(shape.border_opacity) / 100.0));
+        let border_w = f32::from(shape.border_width.max(1)) * 0.7;
         if shaped && shape.mode == taskbar_shape::Mode::Dock {
             let pad = f32::from(shape.dock_padding) * k + 6.0;
             let icons_w = 6.0 * 14.0;
             let island = Rect::new(center - icons_w / 2.0 - pad, y, icons_w + 2.0 * pad, h);
             ui.fill(island, radius, fill);
+            if let Some(bc) = border_col {
+                ui.stroke(island, radius, bc, border_w);
+            }
             if shape.tray_island {
                 let tray = Rect::new(scene.r() - 64.0 - gap.min(16.0), y, 56.0, h);
                 ui.fill(tray, radius, fill);
+                if let Some(bc) = border_col {
+                    ui.stroke(tray, radius, bc, border_w);
+                }
                 ui.fill(
                     Rect::new(tray.x + 10.0, tray.cy() - 2.0, 36.0, 4.0),
                     2.0,
@@ -290,6 +376,9 @@ impl App {
             let bar = Rect::new(scene.x + margin + shift, y, scene.w - 2.0 * margin, h);
             let saved = ui.push_clip(scene);
             ui.fill(bar, radius, fill);
+            if let Some(bc) = border_col {
+                ui.stroke(bar, radius, bc, border_w);
+            }
             ui.fill(
                 Rect::new(bar.r() - 50.0, bar.cy() - 2.0, 36.0, 4.0),
                 2.0,
@@ -693,6 +782,103 @@ impl App {
             },
             self.style.density.label().to_lowercase()
         );
+        ui.text(
+            Rect::new(inner.x, scene.b() + 6.0, inner.w, 20.0),
+            &label,
+            Font::CAPTION,
+            t.text2,
+            Align::Left,
+        );
+    }
+
+    fn preview_window_style(&self, ui: &mut Ui, r: Rect) {
+        let t = ui.t;
+        let ws = &self.win_style;
+        let inner = frame(ui, r, "Сторонние окна (DWM)");
+        let scene = Rect::new(inner.x, inner.y, inner.w, inner.h - 28.0);
+        desktop(ui, scene);
+
+        let dark = match ws.dark_titlebar {
+            win_styler::DarkTitlebar::ForceDark => true,
+            win_styler::DarkTitlebar::ForceLight => false,
+            win_styler::DarkTitlebar::System => t.dark,
+        };
+        let radius = if !ws.enabled {
+            8.0
+        } else {
+            match ws.corners {
+                win_styler::WinCorners::System | win_styler::WinCorners::Round => 8.0,
+                win_styler::WinCorners::RoundSmall => 4.0,
+                win_styler::WinCorners::Sharp => 0.0,
+            }
+        };
+        let mut body = Color::hex(if dark { 0x1F1F1F } else { 0xF5F5F5 });
+        if ws.enabled {
+            body = match ws.backdrop {
+                win_styler::WinBackdrop::System => body,
+                win_styler::WinBackdrop::Mica => body.mix(Color::hex(0x3B6880), 0.22),
+                win_styler::WinBackdrop::MicaAlt => body.mix(Color::hex(0x3B6880), 0.38),
+                win_styler::WinBackdrop::Acrylic => body.mix(Color::hex(0x708090), 0.30),
+            };
+        }
+        let inactive = Rect::new(
+            scene.x + 16.0,
+            scene.y + 16.0,
+            scene.w * 0.56,
+            scene.h * 0.54,
+        );
+        ui.fill(inactive, radius, body.fade(0.9));
+        if ws.enabled && ws.border_mode == win_styler::ColorMode::Custom {
+            ui.stroke(inactive, radius, Color::hex(ws.inactive_border_color), 1.5);
+        } else {
+            ui.stroke(inactive, radius, Color::WHITE.fade(0.18), 1.0);
+        }
+
+        let active_rc = Rect::new(
+            scene.x + scene.w * 0.26,
+            scene.y + scene.h * 0.30,
+            scene.w * 0.66,
+            scene.h * 0.60,
+        );
+        ui.fill(active_rc, radius, body.fade(0.96));
+        let cap_h = 22.0;
+        let cap_color = if ws.enabled && ws.caption_mode == win_styler::ColorMode::Custom {
+            Color::hex(ws.caption_color)
+        } else if dark {
+            Color::hex(0x2B2B2B)
+        } else {
+            Color::hex(0xE8E8E8)
+        };
+        ui.fill(
+            Rect::new(active_rc.x, active_rc.y, active_rc.w, cap_h),
+            radius,
+            cap_color,
+        );
+        if ws.enabled && ws.border_mode != win_styler::ColorMode::Hide {
+            let stroke = if ws.border_mode == win_styler::ColorMode::Custom {
+                Color::hex(ws.active_border_color)
+            } else {
+                Color::WHITE.fade(0.28)
+            };
+            ui.stroke(active_rc, radius, stroke, 1.5);
+        } else if !ws.enabled {
+            ui.stroke(active_rc, radius, Color::WHITE.fade(0.25), 1.0);
+        }
+        ui.fill(
+            Rect::new(active_rc.x + 10.0, active_rc.y + 9.0, 52.0, 4.0),
+            2.0,
+            if dark {
+                Color::WHITE.fade(0.7)
+            } else {
+                Color::BLACK.fade(0.7)
+            },
+        );
+
+        let label = if ws.enabled {
+            format!("{} · {}", ws.backdrop.label(), ws.corners.label())
+        } else {
+            "Стилизация сторонних окон выключена".into()
+        };
         ui.text(
             Rect::new(inner.x, scene.b() + 6.0, inner.w, 20.0),
             &label,

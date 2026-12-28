@@ -1,3 +1,4 @@
+use crate::probe::ProbeCommand;
 use crate::{network, profiles, system::wide};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -397,12 +398,17 @@ fn shell(script: &str, env: &[(&str, &str)]) -> io::Result<String> {
     }
     let path = PathBuf::from(OsString::from_wide(&buffer[..len]))
         .join(r"WindowsPowerShell\v1.0\powershell.exe");
-    let output = Command::new(path)
+    let mut command = Command::new(path);
+    command
         .creation_flags(CREATE_NO_WINDOW)
         .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
         .arg(format!("{PS_INIT}\n{script}"))
-        .envs(env.iter().copied())
-        .output()?;
+        .envs(env.iter().copied());
+    let output = if script == PS_READ {
+        command.probe_output(15)?
+    } else {
+        command.output()?
+    };
     if !output.status.success() {
         return Err(io::Error::other(
             "Клиент DNS Windows не смог выполнить запрос NRPT.",
@@ -416,11 +422,14 @@ fn read() -> io::Result<State> {
         .map_err(|_| io::Error::other("Не удалось прочитать таблицу DNS Windows."))
 }
 
-pub(crate) fn review(name: String, proposed: Option<IpAddr>) -> io::Result<Review> {
-    Ok(read()?.review(name, proposed))
+pub(crate) type Rules = Vec<(String, IpAddr)>;
+
+pub(crate) fn review(name: String, proposed: Option<IpAddr>) -> io::Result<(Review, Rules)> {
+    let state = read()?;
+    Ok((state.review(name, proposed), state.takt_rules()))
 }
 
-pub(crate) fn list_takt_rules() -> io::Result<Vec<(String, IpAddr)>> {
+pub(crate) fn list_takt_rules() -> io::Result<Rules> {
     Ok(read()?.takt_rules())
 }
 

@@ -2,6 +2,7 @@
 //! (`ms-settings:activation`, `slui.exe 3`, справка Microsoft).
 //! Неофициальные скрипты обхода лицензирования не используются.
 
+use crate::probe::ProbeCommand;
 use crate::system;
 use serde::Deserialize;
 use std::ffi::OsString;
@@ -227,7 +228,7 @@ pub(crate) fn inspect() -> LicenseSnapshot {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
-        .output();
+        .probe_output(15);
 
     match out {
         Ok(o) if o.status.success() => {

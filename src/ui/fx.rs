@@ -5,7 +5,7 @@ use super::kit::{Target, icon};
 use super::rows::{Event, Kind, Row};
 use super::work::Field;
 use super::*;
-use crate::{backdrop, effects, media, menu, profiles, shell, taskbar_shape};
+use crate::{backdrop, effects, media, menu, optimizer, shell, taskbar_shape, win_styler};
 use windows_sys::Win32::UI::Controls::Dialogs::{
     CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW,
 };
@@ -15,7 +15,7 @@ use windows_sys::Win32::UI::Shell::{
 };
 
 /// Идентификаторы строк. Диапазоны не пересекаются, чтобы события не путались.
-mod id {
+pub(super) mod id {
     pub const EX_ENABLED: u32 = 101;
     pub const EX_ACTIVE: u32 = 102;
     pub const EX_INACTIVE: u32 = 103;
@@ -38,6 +38,21 @@ mod id {
     pub const BD_RESET: u32 = 122;
     pub const BD_SEE: u32 = 123;
     pub const BD_BEHIND: u32 = 124;
+    pub const EX_DLL_ENABLED: u32 = 130;
+    pub const EX_DLL_CMDBAR: u32 = 131;
+    pub const EX_DLL_HEADER: u32 = 132;
+    pub const EX_DLL_SCROLL: u32 = 133;
+    pub const EX_DLL_SELECT: u32 = 134;
+    pub const EX_DLL_CHROME_ALPHA: u32 = 135;
+    pub const EX_DLL_TAB_ALPHA: u32 = 136;
+    pub const EX_HOVER_COLOR: u32 = 137;
+    pub const EX_HOVER_TRANSPARENCY: u32 = 138;
+    pub const EX_SELECTION_COLOR: u32 = 139;
+    pub const EX_SELECTION_TRANSPARENCY: u32 = 140;
+    pub const EX_COMMANDS_COLOR: u32 = 141;
+    pub const EX_COMMANDS_TRANSPARENCY: u32 = 142;
+    pub const EX_COLUMNS_COLOR: u32 = 143;
+    pub const EX_COLUMNS_TRANSPARENCY: u32 = 144;
     /// Строки фона панели задач идут подряд от этого номера (порядок — `BgField`).
     pub const TB_BG_BASE: u32 = 260;
     /// То же для фона контекстного меню.
@@ -62,6 +77,21 @@ mod id {
     pub const SH_INSET_TOP: u32 = 247;
     pub const SH_INSET_BOTTOM: u32 = 248;
     pub const SH_SHIFT: u32 = 249;
+    pub const SH_DYN_MAX: u32 = 250;
+    pub const SH_BORDER_ON: u32 = 251;
+    pub const SH_BORDER_COLOR: u32 = 252;
+    pub const SH_BORDER_ALPHA: u32 = 253;
+    pub const SH_BORDER_WIDTH: u32 = 254;
+    pub const SH_STRIP_TOP: u32 = 255;
+    pub const TB_BG_HOVER: u32 = 310;
+    pub const TB_BG_MAX_OWN: u32 = 311;
+    pub const TB_BG_MAX_SEE: u32 = 312;
+    pub const TB_XAML_NATIVE: u32 = 313;
+    pub const TB_XAML_HIDE_BORDER: u32 = 314;
+    pub const TB_XAML_SPACING: u32 = 315;
+    pub const TB_XAML_INDICATOR: u32 = 316;
+    pub const TB_XAML_COMPACT_TRAY: u32 = 317;
+    pub const TB_WHEEL_VOL: u32 = 318;
     pub const TB_ALIGN: u32 = 220;
     pub const TB_SEARCH: u32 = 221;
     pub const TB_TASKVIEW: u32 = 222;
@@ -77,6 +107,40 @@ mod id {
     pub const TB_ENDTASK: u32 = 232;
     pub const TB_AUTOHIDE: u32 = 233;
     pub const TB_SETTINGS: u32 = 235;
+    pub const TB_OPT_SIZE: u32 = 330;
+    pub const TB_OPT_HOVER_DELAY: u32 = 331;
+    pub const TB_OPT_LAST_ACTIVE: u32 = 332;
+    pub const TB_OPT_HIDE_EXT: u32 = 333;
+    pub const TB_OPT_HIDDEN: u32 = 334;
+    pub const TB_OPT_LAUNCH: u32 = 335;
+    pub const TB_OPT_CHECKBOX: u32 = 336;
+    pub const TB_OPT_FULLPATH: u32 = 337;
+
+    pub const WS_ENABLED: u32 = 430;
+    pub const WS_BACKDROP: u32 = 431;
+    pub const WS_DARK: u32 = 432;
+    pub const WS_CORNERS: u32 = 433;
+    pub const WS_BORDER_MODE: u32 = 434;
+    pub const WS_ACTIVE_BORDER: u32 = 435;
+    pub const WS_INACTIVE_BORDER: u32 = 436;
+    pub const WS_CAPTION_MODE: u32 = 437;
+    pub const WS_CAPTION_COLOR: u32 = 438;
+    pub const WS_SCOPE: u32 = 439;
+    pub const WS_HOTKEY_TOPMOST: u32 = 440;
+
+    pub const OPT_TIMER_1MS: u32 = 460;
+    pub const OPT_FAST_MENUS: u32 = 461;
+    pub const OPT_ZERO_DELAY: u32 = 462;
+    pub const OPT_MOUSE_ACCEL: u32 = 463;
+    pub const OPT_BING: u32 = 464;
+    pub const OPT_TIPS_ADS: u32 = 465;
+    pub const OPT_GAME_MODE: u32 = 466;
+    pub const OPT_NO_SHAKE: u32 = 467;
+    pub const OPT_FAST_SHUTDOWN: u32 = 468;
+
+    pub const OPT_PROC_BASE: u32 = 7000;
+    pub const STARTUP_TOGGLE_BASE: u32 = 8000;
+    pub const MON_PREF_BASE: u32 = 9000;
 
     pub const MENU_CLASSIC: u32 = 301;
     pub const MENU_OPENTAKT: u32 = 302;
@@ -152,12 +216,34 @@ fn pixels(value: i32, max: i32) -> Kind {
     }
 }
 
+fn explorer_paint(
+    fx: &mut effects::ExplorerFx,
+    row: u32,
+) -> Option<(&mut effects::ExplorerPaint, bool)> {
+    use id::*;
+    match row {
+        EX_HOVER_COLOR | EX_HOVER_TRANSPARENCY => Some((&mut fx.hover, row == EX_HOVER_COLOR)),
+        EX_SELECTION_COLOR | EX_SELECTION_TRANSPARENCY => {
+            Some((&mut fx.selection, row == EX_SELECTION_COLOR))
+        }
+        EX_COMMANDS_COLOR | EX_COMMANDS_TRANSPARENCY => {
+            Some((&mut fx.commands, row == EX_COMMANDS_COLOR))
+        }
+        EX_COLUMNS_COLOR | EX_COLUMNS_TRANSPARENCY => {
+            Some((&mut fx.columns, row == EX_COLUMNS_COLOR))
+        }
+        _ => None,
+    }
+}
+
 /// Новое значение ползунка по событию. Второй элемент — нужно ли сохранить сейчас.
 fn slider_range(event: Event, current: i32, min: i32, max: i32) -> Option<(i32, bool)> {
     let clamp = |value: i32| value.clamp(min, max);
     match event {
-        Event::Set(value) => Some((clamp(value), false)),
-        Event::Step(delta) => Some((clamp(current + delta), true)),
+        Event::Set(value) => Some((clamp(value), false)).filter(|(v, _)| *v != current),
+        Event::Step(delta) => {
+            Some((clamp(current.saturating_add(delta)), true)).filter(|(v, _)| *v != current)
+        }
         Event::Commit => Some((current, true)),
         Event::Activate => None,
     }
@@ -295,6 +381,15 @@ impl App {
             APP_TRANSPARENCY => icon::BACKGROUND,
             APP_DIM => icon::COLOR,
             APP_BG_ENABLED => icon::IMAGE,
+            EX_DLL_ENABLED => icon::EXPLORER,
+            TB_XAML_NATIVE | TB_WHEEL_VOL | TB_OPT_SIZE => icon::TASKBAR,
+            TB_OPT_HOVER_DELAY => icon::HISTORY,
+            TB_OPT_HIDE_EXT | TB_OPT_HIDDEN | TB_OPT_LAUNCH | TB_OPT_CHECKBOX | TB_OPT_FULLPATH => {
+                icon::EXPLORER
+            }
+            WS_ENABLED | WS_BACKDROP | WS_HOTKEY_TOPMOST => icon::DISPLAY,
+            OPT_TIMER_1MS => icon::TUNE,
+            OPT_FAST_MENUS | OPT_GAME_MODE => icon::GAME,
             _ => return None,
         })
     }
@@ -322,10 +417,20 @@ impl App {
     // ---- движок эффектов -------------------------------------------------
 
     pub(super) fn effects_tick(&mut self) {
+        if (self.win_style.has_visual_rules() && !self.hwnd.is_null())
+            || self.win_styler.styled_count() > 0
+        {
+            self.win_styler.tick(&self.win_style, self.hwnd);
+        }
+        self.sync_shell_effects(false);
+    }
+
+    pub(super) fn sync_shell_effects(&mut self, incremental: bool) {
         if !self.effects.active()
             && self.engine.touched_count() == 0
             && !self.engine.backdrop_active()
             && !self.engine.glass_active()
+            && !self.engine.shell_style_active()
         {
             self.animation_timer();
             return;
@@ -336,7 +441,16 @@ impl App {
             self.engine.glass_status(),
         );
         self.engine.set_notify(self.hwnd);
-        self.engine.tick(&self.effects, &effects::SHELL_CLASSES);
+        let was_settling = self.engine.taskbar_settling();
+        if incremental {
+            self.engine
+                .apply_changes(&self.effects, &effects::SHELL_CLASSES);
+        } else {
+            self.engine.tick(&self.effects, &effects::SHELL_CLASSES);
+        }
+        if was_settling != self.engine.taskbar_settling() {
+            self.effects_timer();
+        }
         self.animation_timer();
         if before
             != (
@@ -382,11 +496,11 @@ impl App {
     /// Запускает или останавливает таймер движка. На время полноэкранного приложения
     /// движок молчит и ничего не трогает.
     pub(super) fn effects_timer(&mut self) {
-        let want = self.effects.active() && !self.fullscreen;
-        let interval = if self.effects.wants_fast_tick() {
-            120
+        let want = (self.effects.active() || self.win_style.has_visual_rules()) && !self.fullscreen;
+        let interval = if self.effects.wants_fast_tick() || self.engine.taskbar_settling() {
+            220
         } else {
-            400
+            1000
         };
         if want && self.effects_interval != interval {
             if unsafe { SetTimer(self.hwnd, EFFECTS_TIMER, interval, None) } != 0 {
@@ -398,16 +512,86 @@ impl App {
         }
     }
 
-    pub(super) fn effects_changed(&mut self, save: bool) {
-        self.effects.sanitize();
-        if save {
-            let result = self.effects.save();
-            if let Err(error) = result {
-                self.feedback = Some((true, format!("Настройки эффектов не сохранены. {error}")));
+    /// В каждый момент пишется один снимок, следующий заменяется последним
+    /// подтверждённым выбором. Черновое положение ползунка в файл не попадает.
+    pub(super) fn save_effects_async(&mut self) {
+        if self.effects_writer.is_some() {
+            return;
+        }
+        let Some(snapshot) = self.effects_save_pending.take() else {
+            return;
+        };
+        match work::spawn(self.hwnd, work::EFFECTS_WRITE, move || snapshot.save()) {
+            Ok(job) => self.effects_writer = Some(job),
+            Err(error) => {
+                self.feedback = Some((
+                    true,
+                    format!("Не удалось запустить сохранение эффектов. {error}"),
+                ));
+                self.invalidate();
             }
         }
-        // Сначала проход (он и вернёт окна при отключении), затем таймер.
-        self.effects_tick();
+    }
+
+    /// Перед выходом и синхронным откатом из журнала исключаем позднюю
+    /// перезапись новой конфигурации предыдущей фоновой операцией.
+    pub(super) fn flush_effects(&mut self) -> io::Result<()> {
+        if let Some(writer) = &self.effects_writer {
+            let result = match writer.recv_timeout(Duration::from_secs(3)) {
+                Ok(result) => result,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    Err(io::Error::other("Сохранение эффектов прервано."))
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "Не удалось дождаться сохранения эффектов.",
+                    ));
+                }
+            };
+            self.effects_writer = None;
+            if self.effects_save_pending.is_none() {
+                return result;
+            }
+        }
+        if let Some(snapshot) = &self.effects_save_pending {
+            snapshot.save()?;
+            self.effects_save_pending = None;
+        }
+        Ok(())
+    }
+
+    pub(super) fn effects_changed(&mut self, save: bool) {
+        self.effects.sanitize();
+        // Окно рисует ползунок сразу, а оболочка получает последнее значение
+        // за интервал. При отпускании применяем остаток без ожидания таймера.
+        if !save && !self.hwnd.is_null() && matches!(self.ui.drag, Some(kit::Drag::Slider { .. })) {
+            if !self.effects_preview_pending {
+                self.effects_preview_pending =
+                    unsafe { SetTimer(self.hwnd, EFFECTS_PREVIEW_TIMER, 32, None) } != 0;
+            }
+            if self.effects_preview_pending {
+                return;
+            }
+        }
+        if std::mem::take(&mut self.effects_preview_pending) {
+            unsafe { KillTimer(self.hwnd, EFFECTS_PREVIEW_TIMER) };
+        }
+        if save {
+            self.effects_save_pending = Some(self.effects.clone());
+            if (self.hwnd.is_null()
+                || unsafe { SetTimer(self.hwnd, EFFECTS_SAVE_TIMER, 250, None) } == 0)
+                && let Err(error) = self.flush_effects()
+            {
+                self.feedback = Some((true, format!("Настройки эффектов не сохранены. {error}")));
+            }
+            self.wheel_volume
+                .set_enabled(self.effects.taskbar.wheel_volume);
+            self.sync_shell_effects(true);
+        } else {
+            self.sync_global_hooks();
+            self.effects_tick();
+        }
         self.effects_timer();
     }
 
@@ -510,6 +694,156 @@ impl App {
             if let Some(error) = status.error {
                 rows.push(Row::info(format!("Изображение не показано. {error}")));
             }
+        }
+        rows.extend([
+            Row::expander("Оформление элементов Проводника", true),
+            Row::new(
+                EX_DLL_ENABLED,
+                "Оформлять элементы Проводника",
+                "Включает цвета и стили ниже через takt_tap.dll. Собственный фон окна работает отдельно.",
+                Kind::Toggle(fx.dll_enhance),
+            ),
+            Row::new(
+                EX_DLL_CMDBAR,
+                "Панель команд",
+                "Строка с кнопками «Создать», «Сортировать» и «Просмотреть».",
+                Kind::Choice(fx.command_bar.label().into()),
+            )
+            .enabled_if(fx.dll_enhance),
+            Row::new(
+                EX_DLL_HEADER,
+                "Панель заголовков колонок",
+                "Имя | Дата изменения | Тип | Размер — без чёрной заливки и обрезанного шеврона.",
+                Kind::Choice(fx.header_style.label().into()),
+            )
+            .enabled_if(fx.dll_enhance),
+            Row::new(
+                EX_DLL_SCROLL,
+                "Полосы прокрутки и дерево",
+                "Тонкий скроллбар Fluent вместо серого системного.",
+                Kind::Choice(fx.scrollbar_style.label().into()),
+            )
+            .enabled_if(fx.dll_enhance),
+            Row::new(
+                EX_DLL_SELECT,
+                "Подсветка выделения и наведения",
+                "Для папок в дереве навигации и элементов списка файлов.",
+                Kind::Choice(fx.selection_style.label().into()),
+            )
+            .enabled_if(fx.dll_enhance),
+            Row::new(
+                EX_DLL_CHROME_ALPHA,
+                "Плотность стекла адресной строки",
+                "Тонировка области пути над панелью команд.",
+                Kind::Slider {
+                    value: i32::from(fx.chrome_alpha),
+                    min: 0,
+                    max: 160,
+                    unit: "",
+                },
+            )
+            .enabled_if(fx.dll_enhance),
+            Row::new(
+                EX_DLL_TAB_ALPHA,
+                "Выделение активной вкладки",
+                "Плотность фона выбранной вкладки.",
+                Kind::Slider {
+                    value: i32::from(fx.selected_tab_alpha),
+                    min: 16,
+                    max: 180,
+                    unit: "",
+                },
+            )
+            .enabled_if(fx.dll_enhance),
+        ]);
+        rows.push(Row::expander("Цвета и прозрачность", true));
+        let selection = fx.selection_style != effects::ExplorerSelectionStyle::System;
+        for (color_id, alpha_id, label, setting, available, hint) in [
+            (
+                EX_HOVER_COLOR,
+                EX_HOVER_TRANSPARENCY,
+                "наведения",
+                &fx.hover,
+                selection
+                    || fx.header_style != effects::ExplorerHeaderStyle::System
+                    || fx.command_bar == effects::ExplorerCommandBar::Glass,
+                "Для подсветки папок выберите «Пилюля Fluent» или «Мягкое стекло».",
+            ),
+            (
+                EX_SELECTION_COLOR,
+                EX_SELECTION_TRANSPARENCY,
+                "выделения",
+                &fx.selection,
+                selection,
+                "Выберите «Пилюля Fluent» или «Мягкое стекло».",
+            ),
+            (
+                EX_COMMANDS_COLOR,
+                EX_COMMANDS_TRANSPARENCY,
+                "панели команд",
+                &fx.commands,
+                fx.command_bar == effects::ExplorerCommandBar::Glass,
+                "Выберите «Стеклянная» для панели команд.",
+            ),
+            (
+                EX_COLUMNS_COLOR,
+                EX_COLUMNS_TRANSPARENCY,
+                "заголовков колонок",
+                &fx.columns,
+                fx.header_style == effects::ExplorerHeaderStyle::Glass,
+                "Выберите «Стекло» для заголовков колонок.",
+            ),
+        ] {
+            let enabled = fx.dll_enhance && available;
+            let why = if fx.dll_enhance {
+                hint
+            } else {
+                "Включите «Оформлять элементы Проводника»."
+            };
+            rows.push(
+                Row::new(
+                    color_id,
+                    format!("Цвет {label}"),
+                    if enabled {
+                        "Выберите оттенок заливки."
+                    } else {
+                        why
+                    },
+                    Kind::Color(setting.color),
+                )
+                .enabled_if(enabled),
+            );
+            rows.push(
+                Row::new(
+                    alpha_id,
+                    format!("Прозрачность {label}"),
+                    if enabled {
+                        "100% скрывает заливку."
+                    } else {
+                        why
+                    },
+                    percent(100 - setting.opacity),
+                )
+                .enabled_if(enabled),
+            );
+        }
+        if fx.dll_enhance {
+            let st = self.engine.dll_status();
+            rows.push(Row::info(if let Some(err) = st.error {
+                format!("takt_tap.dll: {err}")
+            } else {
+                format!(
+                    "takt_tap.dll · UxTheme {} · окон {} · списков и заголовков {} · свойств WinUI 3 {}",
+                    if st.uxtheme_hooked {
+                        "перехвачен"
+                    } else {
+                        "ожидание"
+                    },
+                    st.subclassed_explorers,
+                    st.subclassed_headers,
+                    st.winui3_styled_nodes,
+                )
+            }));
         }
         rows.extend([
             Row::header("Вид Проводника"),
@@ -799,11 +1133,22 @@ impl App {
         let activate = event == Event::Activate;
         match field {
             BgField::Enabled | BgField::Animate | BgField::Behind if activate => {
-                let bd = self.layer_mut(target);
-                match field {
-                    BgField::Enabled => bd.enabled ^= true,
-                    BgField::Animate => bd.animate ^= true,
-                    _ => bd.blur_behind ^= true,
+                let mut auto_dll = false;
+                {
+                    let bd = self.layer_mut(target);
+                    match field {
+                        BgField::Enabled => {
+                            bd.enabled ^= true;
+                            if target == BgTarget::Explorer && bd.enabled {
+                                auto_dll = true;
+                            }
+                        }
+                        BgField::Animate => bd.animate ^= true,
+                        _ => bd.blur_behind ^= true,
+                    }
+                }
+                if auto_dll {
+                    self.effects.explorer.dll_enhance = true;
                 }
                 self.effects_changed(true);
             }
@@ -874,6 +1219,32 @@ impl App {
         let mut rows = self.background_rows(BgTarget::Taskbar);
         if own_background {
             let glass = self.engine.glass_status();
+            rows.extend([
+                Row::new(
+                    TB_BG_HOVER,
+                    "Проявлять фон при наведении",
+                    "Делает свой фон плотнее, когда курсор над панелью задач.",
+                    Kind::Toggle(fx.bg_reveal_on_hover),
+                ),
+                Row::new(
+                    TB_BG_MAX_OWN,
+                    "Своя прозрачность при развёрнутом окне",
+                    "Когда на том же мониторе окно развёрнуто на весь экран.",
+                    Kind::Toggle(fx.bg_maximized_own),
+                ),
+                Row::new(
+                    TB_BG_MAX_SEE,
+                    "Прозрачность фона при развёрнутом окне",
+                    "Меньше процентов — плотнее фон на весь экран.",
+                    Kind::Slider {
+                        value: i32::from(fx.bg_maximized_see_through),
+                        min: 0,
+                        max: i32::from(backdrop::Settings::MAX_SEE_THROUGH),
+                        unit: "%",
+                    },
+                )
+                .enabled_if(fx.bg_maximized_own),
+            ]);
             rows.push(Row::info(format!(
                 "Панелей с фоном: {} · видно: {}{}{}",
                 glass.overlays,
@@ -998,14 +1369,120 @@ impl App {
                 Kind::Toggle(shape.tray_island),
             )
             .enabled_if(shaped && dock),
+            Row::new(
+                SH_DYN_MAX,
+                "Возвращать полную ширину для развёрнутых окон",
+                shape_hint("Автоматически убирает островки, когда окно на мониторе развёрнуто.", None),
+                Kind::Toggle(shape.dynamic_maximized),
+            )
+            .enabled_if(shaped),
+            Row::new(
+                SH_BORDER_ON,
+                "Тонкая рамка (контур) островов",
+                "Добавляет контур вокруг скруглённой панели или дока (видно со «Своим фоном»).",
+                Kind::Toggle(shape.border_enabled),
+            )
+            .enabled_if(shaped),
+            Row::new(
+                SH_BORDER_COLOR,
+                "Цвет контура островов",
+                "Обычно белый с низкой плотностью в тёмной теме.",
+                Kind::Color(shape.border_color),
+            )
+            .enabled_if(shaped && shape.border_enabled),
+            Row::new(
+                SH_BORDER_ALPHA,
+                "Плотность контура",
+                "От 10% до 100%.",
+                Kind::Slider {
+                    value: i32::from(shape.border_opacity),
+                    min: 10,
+                    max: 100,
+                    unit: "%",
+                },
+            )
+            .enabled_if(shaped && shape.border_enabled),
+            Row::new(
+                SH_BORDER_WIDTH,
+                "Толщина контура",
+                "От 1 до 3 px.",
+                Kind::Slider {
+                    value: i32::from(shape.border_width),
+                    min: 1,
+                    max: 3,
+                    unit: " px",
+                },
+            )
+            .enabled_if(shaped && shape.border_enabled),
+            Row::new(
+                SH_STRIP_TOP,
+                "Скрывать верхнюю 1px-полосу панели",
+                "Убирает светлую разделительную линию Windows на верхнем краю панели (со «Своим фоном»).",
+                Kind::Toggle(shape.strip_top_line),
+            ),
             Row::info(
-                "Форма не меняется, пока включено автоскрытие панели или панель стоит сбоку.",
+                "Автоскрытие поддерживается со «Своим фоном». Обрезка формы действует при закреплённой панели.",
             ),
         ]);
         if live || shaped {
             rows.push(Row::info(format!(
                 "Панелей найдено: {} · прозрачность: {} · форма: {}",
                 stats.taskbars_found, stats.taskbars_applied, stats.taskbars_shaped
+            )));
+        }
+        rows.extend([
+            Row::expander("XAML-стилизация и управление (takt_tap.dll)", true),
+            Row::new(
+                TB_XAML_NATIVE,
+                "Нативная XAML-стилизация панели (UWP)",
+                "Меняет системную заливку, индикаторы приложений, отступы значков и убирает 1px границу внутри Explorer.",
+                Kind::Toggle(fx.xaml_native),
+            ),
+            Row::new(
+                TB_XAML_HIDE_BORDER,
+                "Скрывать системную границу XAML",
+                "Убирает BackgroundStroke внутри разметки Windows 11.",
+                Kind::Toggle(fx.xaml_hide_border),
+            )
+            .enabled_if(fx.xaml_native),
+            Row::new(
+                TB_XAML_SPACING,
+                "Отступ между значками",
+                "Расстояние по горизонтали для TaskListButton.",
+                Kind::Slider {
+                    value: i32::from(fx.xaml_icon_spacing),
+                    min: -4,
+                    max: 16,
+                    unit: " px",
+                },
+            )
+            .enabled_if(fx.xaml_native),
+            Row::new(
+                TB_XAML_INDICATOR,
+                "Индикатор запущенных приложений",
+                "Внешний вид полоски под активными окнами.",
+                Kind::Choice(fx.xaml_indicator.label().into()),
+            )
+            .enabled_if(fx.xaml_native),
+            Row::new(
+                TB_XAML_COMPACT_TRAY,
+                "Компактный системный трей",
+                "Уменьшает внутренние поля SystemTrayFrame.",
+                Kind::Toggle(fx.xaml_compact_tray),
+            )
+            .enabled_if(fx.xaml_native),
+            Row::new(
+                TB_WHEEL_VOL,
+                "Громкость колёсиком мыши над панелью",
+                "Прокрутка над панелью задач регулирует громкость, средняя кнопка — звук вкл./выкл.",
+                Kind::Toggle(fx.wheel_volume),
+            ),
+        ]);
+        if fx.xaml_native {
+            let st = self.engine.dll_status();
+            rows.push(Row::info(format!(
+                "UWP XAML панель: деревьев {} · стилизовано узлов {}",
+                st.uwp_trees, st.uwp_taskbar_nodes
             )));
         }
         rows.extend([
@@ -1194,6 +1671,83 @@ impl App {
                         "Нажатие у правого края панели сворачивает окна.",
                         Kind::Toggle(s.show_desktop_corner),
                     ),
+                    Row::header("Размер, задержки и Проводник"),
+                    Row::new(
+                        TB_OPT_SIZE,
+                        "Размер панели задач",
+                        "Маленькая, обычная или крупная панель (`TaskbarSi`).",
+                        Kind::Choice(
+                            match s.taskbar_size {
+                                0 => "Маленькая",
+                                2 => "Крупная",
+                                _ => "Обычная",
+                            }
+                            .into(),
+                        ),
+                    ),
+                    Row::new(
+                        TB_OPT_HOVER_DELAY,
+                        "Задержка предпросмотра при наведении",
+                        "Через сколько миллисекунд всплывает эскиз окна.",
+                        Kind::Choice(
+                            match s.hover_preview_delay {
+                                0..=100 => "Мгновенно (0 мс)",
+                                101..=800 => "Обычно (400 мс)",
+                                _ => "Медленно (1500 мс)",
+                            }
+                            .into(),
+                        ),
+                    ),
+                    Row::new(
+                        TB_OPT_LAST_ACTIVE,
+                        "Клик открывает последнее активное окно",
+                        "Удобно переключает группу окон без миниатюр (`LastActiveClick`).",
+                        Kind::Toggle(s.last_active_click),
+                    ),
+                    Row::new(
+                        TB_OPT_HIDE_EXT,
+                        "Скрывать расширения известных файлов",
+                        "Отключите, чтобы видеть .exe, .dll и .json целиком.",
+                        Kind::Toggle(s.hide_file_ext),
+                    ),
+                    Row::new(
+                        TB_OPT_HIDDEN,
+                        "Скрытые файлы и папки",
+                        "Отображение системных/скрытых файлов в Проводнике.",
+                        Kind::Choice(
+                            if s.show_hidden == 1 {
+                                "Показывать"
+                            } else {
+                                "Скрывать"
+                            }
+                            .into(),
+                        ),
+                    ),
+                    Row::new(
+                        TB_OPT_LAUNCH,
+                        "Открывать Проводник на разделе",
+                        "Стартовая страница новых вкладок Проводника.",
+                        Kind::Choice(
+                            if s.launch_to == 1 {
+                                "Этот компьютер"
+                            } else {
+                                "Главная"
+                            }
+                            .into(),
+                        ),
+                    ),
+                    Row::new(
+                        TB_OPT_CHECKBOX,
+                        "Флажки для выбора элементов",
+                        "Чекбоксы при наведении на файлы и папки (`AutoCheckSelect`).",
+                        Kind::Toggle(s.auto_check_select),
+                    ),
+                    Row::new(
+                        TB_OPT_FULLPATH,
+                        "Полный путь в заголовке Проводника",
+                        "Показывать полный путь папки в заголовке (`FullPath`).",
+                        Kind::Toggle(s.full_path_title),
+                    ),
                 ]);
             }
             None => rows.push(Row::info("Параметры панели Windows сейчас недоступны.")),
@@ -1328,6 +1882,10 @@ impl App {
             Page::TrayIcons => self.tray_event(row, event),
             Page::ContextMenu => self.menu_event(row, event),
             Page::Personalize => self.personalize_event(row, event),
+            Page::WindowStyle => self.window_style_event(row, event),
+            Page::Optimizer => self.optimizer_event(row, event),
+            Page::Startup => self.startup_event(row, event),
+            Page::Appearance => self.displays_event(row, event),
             _ => {}
         }
         self.invalidate();
@@ -1543,6 +2101,396 @@ impl App {
     }
 
     /// Всплывающее меню выбора под строкой. `Step` переключает соседний вариант.
+    pub(super) fn rows_window_style(&self) -> Vec<Row> {
+        use id::*;
+        let ws = &self.win_style;
+        let on = ws.enabled;
+        let mut rows = vec![
+            Row::header("Глобальный стиль сторонних окон (DWM)"),
+            Row::new(
+                WS_ENABLED,
+                "Применять стиль к окнам программ",
+                "Меняет материал, углы, заголовок и рамки сторонних окон, пока запущен Такт. При выходе всё возвращается.",
+                Kind::Toggle(on),
+            ),
+            Row::new(
+                WS_SCOPE,
+                "Область действия",
+                "Применять ко всем видимым окнам или только к активному окну.",
+                Kind::Choice(ws.scope.label().into()),
+            )
+            .enabled_if(on),
+            Row::new(
+                WS_BACKDROP,
+                "Материал подложки окна",
+                "Принудительно задаёт Mica, Mica Alt или Акрил через DWM.",
+                Kind::Choice(ws.backdrop.label().into()),
+            )
+            .enabled_if(on),
+            Row::new(
+                WS_DARK,
+                "Тёмный/светлый заголовок",
+                "Переопределяет цвет шапки у классических Win32-приложений.",
+                Kind::Choice(ws.dark_titlebar.label().into()),
+            )
+            .enabled_if(on),
+            Row::new(
+                WS_CORNERS,
+                "Скругление углов окон",
+                "Обычные, малый радиус или острые углы.",
+                Kind::Choice(ws.corners.label().into()),
+            )
+            .enabled_if(on),
+            Row::header("Рамки и заголовок"),
+            Row::new(
+                WS_BORDER_MODE,
+                "Режим рамки окон",
+                "Свой цвет активной/неактивной рамки или полное скрытие границ (Windows 11).",
+                Kind::Choice(ws.border_mode.label().into()),
+            )
+            .enabled_if(on),
+            Row::new(
+                WS_ACTIVE_BORDER,
+                "Цвет рамки активного окна",
+                "Подсвечивает окно в фокусе.",
+                Kind::Color(ws.active_border_color),
+            )
+            .enabled_if(on && ws.border_mode == win_styler::ColorMode::Custom),
+            Row::new(
+                WS_INACTIVE_BORDER,
+                "Цвет рамки неактивных окон",
+                "Приглушённый цвет остальных окон.",
+                Kind::Color(ws.inactive_border_color),
+            )
+            .enabled_if(on && ws.border_mode == win_styler::ColorMode::Custom),
+            Row::new(
+                WS_CAPTION_MODE,
+                "Цвет полосы заголовка",
+                "Кастомный цвет заголовка окна (DWMWA_CAPTION_COLOR).",
+                Kind::Choice(ws.caption_mode.label().into()),
+            )
+            .enabled_if(on),
+            Row::new(
+                WS_CAPTION_COLOR,
+                "Цвет заголовка",
+                "Применяется к верхней полосе окна.",
+                Kind::Color(ws.caption_color),
+            )
+            .enabled_if(on && ws.caption_mode == win_styler::ColorMode::Custom),
+            Row::header("Управление окнами"),
+            Row::new(
+                WS_HOTKEY_TOPMOST,
+                "Горячая клавиша «Поверх всех окон» (Ctrl+Alt+T)",
+                "Нажатие Ctrl+Alt+T закрепляет или открепляет активное окно поверх остальных.",
+                Kind::Toggle(ws.hotkey_topmost),
+            ),
+        ];
+        if on || self.win_styler.pinned_count() > 0 {
+            rows.push(Row::info(format!(
+                "Стилизовано окон: {} · закреплено поверх всех: {}",
+                self.win_styler.styled_count(),
+                self.win_styler.pinned_count()
+            )));
+        }
+        rows
+    }
+
+    fn window_style_event(&mut self, row: u32, event: Event) {
+        use id::*;
+        let activate = event == Event::Activate;
+        let mut save = false;
+        match row {
+            WS_ENABLED if activate => {
+                self.win_style.enabled ^= true;
+                save = true;
+            }
+            WS_HOTKEY_TOPMOST if activate => {
+                self.win_style.hotkey_topmost ^= true;
+                save = true;
+            }
+            WS_SCOPE => {
+                let labels = win_styler::StyleScope::ALL.map(win_styler::StyleScope::label);
+                let cur = win_styler::StyleScope::ALL
+                    .iter()
+                    .position(|v| *v == self.win_style.scope)
+                    .unwrap_or(0);
+                if let Some(i) = self.choose(row, &labels, cur, event) {
+                    self.win_style.scope = win_styler::StyleScope::ALL[i];
+                    save = true;
+                }
+            }
+            WS_BACKDROP => {
+                let labels = win_styler::WinBackdrop::ALL.map(win_styler::WinBackdrop::label);
+                let cur = win_styler::WinBackdrop::ALL
+                    .iter()
+                    .position(|v| *v == self.win_style.backdrop)
+                    .unwrap_or(0);
+                if let Some(i) = self.choose(row, &labels, cur, event) {
+                    self.win_style.backdrop = win_styler::WinBackdrop::ALL[i];
+                    save = true;
+                }
+            }
+            WS_DARK => {
+                let labels = win_styler::DarkTitlebar::ALL.map(win_styler::DarkTitlebar::label);
+                let cur = win_styler::DarkTitlebar::ALL
+                    .iter()
+                    .position(|v| *v == self.win_style.dark_titlebar)
+                    .unwrap_or(0);
+                if let Some(i) = self.choose(row, &labels, cur, event) {
+                    self.win_style.dark_titlebar = win_styler::DarkTitlebar::ALL[i];
+                    save = true;
+                }
+            }
+            WS_CORNERS => {
+                let labels = win_styler::WinCorners::ALL.map(win_styler::WinCorners::label);
+                let cur = win_styler::WinCorners::ALL
+                    .iter()
+                    .position(|v| *v == self.win_style.corners)
+                    .unwrap_or(0);
+                if let Some(i) = self.choose(row, &labels, cur, event) {
+                    self.win_style.corners = win_styler::WinCorners::ALL[i];
+                    save = true;
+                }
+            }
+            WS_BORDER_MODE => {
+                let labels = win_styler::ColorMode::BORDER_ALL.map(win_styler::ColorMode::label);
+                let cur = win_styler::ColorMode::BORDER_ALL
+                    .iter()
+                    .position(|v| *v == self.win_style.border_mode)
+                    .unwrap_or(0);
+                if let Some(i) = self.choose(row, &labels, cur, event) {
+                    self.win_style.border_mode = win_styler::ColorMode::BORDER_ALL[i];
+                    save = true;
+                }
+            }
+            WS_CAPTION_MODE => {
+                let labels = win_styler::ColorMode::CAPTION_ALL.map(win_styler::ColorMode::label);
+                let cur = win_styler::ColorMode::CAPTION_ALL
+                    .iter()
+                    .position(|v| *v == self.win_style.caption_mode)
+                    .unwrap_or(0);
+                if let Some(i) = self.choose(row, &labels, cur, event) {
+                    self.win_style.caption_mode = win_styler::ColorMode::CAPTION_ALL[i];
+                    save = true;
+                }
+            }
+            WS_ACTIVE_BORDER if activate => {
+                if let Some(c) = self.pick_color(self.win_style.active_border_color) {
+                    self.win_style.active_border_color = c;
+                    save = true;
+                }
+            }
+            WS_INACTIVE_BORDER if activate => {
+                if let Some(c) = self.pick_color(self.win_style.inactive_border_color) {
+                    self.win_style.inactive_border_color = c;
+                    save = true;
+                }
+            }
+            WS_CAPTION_COLOR if activate => {
+                if let Some(c) = self.pick_color(self.win_style.caption_color) {
+                    self.win_style.caption_color = c;
+                    save = true;
+                }
+            }
+            _ => {}
+        }
+        if save {
+            self.win_style.sanitize();
+            if let Err(err) = self.win_style.save() {
+                self.feedback = Some((true, format!("Не удалось сохранить стили окон: {err}")));
+            }
+            self.effects_changed(false);
+        }
+    }
+
+    pub(super) fn rows_optimizer(&self) -> Vec<Row> {
+        use id::*;
+        let mut rows = vec![
+            Row::header("Отклик в реальном времени (до выхода из Такта)"),
+            Row::new(
+                OPT_TIMER_1MS,
+                "Таймер высокой точности (1 мс)",
+                "Вызывает timeBeginPeriod(1): снижает джиттер ввода, кадров и аудио. Автоматически снимается при выходе.",
+                Kind::Toggle(self.high_res_timer.is_active()),
+            ),
+            Row::header("Твики отзывчивости Windows (HKCU, с откатом)"),
+        ];
+        if let Some(d) = self.opt_draft {
+            rows.extend([
+                Row::new(
+                    OPT_FAST_MENUS,
+                    "Мгновенное открытие меню (MenuShowDelay = 20 мс)",
+                    "Убирает 400-мс задержку при открытии вложенных меню.",
+                    Kind::Toggle(d.fast_menus),
+                ),
+                Row::new(
+                    OPT_ZERO_DELAY,
+                    "Нулевая задержка автозапуска (StartupDelayInMSec = 0)",
+                    "Программы после входа стартуют без искусственной паузы.",
+                    Kind::Toggle(d.zero_startup_delay),
+                ),
+                Row::new(
+                    OPT_MOUSE_ACCEL,
+                    "Отключить акселерацию мыши (1:1 ввод)",
+                    "Отключает «Повышенную точность установки указателя».",
+                    Kind::Toggle(d.disable_mouse_accel),
+                ),
+                Row::new(
+                    OPT_BING,
+                    "Отключить веб-поиск Bing в меню «Пуск»",
+                    "Убирает сетевые запросы и задержку при локальном поиске.",
+                    Kind::Toggle(d.disable_bing_search),
+                ),
+                Row::new(
+                    OPT_TIPS_ADS,
+                    "Отключить советы и рекомендации Windows",
+                    "Выключает рекламные блоки ContentDeliveryManager.",
+                    Kind::Toggle(d.disable_tips_ads),
+                ),
+                Row::new(
+                    OPT_GAME_MODE,
+                    "Игровой режим Windows",
+                    "Приоритизирует полноэкранные игры (AutoGameModeEnabled).",
+                    Kind::Toggle(d.game_mode),
+                ),
+                Row::new(
+                    OPT_NO_SHAKE,
+                    "Отключить Aero Shake (сворачивание при встряхивании)",
+                    "Перетаскивание окна не сворачивает остальные окна.",
+                    Kind::Toggle(d.disable_shake),
+                ),
+                Row::new(
+                    OPT_FAST_SHUTDOWN,
+                    "Ускорить закрытие зависших программ (2 с)",
+                    "WaitToKillAppTimeout = 2000 мс вместо 20 000 мс.",
+                    Kind::Toggle(d.fast_app_shutdown),
+                ),
+            ]);
+        } else {
+            rows.push(Row::info("Не удалось прочитать параметры оптимизации."));
+        }
+        rows
+    }
+
+    fn optimizer_event(&mut self, row: u32, event: Event) {
+        use id::*;
+        if event != Event::Activate {
+            return;
+        }
+        if row == OPT_TIMER_1MS {
+            let next = !self.high_res_timer.is_active();
+            let active = self.high_res_timer.set_enabled(next);
+            self.feedback = Some((
+                false,
+                if active {
+                    "Таймер Windows переключён на 1 мс."
+                } else {
+                    "Системное разрешение таймера восстановлено."
+                }
+                .into(),
+            ));
+            return;
+        }
+        if row >= OPT_PROC_BASE {
+            let idx = (row - OPT_PROC_BASE) as usize;
+            if let Some(p) = self.opt_procs.get_mut(idx) {
+                let pid = p.pid;
+                let next_eco = !p.eco_mode;
+                p.eco_mode = next_eco;
+                let res = optimizer::set_process_eco(pid, next_eco);
+                if res.is_err()
+                    && let Some(p) = self.opt_procs.get_mut(idx)
+                {
+                    p.eco_mode = !next_eco;
+                }
+                self.report(
+                    res,
+                    if next_eco {
+                        "Для процесса включён режим EcoQoS."
+                    } else {
+                        "Процессу возвращён обычный приоритет."
+                    },
+                );
+            }
+            return;
+        }
+        if let Some(d) = &mut self.opt_draft {
+            let flag = match row {
+                OPT_FAST_MENUS => &mut d.fast_menus,
+                OPT_ZERO_DELAY => &mut d.zero_startup_delay,
+                OPT_MOUSE_ACCEL => &mut d.disable_mouse_accel,
+                OPT_BING => &mut d.disable_bing_search,
+                OPT_TIPS_ADS => &mut d.disable_tips_ads,
+                OPT_GAME_MODE => &mut d.game_mode,
+                OPT_NO_SHAKE => &mut d.disable_shake,
+                OPT_FAST_SHUTDOWN => &mut d.fast_app_shutdown,
+                _ => return,
+            };
+            *flag = !*flag;
+        }
+    }
+
+    fn startup_event(&mut self, row: u32, event: Event) {
+        if event != Event::Activate || row < id::STARTUP_TOGGLE_BASE {
+            return;
+        }
+        let idx = (row - id::STARTUP_TOGGLE_BASE) as usize;
+        if let Some(item) = self.startup.get(idx)
+            && item.can_toggle
+        {
+            let target = !item.enabled;
+            let name = item.name.clone();
+            let res = system::toggle_startup(&name, target);
+            (self.startup, self.startup_partial) = system::startup();
+            self.report(
+                res,
+                if target {
+                    "Запись автозагрузки включена."
+                } else {
+                    "Запись автозагрузки отключена (без удаления)."
+                },
+            );
+        }
+    }
+
+    fn displays_event(&mut self, row: u32, event: Event) {
+        if row < id::MON_PREF_BASE {
+            return;
+        }
+        let idx = (row - id::MON_PREF_BASE) as usize;
+        let Some(m) = self.monitors.get(idx).cloned() else {
+            return;
+        };
+        let cur_pref = self
+            .monitor_store
+            .profiles
+            .iter()
+            .find(|p| p.device_path == m.device_path)
+            .map_or("system", |p| p.taskbar_preference.as_str());
+        let opts = [
+            ("Как в настройках панели", "system"),
+            ("Всегда эффекты", "always"),
+            ("Никогда не трогать", "never"),
+        ];
+        let labels = [opts[0].0, opts[1].0, opts[2].0];
+        let cur = opts.iter().position(|o| o.1 == cur_pref).unwrap_or(0);
+        if let Some(chosen) = self.choose(row, &labels, cur, event) {
+            if let Some(p) = self
+                .monitor_store
+                .profiles
+                .iter_mut()
+                .find(|p| p.device_path == m.device_path)
+            {
+                p.taskbar_preference = opts[chosen].1.into();
+            }
+            let res = self.monitor_store.save();
+            self.sync_global_hooks();
+            self.effects_changed(false);
+            self.report(res, "Правило панели задач для монитора сохранено.");
+        }
+    }
+
+    /// Всплывающее меню выбора под строкой. `Step` переключает соседний вариант.
     fn choose(&self, row: u32, labels: &[&str], current: usize, event: Event) -> Option<usize> {
         match event {
             Event::Step(delta) => {
@@ -1591,6 +2539,96 @@ impl App {
             EX_SKIP_MAX if event == Event::Activate => {
                 self.effects.explorer.skip_maximized ^= true;
                 self.effects_changed(true);
+            }
+            EX_DLL_ENABLED if event == Event::Activate => {
+                self.effects.explorer.dll_enhance ^= true;
+                self.effects_changed(true);
+            }
+            EX_HOVER_COLOR..=EX_COLUMNS_TRANSPARENCY if self.effects.explorer.dll_enhance => {
+                let Some((paint, is_color)) = explorer_paint(&mut self.effects.explorer, row)
+                else {
+                    return;
+                };
+                if is_color {
+                    let current = paint.color;
+                    if event == Event::Activate
+                        && let Some(color) = self.pick_color(current)
+                        && let Some((setting, _)) = explorer_paint(&mut self.effects.explorer, row)
+                    {
+                        setting.color = color;
+                        self.effects_changed(true);
+                    }
+                } else if let Some((value, save)) = slider(event, 100 - paint.opacity, 0) {
+                    paint.opacity = 100 - value;
+                    self.effects_changed(save);
+                }
+            }
+            EX_DLL_CMDBAR => {
+                let labels =
+                    effects::ExplorerCommandBar::ALL.map(effects::ExplorerCommandBar::label);
+                let cur = effects::ExplorerCommandBar::ALL
+                    .iter()
+                    .position(|v| *v == self.effects.explorer.command_bar)
+                    .unwrap_or(0);
+                if let Some(i) = self.choose(row, &labels, cur, event) {
+                    self.effects.explorer.command_bar = effects::ExplorerCommandBar::ALL[i];
+                    self.effects_changed(true);
+                }
+            }
+            EX_DLL_HEADER => {
+                let labels =
+                    effects::ExplorerHeaderStyle::ALL.map(effects::ExplorerHeaderStyle::label);
+                let cur = effects::ExplorerHeaderStyle::ALL
+                    .iter()
+                    .position(|v| *v == self.effects.explorer.header_style)
+                    .unwrap_or(0);
+                if let Some(i) = self.choose(row, &labels, cur, event) {
+                    self.effects.explorer.header_style = effects::ExplorerHeaderStyle::ALL[i];
+                    self.effects_changed(true);
+                }
+            }
+            EX_DLL_SCROLL => {
+                let labels = effects::ExplorerScrollbarStyle::ALL
+                    .map(effects::ExplorerScrollbarStyle::label);
+                let cur = effects::ExplorerScrollbarStyle::ALL
+                    .iter()
+                    .position(|v| *v == self.effects.explorer.scrollbar_style)
+                    .unwrap_or(0);
+                if let Some(i) = self.choose(row, &labels, cur, event) {
+                    self.effects.explorer.scrollbar_style = effects::ExplorerScrollbarStyle::ALL[i];
+                    self.effects_changed(true);
+                }
+            }
+            EX_DLL_SELECT => {
+                let labels = effects::ExplorerSelectionStyle::ALL
+                    .map(effects::ExplorerSelectionStyle::label);
+                let cur = effects::ExplorerSelectionStyle::ALL
+                    .iter()
+                    .position(|v| *v == self.effects.explorer.selection_style)
+                    .unwrap_or(0);
+                if let Some(i) = self.choose(row, &labels, cur, event) {
+                    self.effects.explorer.selection_style = effects::ExplorerSelectionStyle::ALL[i];
+                    self.effects_changed(true);
+                }
+            }
+            EX_DLL_CHROME_ALPHA => {
+                if let Some((v, save)) =
+                    slider_range(event, i32::from(self.effects.explorer.chrome_alpha), 0, 160)
+                {
+                    self.effects.explorer.chrome_alpha = v as u8;
+                    self.effects_changed(save);
+                }
+            }
+            EX_DLL_TAB_ALPHA => {
+                if let Some((v, save)) = slider_range(
+                    event,
+                    i32::from(self.effects.explorer.selected_tab_alpha),
+                    16,
+                    180,
+                ) {
+                    self.effects.explorer.selected_tab_alpha = v as u8;
+                    self.effects_changed(save);
+                }
             }
             EX_COMPACT if event == Event::Activate => {
                 let result = shell::ShellSettings::read().and_then(|current| {
@@ -1720,6 +2758,103 @@ impl App {
                 self.effects.taskbar.shape.tray_island ^= true;
                 self.effects_changed(true);
             }
+            SH_DYN_MAX if activate => {
+                self.effects.taskbar.shape.dynamic_maximized ^= true;
+                self.effects_changed(true);
+            }
+            SH_BORDER_ON if activate => {
+                self.effects.taskbar.shape.border_enabled ^= true;
+                self.effects_changed(true);
+            }
+            SH_BORDER_COLOR if activate => {
+                if let Some(c) = self.pick_color(self.effects.taskbar.shape.border_color) {
+                    self.effects.taskbar.shape.border_color = c;
+                    self.effects_changed(true);
+                }
+            }
+            SH_BORDER_ALPHA => {
+                if let Some((v, save)) = slider_range(
+                    event,
+                    i32::from(self.effects.taskbar.shape.border_opacity),
+                    10,
+                    100,
+                ) {
+                    self.effects.taskbar.shape.border_opacity = v as u8;
+                    self.effects_changed(save);
+                }
+            }
+            SH_BORDER_WIDTH => {
+                if let Some((v, save)) = slider_range(
+                    event,
+                    i32::from(self.effects.taskbar.shape.border_width),
+                    1,
+                    3,
+                ) {
+                    self.effects.taskbar.shape.border_width = v as u8;
+                    self.effects_changed(save);
+                }
+            }
+            SH_STRIP_TOP if activate => {
+                self.effects.taskbar.shape.strip_top_line ^= true;
+                self.effects_changed(true);
+            }
+            TB_BG_HOVER if activate => {
+                self.effects.taskbar.bg_reveal_on_hover ^= true;
+                self.effects_changed(true);
+            }
+            TB_BG_MAX_OWN if activate => {
+                self.effects.taskbar.bg_maximized_own ^= true;
+                self.effects_changed(true);
+            }
+            TB_BG_MAX_SEE => {
+                if let Some((v, save)) = slider_range(
+                    event,
+                    i32::from(self.effects.taskbar.bg_maximized_see_through),
+                    0,
+                    i32::from(backdrop::Settings::MAX_SEE_THROUGH),
+                ) {
+                    self.effects.taskbar.bg_maximized_see_through = v as u8;
+                    self.effects_changed(save);
+                }
+            }
+            TB_XAML_NATIVE if activate => {
+                self.effects.taskbar.xaml_native ^= true;
+                self.effects_changed(true);
+            }
+            TB_XAML_HIDE_BORDER if activate => {
+                self.effects.taskbar.xaml_hide_border ^= true;
+                self.effects_changed(true);
+            }
+            TB_XAML_SPACING => {
+                if let Some((v, save)) = slider_range(
+                    event,
+                    i32::from(self.effects.taskbar.xaml_icon_spacing),
+                    -4,
+                    16,
+                ) {
+                    self.effects.taskbar.xaml_icon_spacing = v as i8;
+                    self.effects_changed(save);
+                }
+            }
+            TB_XAML_INDICATOR => {
+                let labels = effects::TaskbarIndicator::ALL.map(effects::TaskbarIndicator::label);
+                let cur = effects::TaskbarIndicator::ALL
+                    .iter()
+                    .position(|v| *v == self.effects.taskbar.xaml_indicator)
+                    .unwrap_or(0);
+                if let Some(i) = self.choose(row, &labels, cur, event) {
+                    self.effects.taskbar.xaml_indicator = effects::TaskbarIndicator::ALL[i];
+                    self.effects_changed(true);
+                }
+            }
+            TB_XAML_COMPACT_TRAY if activate => {
+                self.effects.taskbar.xaml_compact_tray ^= true;
+                self.effects_changed(true);
+            }
+            TB_WHEEL_VOL if activate => {
+                self.effects.taskbar.wheel_volume ^= true;
+                self.effects_changed(true);
+            }
             SH_MODE => {
                 let labels = taskbar_shape::Mode::ALL.map(taskbar_shape::Mode::label);
                 let current = taskbar_shape::Mode::ALL
@@ -1837,7 +2972,8 @@ impl App {
                 }
             }
             TB_TASKVIEW | TB_WIDGETS | TB_MULTIMON | TB_BADGES | TB_FLASH | TB_SECONDS
-            | TB_DESKTOP | TB_ENDTASK
+            | TB_DESKTOP | TB_ENDTASK | TB_OPT_LAST_ACTIVE | TB_OPT_HIDE_EXT | TB_OPT_CHECKBOX
+            | TB_OPT_FULLPATH
                 if activate =>
             {
                 if let Some(draft) = &mut self.shell_draft {
@@ -1849,9 +2985,67 @@ impl App {
                         TB_FLASH => &mut draft.flashing,
                         TB_SECONDS => &mut draft.clock_seconds,
                         TB_DESKTOP => &mut draft.show_desktop_corner,
+                        TB_OPT_LAST_ACTIVE => &mut draft.last_active_click,
+                        TB_OPT_HIDE_EXT => &mut draft.hide_file_ext,
+                        TB_OPT_CHECKBOX => &mut draft.auto_check_select,
+                        TB_OPT_FULLPATH => &mut draft.full_path_title,
                         _ => &mut draft.end_task,
                     };
                     *flag = !*flag;
+                }
+            }
+            TB_OPT_SIZE | TB_OPT_HOVER_DELAY | TB_OPT_HIDDEN | TB_OPT_LAUNCH => {
+                let Some(mut draft) = self.shell_draft else {
+                    return;
+                };
+                let picked = match row {
+                    TB_OPT_SIZE => self
+                        .choose(
+                            row,
+                            &["Маленькая", "Обычная", "Крупная"],
+                            (draft.taskbar_size as usize).min(2),
+                            event,
+                        )
+                        .map(|i| draft.taskbar_size = i as u32),
+                    TB_OPT_HOVER_DELAY => {
+                        let cur = match draft.hover_preview_delay {
+                            0..=100 => 0,
+                            101..=800 => 1,
+                            _ => 2,
+                        };
+                        self.choose(
+                            row,
+                            &["Мгновенно (0 мс)", "Обычно (400 мс)", "Медленно (1500 мс)"],
+                            cur,
+                            event,
+                        )
+                        .map(|i| {
+                            draft.hover_preview_delay = match i {
+                                0 => 0,
+                                1 => 400,
+                                _ => 1500,
+                            }
+                        })
+                    }
+                    TB_OPT_HIDDEN => self
+                        .choose(
+                            row,
+                            &["Показывать", "Скрывать"],
+                            usize::from(draft.show_hidden != 1),
+                            event,
+                        )
+                        .map(|i| draft.show_hidden = if i == 0 { 1 } else { 2 }),
+                    _ => self
+                        .choose(
+                            row,
+                            &["Этот компьютер", "Главная"],
+                            usize::from(draft.launch_to != 1),
+                            event,
+                        )
+                        .map(|i| draft.launch_to = if i == 0 { 1 } else { 2 }),
+                };
+                if picked.is_some() {
+                    self.shell_draft = Some(draft);
                 }
             }
             _ => {}
@@ -1888,6 +3082,7 @@ impl App {
     }
 
     pub(super) fn read_menu(&mut self) {
+        self.tools.menu_job = None;
         match menu::inventory(&self.menu_hive) {
             Ok(inventory) => self.menu_inv = Some(inventory),
             Err(error) => {
@@ -1897,7 +3092,24 @@ impl App {
         }
     }
 
+    pub(super) fn read_menu_async(&mut self) {
+        if self.hwnd.is_null() {
+            self.read_menu();
+            return;
+        }
+        if self.tools.menu_job.is_some() {
+            return;
+        }
+        match work::spawn(self.hwnd, 15, || menu::inventory(&menu::Hive::system())) {
+            Ok(rx) => self.tools.menu_job = Some(rx),
+            Err(err) => self.report(Err(err), ""),
+        }
+    }
+
     pub(super) fn after_explorer_restart(&mut self) {
+        self.engine.on_explorer_restart(1000);
+        self.effects_timer();
+        self.effects_tick();
         self.read_menu();
     }
 
@@ -2003,6 +3215,8 @@ impl App {
         match action {
             ExplorerReset => {
                 self.effects.explorer.enabled = false;
+                self.effects.explorer.background.enabled = false;
+                self.effects.explorer.dll_enhance = false;
                 self.effects_changed(true);
                 self.engine
                     .force_reset(effects::Kind::Explorer, &effects::SHELL_CLASSES);
@@ -2023,48 +3237,213 @@ impl App {
                     let fx = &mut self.effects.explorer;
                     (fx.enabled, fx.active, fx.inactive) =
                         (true, presets[index].1, presets[index].2);
+                    fx.dll_enhance = true;
                     self.effects_changed(true);
                     self.feedback = Some((false, "Пресет применён к окнам Проводника.".into()));
                 }
             }
             TaskbarReset => {
                 self.effects.taskbar.enabled = false;
+                self.effects.taskbar.background.enabled = false;
+                self.effects.taskbar.shape.enabled = false;
+                self.effects.taskbar.xaml_native = false;
+                self.effects.taskbar.wheel_volume = false;
                 self.effects_changed(true);
                 self.engine
                     .force_reset(effects::Kind::Taskbar, &effects::SHELL_CLASSES);
                 self.feedback = Some((
                     false,
-                    "Панель задач возвращена как была: слой, оттенок и форма сняты.".into(),
+                    "Панель задач возвращена как была: слой, оттенок, форма и XAML сняты.".into(),
                 ));
+            }
+            TaskbarPreset => {
+                let presets = [
+                    "Плавающий док с контуром",
+                    "Прозрачное стекло без границ",
+                    "Компактный стиль + XAML-индикаторы",
+                    "Сбросить все эффекты",
+                ];
+                let choice = select_popup(
+                    self.hwnd,
+                    self.button(action),
+                    presets.iter().map(|l| (*l, false)),
+                );
+                if let Some(idx) = choice {
+                    let tb = &mut self.effects.taskbar;
+                    match idx {
+                        0 => {
+                            tb.background.enabled = true;
+                            tb.background.see_through = 65;
+                            tb.background.blur_behind = true;
+                            tb.shape.enabled = true;
+                            tb.shape.mode = taskbar_shape::Mode::Dock;
+                            tb.shape.radius = 12;
+                            tb.shape.edge_gap = 6;
+                            tb.shape.border_enabled = true;
+                            tb.shape.border_opacity = 32;
+                            tb.shape.strip_top_line = true;
+                            tb.wheel_volume = true;
+                        }
+                        1 => {
+                            tb.background.enabled = true;
+                            tb.background.see_through = 82;
+                            tb.background.blur_behind = true;
+                            tb.shape.enabled = true;
+                            tb.shape.mode = taskbar_shape::Mode::Full;
+                            tb.shape.radius = 0;
+                            tb.shape.edge_gap = 0;
+                            tb.shape.strip_top_line = true;
+                            tb.xaml_native = true;
+                            tb.xaml_hide_border = true;
+                        }
+                        2 => {
+                            tb.xaml_native = true;
+                            tb.xaml_hide_border = true;
+                            tb.xaml_indicator = effects::TaskbarIndicator::WidePill;
+                            tb.xaml_icon_spacing = 4;
+                            tb.xaml_compact_tray = true;
+                            tb.wheel_volume = true;
+                        }
+                        _ => {
+                            *tb = effects::TaskbarFx::default();
+                            self.engine
+                                .force_reset(effects::Kind::Taskbar, &effects::SHELL_CLASSES);
+                        }
+                    }
+                    self.effects_changed(true);
+                    self.feedback = Some((false, format!("Применён пресет: {}.", presets[idx])));
+                }
+            }
+            WindowStyleReset => {
+                self.win_style = win_styler::WinStyleConfig::default();
+                let res = self.win_style.save();
+                self.win_styler.restore_all();
+                self.sync_global_hooks();
+                self.effects_changed(false);
+                self.report(res, "Кастомизация сторонних окон и закрепление сняты.");
+            }
+            OptApply => {
+                if let Some((before, after)) = self.opt_current.zip(self.opt_draft) {
+                    let res = optimizer::OptSettings::apply(before, after);
+                    self.opt_draft = None;
+                    self.read_optimizer();
+                    self.read_ledger();
+                    self.report(res, "Параметры оптимизации применены.");
+                }
+            }
+            OptUndo => {
+                let res = optimizer::OptSettings::undo();
+                self.opt_draft = None;
+                self.read_optimizer();
+                self.read_ledger();
+                self.report(res, "Оптимизации отзывчивости возвращены.");
+            }
+            OptTrimRam => {
+                if !self.hwnd.is_null() && self.tools.opt_proc_job.is_none() {
+                    self.tools.opt_proc_job = Some(work::spawn(self.hwnd, 13, || {
+                        let rep = optimizer::trim_all_working_sets();
+                        let msg = format!(
+                            "Обработано процессов: {}, освобождено ≈{} МиБ (RAM: {}% → {}%).",
+                            rep.trimmed_processes,
+                            rep.reclaimed_mib,
+                            rep.ram_before_pct,
+                            rep.ram_after_pct
+                        );
+                        Ok(work::OptProcWork {
+                            ram: system::memory().ok(),
+                            procs: optimizer::list_top_processes(12),
+                            hklm_gaming: optimizer::is_gaming_mmcss_enabled()
+                                && optimizer::is_delivery_opt_disabled(),
+                            trim_note: Some(msg.clone()),
+                            feedback: Some(msg),
+                        })
+                    })?);
+                    self.feedback = Some((false, "Освобождаем память…".into()));
+                }
+            }
+            OptPresetGaming => {
+                self.opt_draft = Some(optimizer::OptSettings::preset_gaming());
+                self.feedback = Some((
+                    false,
+                    "Подготовлен игровой пресет. Нажмите «Применить» внизу экрана.".into(),
+                ));
+            }
+            OptPresetLatency => {
+                self.opt_draft = Some(optimizer::OptSettings::preset_low_latency());
+                self.feedback = Some((
+                    false,
+                    "Подготовлен пресет низкой задержки. Нажмите «Применить».".into(),
+                ));
+            }
+            OptRefreshProcs => {
+                if !self.hwnd.is_null() && self.tools.opt_proc_job.is_none() {
+                    self.tools.opt_proc_job = Some(work::spawn(self.hwnd, 13, || {
+                        Ok(work::OptProcWork {
+                            ram: system::memory().ok(),
+                            procs: optimizer::list_top_processes(12),
+                            hklm_gaming: optimizer::is_gaming_mmcss_enabled()
+                                && optimizer::is_delivery_opt_disabled(),
+                            trim_note: None,
+                            feedback: Some("Список процессов обновлён.".into()),
+                        })
+                    })?);
+                    self.feedback = Some((false, "Обновляем список процессов…".into()));
+                }
+            }
+            OptElevatedGaming => {
+                if !self.hwnd.is_null() && self.tools.opt_elevated_job.is_none() {
+                    let active = self.opt_hklm_gaming;
+                    self.tools.opt_elevated_job = Some(work::spawn(self.hwnd, 14, move || {
+                        let arg = if active { "undo-gaming" } else { "gaming" };
+                        optimizer::run_elevated_action(arg)?;
+                        Ok(work::OptElevatedWork {
+                            hklm_gaming: optimizer::is_gaming_mmcss_enabled()
+                                && optimizer::is_delivery_opt_disabled(),
+                            message: if active {
+                                "Системные параметры MMCSS и Delivery Optimization возвращены по умолчанию."
+                                    .into()
+                            } else {
+                                "Применён игровой приоритет MMCSS (GPU/Audio/CPU) и отключена отдача Delivery Optimization."
+                                    .into()
+                            },
+                        })
+                    })?);
+                    self.feedback = Some((false, "Применяем системные параметры (UAC)…".into()));
+                }
+            }
+            OptUltimatePlan => {
+                if !self.hwnd.is_null() && self.tools.opt_elevated_job.is_none() {
+                    self.tools.opt_elevated_job = Some(work::spawn(self.hwnd, 14, || {
+                        optimizer::run_elevated_action("ultimate-plan")?;
+                        Ok(work::OptElevatedWork {
+                            hklm_gaming: optimizer::is_gaming_mmcss_enabled()
+                                && optimizer::is_delivery_opt_disabled(),
+                            message: "Схема питания «Максимальная производительность» добавлена (доступна в «Настройке Windows»)."
+                                .into(),
+                        })
+                    })?);
+                    self.feedback = Some((false, "Добавляем схему питания (UAC)…".into()));
+                }
             }
             TbApply => {
                 if let Some((before, after)) = self.shell_current.zip(self.shell_draft) {
                     let result = shell::ShellSettings::apply(before, after);
                     self.shell_draft = None;
-                    self.read_shell_surface();
+                    self.read_shell_values();
                     self.report(result, "Параметры панели применены и подтверждены Windows.");
                 }
             }
             TbUndo => {
                 let result = shell::ShellSettings::undo();
                 self.shell_draft = None;
-                self.read_shell_surface();
+                self.read_shell_values();
                 self.report(result, "Параметры панели восстановлены.");
             }
             TrayAll | TrayNone => {
                 let show = action == TrayAll;
-                let mut failed = 0;
-                for icon in self.tray_icons.clone() {
-                    if icon.promoted != show && shell::set_tray_promoted(&icon.id, show).is_err() {
-                        failed += 1;
-                    }
-                }
+                let result = shell::set_all_tray_promoted(&self.tray_icons, show);
                 self.read_tray_icons();
-                self.feedback = Some(if failed == 0 {
-                    (false, "Значки трея обновлены.".into())
-                } else {
-                    (true, format!("Не удалось изменить значков: {failed}."))
-                });
+                self.report(result, "Значки трея обновлены.");
             }
             MenuAdd => {
                 let commands = self
@@ -2112,6 +3491,7 @@ impl App {
                     )
                 };
                 if answer == IDYES {
+                    self.engine.prepare_explorer_restart();
                     self.tools.explorer_job =
                         Some(work::spawn(self.hwnd, 6, menu::restart_explorer)?);
                     self.feedback = Some((false, "Перезапускаем Проводник…".into()));
@@ -2220,13 +3600,17 @@ impl App {
             return false;
         }
         unsafe { ShowWindow(self.hwnd, SW_HIDE) };
-        self.app_bg_timer();
+        self.sync_view_timers();
+        system::trim_working_set();
         true
     }
 
     /// Запуск с ключом `--background`: окно не показывается.
     pub(super) fn start_in_tray(&mut self) {
         self.tray_add();
+        if !self.tray_shown {
+            self.show_window();
+        }
     }
 
     fn tray_data(&self) -> NOTIFYICONDATAW {
@@ -2268,6 +3652,9 @@ impl App {
         if self.tray_shown {
             self.tray_shown = false;
             self.tray_add();
+            if !self.tray_shown && !self.visible() {
+                self.show_window();
+            }
         }
     }
 
@@ -2297,13 +3684,19 @@ impl App {
     }
 
     pub(super) fn show_window(&mut self) {
+        let was_hidden = !self.visible();
         self.tray_remove();
         unsafe {
             ShowWindow(self.hwnd, SW_SHOW);
             ShowWindow(self.hwnd, SW_RESTORE);
             SetForegroundWindow(self.hwnd);
         }
-        self.app_bg_timer();
+        self.active = unsafe { GetForegroundWindow() } == self.hwnd;
+        if was_hidden && self.page == Page::Overview {
+            self.read_ledger();
+        }
+        self.sync_view_timers();
+        self.invalidate();
     }
 
     pub(super) fn tray_message(&mut self, mouse: u32) {

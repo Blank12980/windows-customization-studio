@@ -2,6 +2,7 @@
 //! поиск Modern/Classic версий, чтение `%APPDATA%\FluentCleaner\auto.log`,
 //! проверка задачи планировщика `FluentCleaner AutoClean` и тихий запуск `/AUTO`.
 
+use crate::probe::ProbeCommand;
 use crate::{profiles, system};
 use std::env;
 use std::fs;
@@ -149,7 +150,7 @@ fn query_scheduled_task() -> Option<String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
-        .output()
+        .probe_output(5)
         .ok()?;
     if !out.status.success() {
         return None;

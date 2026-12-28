@@ -24,17 +24,16 @@
 //!
 //! Всё работает в отдельном потоке, чтобы интерфейс Такта не зависел от захвата.
 
-use crate::backdrop::{self, PaintState};
-use crate::media::{self, IRect, Look, Media, Prepared};
+use crate::backdrop::{self, PaintState, Preparer};
+use crate::media::{self, IRect};
 use crate::wgc;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::io::{BufRead, Write};
 use std::os::windows::process::CommandExt;
-use std::path::Path;
 use std::process::{Child, ChildStdin, Stdio};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
@@ -44,14 +43,20 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DwmSetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentThreadId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{BOOL, w};
 
 const DWMWA_CLOAKED: u32 = 14;
 const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+const DWMWA_BORDER_COLOR: u32 = 34;
+const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
 const DWMWCP_DONOTROUND: i32 = 1;
+const DWMWCP_ROUND: i32 = 2;
+const DWMWCP_ROUNDSMALL: i32 = 3;
 
 /// Разница с заливкой, не считающаяся содержимым: шум акрила.
 const FILL_TOLERANCE: i32 = 4;
@@ -75,10 +80,30 @@ pub(crate) struct Mask {
     pub radius: i32,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BorderSpec {
+    /// Цвет рамки (`0xRRGGBB`).
+    pub color: u32,
+    /// Прозрачность (`0..=255`; `0` — отключено).
+    pub alpha: u8,
+    /// Толщина (`0..=3`).
+    pub width: u8,
+}
+
+impl BorderSpec {
+    fn visible_width(self) -> u8 {
+        if self.alpha == 0 { 0 } else { self.width }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TargetSpec {
     pub hwnd: isize,
+    pub pid: u32,
     pub mask: Mask,
+    pub border: BorderSpec,
+    pub strip_top_line: bool,
+    pub see_through_override: Option<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,11 +138,23 @@ pub(crate) struct Status {
 /// Покрытие формы панели, 0–255 на пиксель. Края сглажены на пиксель; форма чуть шире
 /// области окна (на полпикселя), чтобы наложение закрывало её рваный край.
 pub(crate) fn coverage(width: i32, height: i32, mask: &Mask) -> Vec<u8> {
+    coverage_with_border(width, height, mask, 0).0
+}
+
+/// Возвращает `(fill_coverage, border_ring_coverage)` за один проход.
+pub(crate) fn coverage_with_border(
+    width: i32,
+    height: i32,
+    mask: &Mask,
+    border_width: u8,
+) -> (Vec<u8>, Vec<u8>) {
     let (w, h) = (width.max(0) as usize, height.max(0) as usize);
     let mut out = vec![0u8; w * h];
+    let mut ring = vec![0u8; w * h];
     if w == 0 || h == 0 {
-        return out;
+        return (out, ring);
     }
+    let bw = f64::from(border_width.min(4));
     let whole = [IRect::new(0, 0, width, height)];
     let islands: &[IRect] = if mask.islands.is_empty() {
         &whole
@@ -146,12 +183,18 @@ pub(crate) fn coverage(width: i32, height: i32, mask: &Mask) -> Vec<u8> {
                 let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
                 let distance = outside + qx.max(qy).min(0.0) - radius;
                 let value = ((1.0 - distance).clamp(0.0, 1.0) * 255.0).round() as u8;
-                let cell = &mut out[y as usize * w + x as usize];
-                *cell = (*cell).max(value);
+                let pos = y as usize * w + x as usize;
+                out[pos] = out[pos].max(value);
+                if bw > 0.0 {
+                    let outer = (0.5 - distance).clamp(0.0, 1.0);
+                    let inner = ((0.5 - bw) - distance).clamp(0.0, 1.0);
+                    let rv = ((outer - inner).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    ring[pos] = ring[pos].max(rv);
+                }
             }
         }
     }
-    out
+    (out, ring)
 }
 
 /// Заливка панели в кадре захвата: цвет (премультиплицированный) и альфа.
@@ -236,10 +279,11 @@ pub(crate) fn card_bounds(capture: &[u8], width: i32, height: i32) -> Option<IRe
 /// надёжнее выборки с одной строки. `None`, если в форме нет полностью покрытых
 /// пикселей.
 pub(crate) fn estimate_fill(capture: &[u8], cover: &[u8]) -> Option<Fill> {
-    let sample = |min_alpha: u8| -> Option<Fill> {
+    let stride = if cover.len() >= 4096 { 4 } else { 1 };
+    let sample = |min_alpha: u8, step: usize| -> Option<Fill> {
         let mut histogram = [[0u32; 256]; 4];
         let mut counted = 0u32;
-        for (pixel, &c) in capture.as_chunks::<4>().0.iter().zip(cover) {
+        for (pixel, &c) in capture.as_chunks::<4>().0.iter().zip(cover).step_by(step) {
             if c == 255 && pixel[3] >= min_alpha {
                 histogram[0][usize::from(pixel[2])] += 1;
                 histogram[1][usize::from(pixel[1])] += 1;
@@ -257,7 +301,64 @@ pub(crate) fn estimate_fill(capture: &[u8], cover: &[u8]) -> Option<Fill> {
             alpha: mode(&histogram[3], 0),
         })
     };
-    sample(CARD_ALPHA_THRESHOLD).or_else(|| sample(1))
+    sample(CARD_ALPHA_THRESHOLD, stride)
+        .or_else(|| sample(1, stride))
+        .or_else(|| {
+            (stride > 1)
+                .then(|| sample(CARD_ALPHA_THRESHOLD, 1).or_else(|| sample(1, 1)))
+                .flatten()
+        })
+}
+
+/// Проверяет, содержит ли захваченный кадр реальные значки/текст поверх заливки,
+/// чтобы пустой сбойный кадр WGC (например, при открытии меню «Пуск») не скрыл панель.
+#[cfg(test)]
+pub(crate) fn frame_has_content(capture: &[u8], cover: &[u8], fill: Fill) -> bool {
+    frame_has_content_ex(capture, cover, fill, 0, 0)
+}
+
+pub(crate) fn frame_has_content_ex(
+    capture: &[u8],
+    cover: &[u8],
+    fill: Fill,
+    skip_top_rows: usize,
+    row_width: usize,
+) -> bool {
+    if cover.is_empty() || capture.len() < cover.len() * 4 {
+        return false;
+    }
+    let start = if skip_top_rows > 0 && row_width > 0 {
+        (skip_top_rows * row_width).min(cover.len())
+    } else {
+        0
+    };
+    let cover = &cover[start..];
+    let pixels = &capture.as_chunks::<4>().0[start..];
+    let step = if cover.len() >= 16_384 { 2 } else { 1 };
+    let min_hits = if cover.len() >= 16_384 { 48 } else { 16 };
+    let [fr, fg, fb] = fill.color.map(i32::from);
+    let fa = i32::from(fill.alpha);
+    let mut hits = 0u32;
+    for (pixel, &c) in pixels.iter().zip(cover).step_by(step) {
+        if c < 128 {
+            continue;
+        }
+        let a = i32::from(pixel[3]);
+        if a < 32 {
+            continue;
+        }
+        let dist = (i32::from(pixel[2]) - fr)
+            .abs()
+            .max((i32::from(pixel[1]) - fg).abs())
+            .max((i32::from(pixel[0]) - fb).abs());
+        if dist >= 18 || (fa <= 248 && a > fa + 6) {
+            hits += 1;
+            if hits >= min_hits {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Составляет кадр наложения (премультиплицированный BGRA).
@@ -294,8 +395,15 @@ pub(crate) fn compose(
     );
 }
 
+/// Быстрое точное деление на 255 для значений `0..=65025`.
+#[inline(always)]
+fn fast_div255(value: u32) -> u32 {
+    (value + 1 + (value >> 8)) >> 8
+}
+
 /// То же, что [`compose`], но при `preserve_shadow = true` сохраняет родную мягкую тень
 /// современного меню WinUI вокруг карточки (`cover == 0`, альфа ниже порога карточки).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn compose_surface(
     capture: &[u8],
     cover: &[u8],
@@ -305,12 +413,43 @@ pub(crate) fn compose_surface(
     out: &mut [u8],
     preserve_shadow: bool,
 ) {
+    compose_surface_ex(
+        capture,
+        cover,
+        background,
+        background_alpha,
+        fill,
+        out,
+        preserve_shadow,
+        0,
+        0,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compose_surface_ex(
+    capture: &[u8],
+    cover: &[u8],
+    background: &[u8],
+    background_alpha: u8,
+    fill: Fill,
+    out: &mut [u8],
+    preserve_shadow: bool,
+    strip_top_rows: usize,
+    row_width: usize,
+) {
     let count = cover.len();
     if capture.len() < count * 4 || background.len() < count * 4 || out.len() < count * 4 {
         return;
     }
+    let strip_limit = if strip_top_rows > 0 && row_width > 0 {
+        (strip_top_rows * row_width).min(count)
+    } else {
+        0
+    };
     let [fill_r, fill_g, fill_b] = fill.color.map(i32::from);
     let fill_alpha = i32::from(fill.alpha);
+    let inv_alpha_den = (254 - fill_alpha).max(1);
     let layer = u32::from(background_alpha);
     for index in 0..count {
         let m = u32::from(cover[index]);
@@ -324,27 +463,51 @@ pub(crate) fn compose_surface(
             }
             continue;
         }
-        let (b, g, r, alpha) = (
+        let alpha = i32::from(pixel[3]);
+        let source = &background[index * 4..index * 4 + 4];
+        let back_alpha = fast_div255(layer * m);
+        if alpha == 0 {
+            target[0] = fast_div255(u32::from(source[0]) * back_alpha) as u8;
+            target[1] = fast_div255(u32::from(source[1]) * back_alpha) as u8;
+            target[2] = fast_div255(u32::from(source[2]) * back_alpha) as u8;
+            target[3] = back_alpha as u8;
+            continue;
+        }
+        let (b, g, r) = (
             i32::from(pixel[0]),
             i32::from(pixel[1]),
             i32::from(pixel[2]),
-            i32::from(pixel[3]),
         );
-        let a = if alpha == 0 {
-            0
+        // Подавляем штатную 1-2px верхнюю полосу-обводку панели задач.
+        if index < strip_limit {
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            if max_c - min_c <= 18 {
+                target[0] = fast_div255(u32::from(source[0]) * back_alpha) as u8;
+                target[1] = fast_div255(u32::from(source[1]) * back_alpha) as u8;
+                target[2] = fast_div255(u32::from(source[2]) * back_alpha) as u8;
+                target[3] = back_alpha as u8;
+                continue;
+            }
+        }
+        let distance = (r - fill_r)
+            .abs()
+            .max((g - fill_g).abs())
+            .max((b - fill_b).abs());
+        if distance <= FILL_TOLERANCE && (fill_alpha > 250 || alpha <= fill_alpha + 1) {
+            target[0] = fast_div255(u32::from(source[0]) * back_alpha) as u8;
+            target[1] = fast_div255(u32::from(source[1]) * back_alpha) as u8;
+            target[2] = fast_div255(u32::from(source[2]) * back_alpha) as u8;
+            target[3] = back_alpha as u8;
+            continue;
+        }
+        let by_color = (distance - FILL_TOLERANCE).clamp(0, FILL_SPAN) * 255 / FILL_SPAN;
+        let by_alpha = if fill_alpha <= 250 {
+            ((alpha - fill_alpha - 1).max(0) * 255 / inv_alpha_den).min(255)
         } else {
-            let distance = (r - fill_r)
-                .abs()
-                .max((g - fill_g).abs())
-                .max((b - fill_b).abs());
-            let by_color = (distance - FILL_TOLERANCE).clamp(0, FILL_SPAN) * 255 / FILL_SPAN;
-            let by_alpha = if fill_alpha <= 250 {
-                ((alpha - fill_alpha - 1).max(0) * 255 / (254 - fill_alpha)).min(255)
-            } else {
-                0
-            };
-            by_color.max(by_alpha) as u32
+            0
         };
+        let a = by_color.max(by_alpha) as u32;
         // Содержимое без заливки, премультиплицированное: P − (1 − a)·F.
         let keep = 255 - a as i32;
         let content = |value: i32, fill: i32| -> u32 {
@@ -354,16 +517,45 @@ pub(crate) fn compose_surface(
         let content_g = content(g, fill_g);
         let content_r = content(r, fill_r);
         // Фон с учётом формы и прозрачности подложки.
-        let back_alpha = layer * m / 255;
-        let back = |channel: u8| u32::from(channel) * back_alpha / 255;
-        let source = &background[index * 4..index * 4 + 4];
-        let covered = a * m / 255;
+        let covered = fast_div255(a * m);
         let rest = 255 - covered;
-        let blend = |content: u32, back: u32| (content * m / 255 + back * rest / 255).min(255);
-        target[0] = blend(content_b, back(source[0])) as u8;
-        target[1] = blend(content_g, back(source[1])) as u8;
-        target[2] = blend(content_r, back(source[2])) as u8;
-        target[3] = (covered + back_alpha * rest / 255).min(255) as u8;
+        let blend = |content: u32, channel: u8| {
+            let back = fast_div255(u32::from(channel) * back_alpha);
+            (fast_div255(content * m) + fast_div255(back * rest)).min(255)
+        };
+        target[0] = blend(content_b, source[0]) as u8;
+        target[1] = blend(content_g, source[1]) as u8;
+        target[2] = blend(content_r, source[2]) as u8;
+        target[3] = (covered + fast_div255(back_alpha * rest)).min(255) as u8;
+    }
+}
+
+/// Накладывает сглаженную рамку (контур островов) поверх премультиплицированного кадра `out`.
+pub(crate) fn apply_border(out: &mut [u8], border_cover: &[u8], border: BorderSpec) {
+    if border.alpha == 0 || border.width == 0 || out.len() < border_cover.len() * 4 {
+        return;
+    }
+    let br = (border.color >> 16) & 0xff;
+    let bg = (border.color >> 8) & 0xff;
+    let bb = border.color & 0xff;
+    let alpha = u32::from(border.alpha);
+    for (index, &ring) in border_cover.iter().enumerate() {
+        if ring == 0 {
+            continue;
+        }
+        let src_a = fast_div255(alpha * u32::from(ring));
+        if src_a == 0 {
+            continue;
+        }
+        let inv = 255 - src_a;
+        let sb = fast_div255(bb * src_a);
+        let sg = fast_div255(bg * src_a);
+        let sr = fast_div255(br * src_a);
+        let target = &mut out[index * 4..index * 4 + 4];
+        target[0] = (sb + fast_div255(u32::from(target[0]) * inv)).min(255) as u8;
+        target[1] = (sg + fast_div255(u32::from(target[1]) * inv)).min(255) as u8;
+        target[2] = (sr + fast_div255(u32::from(target[2]) * inv)).min(255) as u8;
+        target[3] = (src_a + fast_div255(u32::from(target[3]) * inv)).min(255) as u8;
     }
 }
 
@@ -541,6 +733,7 @@ unsafe extern "system" fn plate_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match message {
+        WM_NCHITTEST => HTTRANSPARENT as LRESULT,
         // Фон рисует DWM; окно сама ничего не закрашивает.
         WM_ERASEBKGND => 1,
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
@@ -554,7 +747,7 @@ fn create_plate() -> Option<HWND> {
     }
     let hwnd = unsafe {
         CreateWindowExW(
-            WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             w!("TaktGlassPlate"),
             w!(""),
             WS_POPUP,
@@ -568,7 +761,24 @@ fn create_plate() -> Option<HWND> {
             null(),
         )
     };
-    (!hwnd.is_null()).then_some(hwnd)
+    if hwnd.is_null() {
+        return None;
+    }
+    unsafe {
+        // WS_EX_TRANSPARENT у обычного окна влияет на порядок рисования.
+        // Вместе с WS_EX_LAYERED он пропускает мышь и в другой процесс.
+        if SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) == 0 {
+            DestroyWindow(hwnd);
+            return None;
+        }
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR as _,
+            (&DWMWA_COLOR_NONE as *const u32).cast::<c_void>(),
+            4,
+        );
+    }
+    Some(hwnd)
 }
 
 #[repr(C)]
@@ -632,6 +842,97 @@ fn window_rect(hwnd: HWND) -> Option<RECT> {
         .then_some(rect)
 }
 
+fn window_band(hwnd: HWND) -> Option<u32> {
+    type Api = unsafe extern "system" fn(HWND, *mut u32) -> BOOL;
+    static API: OnceLock<Option<Api>> = OnceLock::new();
+    let api = (*API.get_or_init(|| unsafe {
+        use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+        let user32 = GetModuleHandleW(w!("user32.dll"));
+        if user32.is_null() {
+            return None;
+        }
+        GetProcAddress(user32, c"GetWindowBand".as_ptr().cast()).map(|function| {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, Api>(function)
+        })
+    }))?;
+    let mut band = 0u32;
+    (unsafe { api(hwnd, &mut band) } != 0).then_some(band)
+}
+
+fn rects_intersect(a: RECT, b: RECT) -> bool {
+    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+}
+
+fn target_in_higher_band(overlay: HWND, target: HWND) -> bool {
+    matches!((window_band(overlay), window_band(target)), (Some(bo), Some(bt)) if bt > bo)
+}
+
+fn z_ordered_above(upper: HWND, lower: HWND) -> bool {
+    if upper.is_null() || lower.is_null() || upper == lower {
+        return false;
+    }
+    if let (Some(bu), Some(bl)) = (window_band(upper), window_band(lower))
+        && bu != bl
+    {
+        return bu > bl;
+    }
+    let mut cur = unsafe { GetWindow(upper, GW_HWNDNEXT) };
+    for _ in 0..512 {
+        if cur.is_null() {
+            break;
+        }
+        if cur == lower {
+            return true;
+        }
+        cur = unsafe { GetWindow(cur, GW_HWNDNEXT) };
+    }
+    false
+}
+
+fn has_visible_between(upper: HWND, lower: HWND, area: Option<RECT>) -> bool {
+    if upper.is_null() || lower.is_null() || upper == lower {
+        return true;
+    }
+    let mut cur = unsafe { GetWindow(upper, GW_HWNDNEXT) };
+    for _ in 0..512 {
+        if cur.is_null() {
+            break;
+        }
+        if cur == lower {
+            return false;
+        }
+        if unsafe { IsWindowVisible(cur) } != 0
+            && !is_cloaked(cur)
+            && area.is_none_or(|a| window_rect(cur).is_some_and(|r| rects_intersect(r, a)))
+        {
+            return true;
+        }
+        cur = unsafe { GetWindow(cur, GW_HWNDNEXT) };
+    }
+    true
+}
+
+fn has_visible_same_band_above(hwnd: HWND, area: RECT) -> bool {
+    let my_band = window_band(hwnd);
+    let mut cur = unsafe { GetWindow(hwnd, GW_HWNDPREV) };
+    for _ in 0..256 {
+        if cur.is_null() {
+            break;
+        }
+        if my_band.is_some() && window_band(cur) != my_band {
+            break;
+        }
+        if unsafe { IsWindowVisible(cur) } != 0
+            && !is_cloaked(cur)
+            && window_rect(cur).is_some_and(|r| rects_intersect(r, area))
+        {
+            return true;
+        }
+        cur = unsafe { GetWindow(cur, GW_HWNDPREV) };
+    }
+    false
+}
+
 fn is_cloaked(hwnd: HWND) -> bool {
     let mut value = 0u32;
     unsafe {
@@ -650,6 +951,9 @@ fn ex_style(hwnd: HWND) -> u32 {
 }
 
 fn set_ex_style(hwnd: HWND, style: u32) {
+    if unsafe { IsHungAppWindow(hwnd) } != 0 {
+        return;
+    }
     // SAFETY: HWND передаётся Win32 как непрозрачный дескриптор. Флаги сохраняют
     // положение, размер, Z-порядок и активацию при обновлении расширенного стиля.
     unsafe {
@@ -661,7 +965,12 @@ fn set_ex_style(hwnd: HWND, style: u32) {
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            SWP_NOMOVE
+                | SWP_NOSIZE
+                | SWP_NOZORDER
+                | SWP_NOACTIVATE
+                | SWP_FRAMECHANGED
+                | SWP_ASYNCWINDOWPOS,
         );
     }
 }
@@ -673,20 +982,37 @@ const GUARD_FLAG: &str = "--takt-guard";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Возвращает настоящей панели прежний вид: слой снимается, если его добавили мы,
-/// иначе возвращается полная непрозрачность.
-pub(crate) fn restore_real(hwnd: HWND, added_layer: bool) {
+/// иначе возвращается полная непрозрачность. Возвращает `false`, если окно сейчас не отвечает.
+pub(crate) fn restore_real(hwnd: HWND, added_layer: bool) -> bool {
     // SAFETY: В том числе для HWND из guard-канала. Значение передаётся по значению
     // как непрозрачный Win32-дескриптор. Rust его не разыменовывает.
     if unsafe { IsWindow(hwnd) } == 0 {
-        return;
+        return true;
+    }
+    if unsafe { IsHungAppWindow(hwnd) } != 0 {
+        return false;
     }
     if added_layer {
         set_ex_style(hwnd, ex_style(hwnd) & !WS_EX_LAYERED);
+        true
     } else if ex_style(hwnd) & WS_EX_LAYERED != 0 {
         // SAFETY: WS_EX_LAYERED проверен выше. Win32 получает только скаляры.
         // Проверка окна не удерживает его от уничтожения или повторной выдачи HWND.
-        unsafe { SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) };
+        unsafe { SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) != 0 }
+    } else {
+        true
     }
+}
+
+/// Проверяет, скрыто ли окно альфой `HIDDEN_ALPHA` (1/255), которую ставит только Такт.
+pub(crate) fn is_takt_hidden(hwnd: HWND) -> bool {
+    if unsafe { IsWindow(hwnd) } == 0 || ex_style(hwnd) & WS_EX_LAYERED == 0 {
+        return false;
+    }
+    let (mut key, mut alpha, mut flags) = (0u32, 0u8, 0u32);
+    (unsafe { GetLayeredWindowAttributes(hwnd, &mut key, &mut alpha, &mut flags) } != 0)
+        && (flags & LWA_ALPHA) != 0
+        && alpha == HIDDEN_ALPHA
 }
 
 /// Разбирает строки протокола охранника `hide <окно> <слой>` и `show <окно>`. Остаются
@@ -725,7 +1051,9 @@ pub(crate) fn guard_mode() -> Option<i32> {
     for (handle, added) in parse_guard_lines(lines) {
         // В штатном запуске stdin соединён с родителем через анонимный канал.
         // Режим можно вызвать отдельно, поэтому строки сами по себе не удостоверяют HWND.
-        restore_real(handle as HWND, added);
+        if is_takt_hidden(handle as HWND) {
+            restore_real(handle as HWND, added);
+        }
     }
     Some(0)
 }
@@ -765,9 +1093,15 @@ impl Guard {
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        // Закрытый канал отпускает охранника; дожидаемся, пока он отработает.
+        // Закрытый канал отпускает охранника; ждём кратко и не блокируем интерфейс.
         self.input = None;
-        let _ = self.child.wait();
+        for _ in 0..6 {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => std::thread::sleep(Duration::from_millis(8)),
+                Err(_) => return,
+            }
+        }
     }
 }
 
@@ -780,21 +1114,42 @@ struct Pass<'a> {
     paint: &'a PaintState,
     serial: u64,
     thread_id: u32,
-    device: Option<&'a wgc::Device>,
+    border: BorderSpec,
+    strip_top_line: bool,
+    see_through_override: Option<u8>,
+}
+
+struct Plate {
+    hwnd: HWND,
+    rect: (i32, i32, i32, i32),
+    corner: i32,
 }
 
 struct Overlay {
     target: HWND,
+    target_pid: u32,
+    surface: Surface,
     hwnd: HWND,
     rect: Option<RECT>,
     mask: Mask,
     cover: Vec<u8>,
+    border: BorderSpec,
+    border_cover: Vec<u8>,
+    strip_top_line: bool,
+    surface_alpha: u8,
     fill: Fill,
     background: Vec<u8>,
     background_serial: u64,
-    grabber: Option<wgc::Grabber>,
-    /// Последний кадр захвата (премультиплицированный BGRA).
+    grabber: Option<wgc::Feed>,
+    grabber_created_at: Option<Instant>,
+    retry_at: Option<Instant>,
+    last_pointer: Option<(i32, i32)>,
+    expect_frame: Option<Instant>,
+    /// Последний проверенный кадр захвата (премультиплицированный BGRA).
     frame: Vec<u8>,
+    /// Входящий кадр от WGC до проверки на наличие содержимого.
+    incoming: Vec<u8>,
+    bg_dib: Option<Dib>,
     output: Option<Dib>,
     shown: bool,
     /// Настоящая панель спрятана нами (слой с альфой 1).
@@ -803,36 +1158,67 @@ struct Overlay {
     added_layer: bool,
     /// Нужно ли пересоставить кадр, даже если захват ничего не прислал.
     dirty: bool,
-    /// Пластины с размытием под панелью, по одной на остров, и их прямоугольники.
-    plates: Vec<(HWND, (i32, i32, i32, i32))>,
+    /// Нужно ли пересчитать цвет заливки (только при новом кадре захвата или смене маски).
+    fill_dirty: bool,
+    /// Сколько подряд пустых/залитых без значков кадров пришло от WGC.
+    blank_frames: u8,
+    /// Время последнего кадра с видимым содержимым.
+    last_good_frame: Option<Instant>,
+    /// Пластины с размытием под наложением.
+    plates: Vec<Plate>,
 }
 
 impl Overlay {
-    fn create(target: HWND) -> Option<Self> {
+    fn create(target: HWND, target_pid: u32, surface: Surface) -> Option<Self> {
         Some(Self {
             target,
+            target_pid,
+            surface,
             hwnd: create_overlay()?,
             rect: None,
             mask: Mask::default(),
             cover: Vec::new(),
+            border: BorderSpec::default(),
+            border_cover: Vec::new(),
+            strip_top_line: false,
+            surface_alpha: 255,
             fill: Fill::default(),
             background: Vec::new(),
             background_serial: u64::MAX,
             grabber: None,
+            grabber_created_at: None,
+            retry_at: None,
+            last_pointer: None,
+            expect_frame: None,
             frame: Vec::new(),
+            incoming: Vec::new(),
+            bg_dib: None,
             output: None,
             shown: false,
             hidden: false,
             added_layer: false,
             dirty: true,
+            fill_dirty: true,
+            blank_frames: 0,
+            last_good_frame: None,
             plates: Vec::new(),
         })
     }
 
-    /// Ставит или убирает пластины с размытием. Они нужны, только когда фон прозрачен,
-    /// настоящая панель спрятана и пользователь просил размытие.
+    fn plate_anchor(&self) -> HWND {
+        if z_ordered_above(self.hwnd, self.target) {
+            self.target
+        } else {
+            self.hwnd
+        }
+    }
+
+    /// Порядок сверху вниз: значки, родное окно, размытие. Пластина между
+    /// значками и родным окном перекрывает его для DWM, и захват перестаёт
+    /// получать кадры анимации при наведении. Когда меню «Пуск» поднимает панель
+    /// в более высокий Z-диапазон, пластина якорится под наложением, а не над ним.
     fn update_plate(&mut self, wanted: bool, rect: RECT) {
-        if !wanted {
+        if !wanted || !self.shown {
             self.drop_plates();
             return;
         }
@@ -847,49 +1233,88 @@ impl Overlay {
         } else {
             &self.mask.islands
         };
+        let corner_pref = if self.mask.radius >= 8 {
+            DWMWCP_ROUND
+        } else if self.mask.radius > 0 {
+            DWMWCP_ROUNDSMALL
+        } else {
+            DWMWCP_DONOTROUND
+        };
+        let inset = if self.mask.radius > 0 { 1 } else { 0 };
         let rects: Vec<(i32, i32, i32, i32)> = islands
             .iter()
             .map(|island| {
-                (
-                    rect.left + island.left,
-                    rect.top + island.top,
-                    island.width(),
-                    island.height(),
-                )
+                let iw = island.width();
+                let ih = island.height();
+                if inset > 0 && iw > 6 && ih > 6 {
+                    (
+                        rect.left + island.left + inset,
+                        rect.top + island.top + inset,
+                        iw - inset * 2,
+                        ih - inset * 2,
+                    )
+                } else {
+                    (rect.left + island.left, rect.top + island.top, iw, ih)
+                }
             })
             .collect();
         while self.plates.len() > rects.len() {
-            if let Some((plate, _)) = self.plates.pop() {
-                unsafe { DestroyWindow(plate) };
+            if let Some(plate) = self.plates.pop() {
+                unsafe { DestroyWindow(plate.hwnd) };
             }
         }
+        let base_anchor = self.plate_anchor();
         for (index, wanted_rect) in rects.iter().enumerate() {
             if self.plates.len() <= index {
                 let Some(plate) = create_plate() else {
                     return;
                 };
                 blur_behind(plate);
-                self.plates.push((plate, (0, 0, 0, 0)));
+                self.plates.push(Plate {
+                    hwnd: plate,
+                    rect: (0, 0, 0, 0),
+                    corner: -1,
+                });
             }
-            let (plate, current) = &mut self.plates[index];
+            let anchor = if index == 0 {
+                base_anchor
+            } else {
+                self.plates[index - 1].hwnd
+            };
+            let plate = &mut self.plates[index];
+            let plate_area = RECT {
+                left: wanted_rect.0,
+                top: wanted_rect.1,
+                right: wanted_rect.0 + wanted_rect.2,
+                bottom: wanted_rect.1 + wanted_rect.3,
+            };
             unsafe {
-                if *current != *wanted_rect {
+                if plate.corner != corner_pref {
+                    DwmSetWindowAttribute(
+                        plate.hwnd,
+                        DWMWA_WINDOW_CORNER_PREFERENCE as _,
+                        (&corner_pref as *const i32).cast::<c_void>(),
+                        4,
+                    );
+                    plate.corner = corner_pref;
+                }
+                let need_z = !z_ordered_above(self.hwnd, plate.hwnd)
+                    || has_visible_between(anchor, plate.hwnd, Some(plate_area));
+                if plate.rect != *wanted_rect {
                     SetWindowPos(
-                        *plate,
-                        self.target,
+                        plate.hwnd,
+                        anchor,
                         wanted_rect.0,
                         wanted_rect.1,
                         wanted_rect.2,
                         wanted_rect.3,
                         SWP_NOACTIVATE | SWP_SHOWWINDOW,
                     );
-                    *current = *wanted_rect;
-                }
-                // Прямо под настоящей панелью.
-                if GetWindow(self.target, GW_HWNDNEXT) != *plate && index == 0 {
+                    plate.rect = *wanted_rect;
+                } else if need_z {
                     SetWindowPos(
-                        *plate,
-                        self.target,
+                        plate.hwnd,
+                        anchor,
                         0,
                         0,
                         0,
@@ -902,15 +1327,21 @@ impl Overlay {
     }
 
     fn drop_plates(&mut self) {
-        for (plate, _) in self.plates.drain(..) {
-            unsafe { DestroyWindow(plate) };
+        for plate in self.plates.drain(..) {
+            unsafe { DestroyWindow(plate.hwnd) };
         }
+    }
+
+    fn target_alive(&self) -> bool {
+        let mut pid = 0;
+        let thread = unsafe { GetWindowThreadProcessId(self.target, &mut pid) };
+        thread != 0 && (self.target_pid == 0 || self.target_pid == pid)
     }
 
     /// Прячет настоящую панель (альфа 1) или возвращает её. Если слоем уже пользуется
     /// кто-то другой, панель не трогаем.
     fn hide_real(&mut self, hide: bool, guard: &mut Option<Guard>) {
-        if unsafe { IsWindow(self.target) } == 0 {
+        if !self.target_alive() {
             // Окна уже нет. Охранник всё равно должен забыть его: номер окна могут
             // выдать другому окну, и возвращать ему «вид» нельзя.
             if self.hidden
@@ -931,7 +1362,12 @@ impl Overlay {
                 set_ex_style(self.target, style | WS_EX_LAYERED);
                 self.added_layer = true;
             } else if !self.added_layer {
-                return;
+                if is_takt_hidden(self.target) {
+                    // Слой с альфой 1 остался от Такта — берём управление на себя.
+                    self.added_layer = true;
+                } else {
+                    return;
+                }
             }
             // Пытаемся записать восстановление до изменения альфы. Запись и flush
             // выполняются по возможности, подтверждения от охранника нет.
@@ -947,10 +1383,20 @@ impl Overlay {
             }
             // SAFETY: Мы проверили HWND и запросили WS_EX_LAYERED либо уже владеем
             // этим слоем. Win32 получает дескриптор и альфу по значению.
-            unsafe { SetLayeredWindowAttributes(self.target, 0, HIDDEN_ALPHA, LWA_ALPHA) };
-            self.hidden = true;
-        } else {
-            restore_real(self.target, self.added_layer);
+            let ok =
+                unsafe { SetLayeredWindowAttributes(self.target, 0, HIDDEN_ALPHA, LWA_ALPHA) } != 0;
+            if ok {
+                self.hidden = true;
+            } else {
+                if let Some(guard) = guard.as_mut() {
+                    guard.tell(&format!("show {}", self.target as isize));
+                }
+                if self.added_layer {
+                    set_ex_style(self.target, style & !WS_EX_LAYERED);
+                    self.added_layer = false;
+                }
+            }
+        } else if restore_real(self.target, self.added_layer) {
             if let Some(guard) = guard.as_mut() {
                 guard.tell(&format!("show {}", self.target as isize));
             }
@@ -967,21 +1413,46 @@ impl Overlay {
         self.drop_plates();
     }
 
-    /// Ставит наложение прямо над панелью в порядке окон.
+    /// Ставит наложение прямо над панелью в порядке окон, не создавая борьбы Z-порядка
+    /// с невидимыми окнами оболочки или панелью, поднятой в более высокий Z-диапазон.
     fn stack(&self) {
+        let area = self.rect.or_else(|| window_rect(self.target));
         unsafe {
-            if GetWindow(self.hwnd, GW_HWNDNEXT) == self.target {
+            if target_in_higher_band(self.hwnd, self.target) {
+                if area.is_none_or(|a| has_visible_same_band_above(self.hwnd, a)) {
+                    SetWindowPos(
+                        self.hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                }
                 return;
             }
-            let above = GetWindow(self.target, GW_HWNDPREV);
-            let after = if above.is_null() {
-                HWND_TOPMOST
-            } else if above == self.hwnd {
+            if !has_visible_between(self.hwnd, self.target, area) {
                 return;
-            } else {
-                above
-            };
-            SetWindowPos(
+            }
+            let my_band = window_band(self.hwnd);
+            let mut after = HWND_TOPMOST;
+            let mut above = GetWindow(self.target, GW_HWNDPREV);
+            for _ in 0..256 {
+                if above.is_null() {
+                    break;
+                }
+                if above != self.hwnd
+                    && my_band.is_none_or(|b| window_band(above).is_none_or(|ab| ab <= b))
+                    && IsWindowVisible(above) != 0
+                    && !is_cloaked(above)
+                {
+                    after = above;
+                    break;
+                }
+                above = GetWindow(above, GW_HWNDPREV);
+            }
+            let ok = SetWindowPos(
                 self.hwnd,
                 after,
                 0,
@@ -990,22 +1461,109 @@ impl Overlay {
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
+            if after != HWND_TOPMOST && (ok == 0 || !z_ordered_above(self.hwnd, self.target)) {
+                SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
         }
+    }
+
+    fn withdraw(&mut self, guard: &mut Option<Guard>) {
+        self.hide_overlay();
+        self.hide_real(false, guard);
+        self.grabber = None;
+        self.grabber_created_at = None;
+        self.frame.clear();
+        self.incoming.clear();
+        self.last_good_frame = None;
+        self.last_pointer = None;
+        self.expect_frame = None;
+        self.blank_frames = 0;
+    }
+
+    fn ingest_taskbar_frame(&mut self, now: Instant, width: usize) -> bool {
+        let candidate_fill = estimate_fill(&self.incoming, &self.cover).unwrap_or(self.fill);
+        let skip_top = if self.strip_top_line { 2 } else { 0 };
+        if frame_has_content_ex(&self.incoming, &self.cover, candidate_fill, skip_top, width) {
+            std::mem::swap(&mut self.frame, &mut self.incoming);
+            self.fill = candidate_fill;
+            self.fill_dirty = false;
+            self.blank_frames = 0;
+            self.last_good_frame = Some(now);
+            self.retry_at = None;
+            self.expect_frame = None;
+            self.dirty = true;
+            true
+        } else {
+            self.blank_frames = self.blank_frames.saturating_add(1);
+            false
+        }
+    }
+
+    fn failed_capture(&mut self, guard: &mut Option<Guard>) {
+        self.withdraw(guard);
+        if self.surface == Surface::Taskbar
+            && !self.hidden
+            && self.target_alive()
+            && is_takt_hidden(self.target)
+        {
+            restore_real(self.target, true);
+        }
+        self.retry_at = Some(Instant::now() + Duration::from_secs(2));
+    }
+
+    /// На неподвижном рабочем столе WGC вправе не выдавать кадры. Отсутствие
+    /// отклика проверяем только при заметном движении внутри уже отслеживаемой
+    /// панели, а уход курсора или поднятие панели под меню «Пуск» сбрасывают ожидание.
+    fn missing_response(&mut self, now: Instant, pointer: Option<(i32, i32)>) -> bool {
+        if !self.shown || pointer.is_none() || target_in_higher_band(self.hwnd, self.target) {
+            self.expect_frame = None;
+            self.last_pointer = pointer;
+            return false;
+        }
+        if let Some((x, y)) = pointer {
+            if let Some((px, py)) = self.last_pointer {
+                if (px.abs_diff(x) >= 48 || py.abs_diff(y) >= 24)
+                    && self.last_good_frame.is_some_and(|last| {
+                        now.saturating_duration_since(last) >= Duration::from_secs(2)
+                    })
+                {
+                    self.expect_frame
+                        .get_or_insert(now + Duration::from_millis(1000));
+                    self.last_pointer = Some((x, y));
+                }
+            } else {
+                self.last_pointer = Some((x, y));
+            }
+        }
+        self.expect_frame.is_some_and(|deadline| now >= deadline)
     }
 
     /// Один проход. Настоящая панель прячется, только когда наложение уже на экране.
     fn update(&mut self, mask: &Mask, pass: &Pass, guard: &mut Option<Guard>) {
         let target = self.target;
-        let visible = unsafe { IsWindowVisible(target) } != 0
+        let visible = self.target_alive()
+            && unsafe { IsWindowVisible(target) } != 0
             && unsafe { IsIconic(target) } == 0
             && !is_cloaked(target);
         let Some(rect) = visible.then(|| window_rect(target)).flatten() else {
             #[cfg(debug_assertions)]
             debug_stats::event(&format!("hide overlay: target {target:?} not visible"));
-            self.hide_overlay();
-            self.hide_real(false, guard);
+            self.withdraw(guard);
             return;
         };
+        let now = Instant::now();
+        if self.retry_at.is_some_and(|deadline| now < deadline) {
+            self.hide_real(false, guard);
+            return;
+        }
         let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
         let moved = self.rect.is_none_or(|old| {
             (old.left, old.top, old.right, old.bottom)
@@ -1017,37 +1575,120 @@ impl Overlay {
         if pass.surface == Surface::ModernMenu {
             if resized {
                 self.mask = mask.clone();
+                self.border = BorderSpec::default();
                 self.cover.clear();
+                self.border_cover.clear();
                 self.background_serial = u64::MAX;
             }
-        } else if moved || self.mask != *mask {
+        } else if resized
+            || self.mask != *mask
+            || self.border.visible_width() != pass.border.visible_width()
+        {
             self.mask = mask.clone();
-            self.cover = coverage(width, height, &self.mask);
+            let bw = pass.border.visible_width();
+            let (cover, border_cover) = coverage_with_border(width, height, &self.mask, bw);
+            self.cover = cover;
+            self.border_cover = border_cover;
+            self.dirty = true;
+            self.fill_dirty = true;
+        }
+        let alpha = pass
+            .see_through_override
+            .map(|st| (u32::from(100 - st.min(100)) * 255 / 100) as u8)
+            .unwrap_or_else(|| pass.layer.surface_alpha());
+        if self.strip_top_line != pass.strip_top_line
+            || self.border != pass.border
+            || self.surface_alpha != alpha
+        {
+            self.border = pass.border;
+            self.strip_top_line = pass.strip_top_line;
+            self.surface_alpha = alpha;
             self.dirty = true;
         }
         if resized {
             // Размер изменился: захват, кадр и буфер вывода строятся заново.
-            self.grabber = None;
-            self.frame.clear();
+            self.withdraw(guard);
+            self.bg_dib = None;
             self.output = Dib::new(width, height);
+            self.fill_dirty = true;
+            self.blank_frames = 0;
         }
         if moved {
             self.rect = Some(rect);
             self.dirty = true;
         }
-        if self.grabber.is_none()
-            && let Some(device) = pass.device
-        {
-            self.grabber =
-                wgc::Grabber::new(device, target as isize, width, height, pass.thread_id);
+        if self.grabber.is_none() && (self.shown || self.hidden) {
+            self.failed_capture(guard);
+            return;
         }
-        if let Some(grabber) = self.grabber.as_mut()
-            && grabber.take_ready()
-            && grabber.latest(&mut self.frame)
+        if self.grabber.is_none() && pass.thread_id != 0 {
+            self.grabber_created_at = Some(now);
+            self.grabber = wgc::Feed::start(
+                target as isize,
+                self.target_pid,
+                width,
+                height,
+                pass.thread_id,
+                pass.surface == Surface::Taskbar,
+            );
+            if self.grabber.is_none() {
+                self.failed_capture(guard);
+                return;
+            }
+        }
+        let result = self
+            .grabber
+            .as_ref()
+            .map_or(wgc::Poll::Idle, |feed| feed.poll(&mut self.incoming));
+        let new_frame = result == wgc::Poll::Frame;
+        if result == wgc::Poll::Lost
+            || (!new_frame
+                && self.frame.is_empty()
+                && self
+                    .grabber_created_at
+                    .is_some_and(|start| start.elapsed() >= Duration::from_millis(1500)))
         {
+            self.failed_capture(guard);
+            return;
+        }
+        if new_frame {
             #[cfg(debug_assertions)]
             debug_stats::event(&format!("frame for {target:?}"));
-            self.dirty = true;
+            if pass.surface == Surface::Taskbar {
+                if !self.ingest_taskbar_frame(now, width as usize)
+                    && ((!self.shown
+                        && self
+                            .grabber_created_at
+                            .is_some_and(|t| t.elapsed() >= Duration::from_millis(1500)))
+                        || (self.blank_frames >= 5
+                            && !target_in_higher_band(self.hwnd, self.target)))
+                {
+                    self.failed_capture(guard);
+                    return;
+                }
+            } else {
+                std::mem::swap(&mut self.frame, &mut self.incoming);
+                self.retry_at = None;
+                self.expect_frame = None;
+                self.dirty = true;
+                self.fill_dirty = true;
+            }
+        } else if self.shown {
+            let mut p = POINT::default();
+            let position = (unsafe { GetCursorPos(&mut p) } != 0
+                && p.x >= rect.left
+                && p.x < rect.right
+                && p.y >= rect.top
+                && p.y < rect.bottom)
+                .then_some((p.x, p.y));
+            let pointer = position.filter(|&(x, y)| {
+                let offset = ((y - rect.top) * width + x - rect.left) as usize;
+                self.cover.get(offset).is_some_and(|&opacity| opacity != 0)
+            });
+            if self.missing_response(now, pointer) {
+                self.failed_capture(guard);
+                return;
+            }
         }
         if pass.surface == Surface::ModernMenu && !self.frame.is_empty() {
             let Some(card) = card_bounds(&self.frame, width, height) else {
@@ -1068,17 +1709,30 @@ impl Overlay {
                 self.dirty = true;
             }
         }
-        if self.background_serial != pass.serial || moved {
+        if self.background_serial != pass.serial
+            || resized
+            || (moved && pass.paint.attach == backdrop::Attach::Screen)
+        {
             self.render_background(rect, pass.paint, pass.surface);
             self.background_serial = pass.serial;
             self.dirty = true;
         }
         if self.dirty && !self.frame.is_empty() {
-            self.present(
+            if self.fill_dirty {
+                if let Some(fill) = estimate_fill(&self.frame, &self.cover) {
+                    self.fill = fill;
+                }
+                self.fill_dirty = false;
+            }
+            if !self.present(
                 rect,
-                pass.layer.surface_alpha(),
+                alpha,
                 pass.surface == Surface::ModernMenu,
-            );
+                pass.surface == Surface::Taskbar && self.strip_top_line,
+            ) {
+                self.hide_overlay();
+                self.hide_real(false, guard);
+            }
             self.dirty = false;
         }
         if self.shown {
@@ -1093,6 +1747,10 @@ impl Overlay {
             (always_hide || pass.layer.see_through > 0) && self.shown,
             guard,
         );
+        if !self.shown && !self.hidden && pass.surface == Surface::Taskbar && is_takt_hidden(target)
+        {
+            restore_real(target, true);
+        }
         self.update_plate(
             pass.layer.blur_behind && pass.layer.see_through > 0 && self.hidden,
             rect,
@@ -1101,7 +1759,14 @@ impl Overlay {
 
     fn render_background(&mut self, rect: RECT, paint: &PaintState, surface: Surface) {
         let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
-        let Some(canvas) = Dib::new(width, height) else {
+        let reuse = self
+            .bg_dib
+            .as_ref()
+            .is_some_and(|dib| dib.width == width && dib.height == height);
+        if !reuse {
+            self.bg_dib = Dib::new(width, height);
+        }
+        let Some(canvas) = self.bg_dib.as_ref() else {
             return;
         };
         if surface == Surface::ModernMenu
@@ -1135,17 +1800,27 @@ impl Overlay {
     }
 
     /// Составляет кадр и выставляет его окну-наложению.
-    fn present(&mut self, rect: RECT, alpha: u8, preserve_shadow: bool) {
-        if let Some(fill) = estimate_fill(&self.frame, &self.cover) {
-            self.fill = fill;
+    fn present(
+        &mut self,
+        rect: RECT,
+        alpha: u8,
+        preserve_shadow: bool,
+        strip_top_line: bool,
+    ) -> bool {
+        if self.fill_dirty {
+            if let Some(fill) = estimate_fill(&self.frame, &self.cover) {
+                self.fill = fill;
+            }
+            self.fill_dirty = false;
         }
         let Some(output) = self.output.as_mut() else {
-            return;
+            return false;
         };
         if self.background.len() != output.len() || self.frame.len() != output.len() {
-            return;
+            return false;
         }
-        compose_surface(
+        let row_w = output.width.max(0) as usize;
+        compose_surface_ex(
             &self.frame,
             &self.cover,
             &self.background,
@@ -1153,7 +1828,15 @@ impl Overlay {
             self.fill,
             output.bytes_mut(),
             preserve_shadow,
+            if strip_top_line { 2 } else { 0 },
+            row_w,
         );
+        if self.border.alpha > 0
+            && self.border.width > 0
+            && self.border_cover.len() * 4 == output.len()
+        {
+            apply_border(output.bytes_mut(), &self.border_cover, self.border);
+        }
         #[cfg(debug_assertions)]
         {
             debug_stats::PRESENTS.fetch_add(1, Ordering::Relaxed);
@@ -1189,7 +1872,7 @@ impl Overlay {
         // SAFETY: Оверлей создан с WS_EX_LAYERED и использует попиксельную альфу.
         // `output` удерживает DC и DIB нужного размера с премультиплицированным BGRA.
         // Позиция, размер, начало и параметры смешивания живут до возврата Win32.
-        unsafe {
+        let updated = unsafe {
             UpdateLayeredWindow(
                 self.hwnd,
                 null_mut(),
@@ -1200,8 +1883,13 @@ impl Overlay {
                 0,
                 &blend,
                 ULW_ALPHA,
-            );
-            if !self.shown {
+            )
+        } != 0;
+        if !updated {
+            return false;
+        }
+        if !self.shown {
+            unsafe {
                 SetWindowPos(
                     self.hwnd,
                     HWND_TOPMOST,
@@ -1211,16 +1899,15 @@ impl Overlay {
                     0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
-                self.shown = true;
             }
+            self.shown = true;
         }
+        true
     }
 
     /// Возвращает панель и убирает наложение.
     fn release(mut self, guard: &mut Option<Guard>) {
-        self.drop_plates();
-        self.hide_real(false, guard);
-        self.grabber = None;
+        self.withdraw(guard);
         // SAFETY: `release` потребляет оверлей и уничтожает его HWND в потоке окна.
         unsafe { DestroyWindow(self.hwnd) };
     }
@@ -1249,126 +1936,11 @@ mod debug_stats {
     }
 }
 
-// ---- подготовка картинки в фоне -----------------------------------------------------
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct PrepKey {
-    path: String,
-    stamp: (u64, u64),
-    look: Look,
-}
-
-struct PrepResult {
-    key: PrepKey,
-    media: Option<Arc<Media>>,
-    outcome: Result<Prepared, String>,
-}
-
-#[derive(Default)]
-struct Preparer {
-    media: Option<(String, (u64, u64), Arc<Media>)>,
-    ready: Option<PrepKey>,
-    job: Option<Arc<Mutex<Option<PrepResult>>>>,
-    error: Option<String>,
-}
-
-impl Preparer {
-    fn key_for(layer: &backdrop::Settings) -> PrepKey {
-        let use_image = layer.source == backdrop::Source::Image && !layer.image.is_empty();
-        PrepKey {
-            path: if use_image {
-                layer.image.clone()
-            } else {
-                String::new()
-            },
-            stamp: if use_image {
-                backdrop::file_stamp(&layer.image)
-            } else {
-                (0, 0)
-            },
-            look: layer.look(),
-        }
-    }
-
-    /// Просит нужный набор кадров. Сплошной цвет готов сразу.
-    fn request(&mut self, layer: &backdrop::Settings) -> Option<Prepared> {
-        let key = Self::key_for(layer);
-        if self.ready.as_ref() == Some(&key) || self.job.is_some() {
-            return None;
-        }
-        if key.path.is_empty() {
-            self.error = None;
-            self.ready = Some(key.clone());
-            return Some(media::prepare_color(&key.look));
-        }
-        let cached = self
-            .media
-            .as_ref()
-            .filter(|(path, stamp, _)| *path == key.path && *stamp == key.stamp)
-            .map(|(_, _, media)| Arc::clone(media));
-        let slot = Arc::new(Mutex::new(None));
-        let worker_slot = Arc::clone(&slot);
-        std::thread::spawn(move || {
-            let (media, outcome) = match cached {
-                Some(media) => (Some(Arc::clone(&media)), Ok(media)),
-                None => match Media::load(Path::new(&key.path)) {
-                    Ok(media) => {
-                        let media = Arc::new(media);
-                        (Some(Arc::clone(&media)), Ok(media))
-                    }
-                    Err(error) => (None, Err(error)),
-                },
-            };
-            let outcome = outcome.map(|media| media::prepare(&media, &key.look));
-            if let Ok(mut guard) = worker_slot.lock() {
-                *guard = Some(PrepResult {
-                    key,
-                    media,
-                    outcome,
-                });
-            }
-        });
-        self.job = Some(slot);
-        None
-    }
-
-    /// Забирает готовый результат подготовки.
-    fn poll(&mut self) -> Option<Prepared> {
-        let result = self
-            .job
-            .as_ref()
-            .and_then(|slot| slot.lock().ok().and_then(|mut slot| slot.take()))?;
-        self.job = None;
-        let PrepResult {
-            key,
-            media,
-            outcome,
-        } = result;
-        if let Some(media) = media {
-            self.media = Some((key.path.clone(), key.stamp, media));
-        }
-        match outcome {
-            Ok(prepared) => {
-                self.error = None;
-                self.ready = Some(key);
-                Some(prepared)
-            }
-            Err(error) => {
-                // Вместо картинки показываем цвет, чтобы панель не оставалась пустой.
-                self.error = Some(error);
-                let fallback = media::prepare_color(&key.look);
-                self.ready = Some(key);
-                Some(fallback)
-            }
-        }
-    }
-}
-
 // ---- поток --------------------------------------------------------------------------
 
-/// Класс окон классических меню.
+#[cfg(test)]
 const CLASSIC_MENU_CLASS: &str = "#32768";
-/// Классы окон современных всплывающих меню Windows 11 (WinUI / XAML).
+#[cfg(test)]
 const MODERN_MENU_CLASSES: [&str; 2] = [
     "Microsoft.UI.Content.PopupWindowSiteBridge",
     "Xaml_WindowedPopupClass",
@@ -1382,6 +1954,7 @@ enum MenuKind {
     Modern,
 }
 
+#[cfg(test)]
 fn menu_kind_from_class(class: &str) -> Option<MenuKind> {
     if class == CLASSIC_MENU_CLASS {
         Some(MenuKind::Classic)
@@ -1433,27 +2006,35 @@ impl Layer {
     }
 
     fn set(&mut self, settings: Option<backdrop::Settings>) {
+        if self.settings == settings {
+            return;
+        }
         let Some(settings) = settings else {
             *self = Self::new();
             return;
         };
+        let redraw = self.paint.fit != settings.fit
+            || self.paint.attach != settings.attach
+            || self.paint.base != settings.color
+            || (!settings.animate && self.paint.frame != 0);
         self.paint.fit = settings.fit;
         self.paint.attach = settings.attach;
         self.paint.base = settings.color;
         if !settings.animate {
             self.paint.frame = 0;
         }
-        if let Some(prepared) = self.preparer.request(&settings) {
+        if let Some(prepared) = self.preparer.request(&settings, null_mut()) {
             self.apply_prepared(prepared);
         }
         self.settings = Some(settings);
-        self.recheck_due = None;
-        // Цвет, подгонка и привязка влияют на фон и без новой картинки.
-        self.serial += 1;
+        // Непрозрачность меняет только композицию. Основа остаётся прежней.
+        if redraw {
+            self.serial += 1;
+        }
     }
 
-    fn apply_prepared(&mut self, prepared: Prepared) {
-        self.paint.canvas = backdrop::make_canvas(prepared);
+    fn apply_prepared(&mut self, canvas: backdrop::Canvas) {
+        self.paint.canvas = Some(canvas);
         self.paint.frame = 0;
         self.animate_due = None;
         self.serial += 1;
@@ -1462,35 +2043,36 @@ impl Layer {
     /// Забирает готовую картинку, перечитывает файл при изменении и меняет кадр GIF.
     /// Возвращает, через сколько слою нужен следующий проход.
     fn tick(&mut self, now: Instant) -> Option<Duration> {
-        if let Some(prepared) = self.preparer.poll() {
+        if let Some(prepared) = self.preparer.poll(null_mut()) {
             self.apply_prepared(prepared);
         }
-        let settings = self.settings.clone()?;
+        let settings = self.settings.as_ref()?;
+        let animate = settings.animate;
         // Картинка, изменившаяся за время подготовки или на диске, запрашивается ещё раз.
         // Дату файла читаем не на каждом проходе.
         if self.recheck_due.is_none_or(|due| now >= due) {
             self.recheck_due = Some(now + Duration::from_secs(2));
-            if let Some(prepared) = self.preparer.request(&settings) {
+            if let Some(prepared) = self.preparer.request(settings, null_mut()) {
                 self.apply_prepared(prepared);
             }
         }
-        self.advance_animation(&settings, now);
+        self.advance_animation(animate, now);
         let mut next: Option<Duration> = None;
         if let Some(due) = self.animate_due {
             next = Some(due.saturating_duration_since(now));
         }
-        if self.preparer.job.is_some() {
+        if self.preparer.busy() {
             next = Some(next.map_or(PREPARE_POLL, |value| value.min(PREPARE_POLL)));
         }
         next
     }
 
-    fn advance_animation(&mut self, settings: &backdrop::Settings, now: Instant) {
+    fn advance_animation(&mut self, animate: bool, now: Instant) {
         let Some(canvas) = self.paint.canvas.as_ref() else {
             return;
         };
         let count = canvas.frames.len();
-        if count < 2 || !settings.animate {
+        if count < 2 || !animate {
             self.animate_due = None;
             return;
         }
@@ -1504,6 +2086,49 @@ impl Layer {
             Some(now + Duration::from_millis(u64::from(delay.max(media::MIN_DELAY_MS))));
         self.serial += 1;
     }
+}
+
+/// У системного меню Проводника тот же класс и те же флаги TrackPopupMenu,
+/// что и у контекстного. Его владелец — само окно, точка открытия — заголовок.
+/// При открытии вверх к заголовку прилегает нижняя граница меню.
+fn at_explorer_caption(popup: RECT, owner: RECT, dpi: u32) -> bool {
+    let height = 48 * dpi.clamp(96, 768) as i32 / 96;
+    let band = owner.top.saturating_sub(2)..=owner.top.saturating_add(height);
+    band.contains(&popup.top) || band.contains(&popup.bottom)
+}
+
+fn classic_menu_active(hwnd: HWND) -> bool {
+    let thread = unsafe { GetWindowThreadProcessId(hwnd, null_mut()) };
+    let mut gui = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    if thread == 0
+        || unsafe { GetGUIThreadInfo(thread, &mut gui) } == 0
+        || gui.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE) == 0
+        || gui.flags & GUI_SYSTEMMENUMODE != 0
+        || gui.hwndMenuOwner.is_null()
+    {
+        return false;
+    }
+    let owner = gui.hwndMenuOwner;
+    // При смене владельца Windows может оставить предыдущее #32768 видимым
+    // до конца анимации. Не оставляем поверх рабочего стола его последний кадр.
+    let foreground = unsafe { GetForegroundWindow() };
+    if foreground.is_null()
+        || (foreground != gui.hwndActive
+            && unsafe { GetAncestor(owner, GA_ROOTOWNER) != GetAncestor(foreground, GA_ROOTOWNER) })
+    {
+        return false;
+    }
+    if backdrop::is_cabinet(owner) {
+        let (Some(menu), Some(window)) = (window_rect(hwnd), window_rect(owner)) else {
+            return false;
+        };
+        let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(owner) };
+        return !at_explorer_caption(menu, window, dpi);
+    }
+    true
 }
 
 /// Окна классических и современных меню на экране, кроме меню самого Такта.
@@ -1530,18 +2155,97 @@ fn menu_windows() -> Vec<(HWND, MenuKind)> {
     found
 }
 
+const fn utf16_array<const N: usize>(bytes: &[u8; N]) -> [u16; N] {
+    let mut out = [0u16; N];
+    let mut i = 0;
+    while i < N {
+        out[i] = bytes[i] as u16;
+        i += 1;
+    }
+    out
+}
+
+const CLASSIC_MENU_UTF16: [u16; 6] = utf16_array(b"#32768");
+const MODERN_MENU_BRIDGE_UTF16: [u16; 42] =
+    utf16_array(b"Microsoft.UI.Content.PopupWindowSiteBridge");
+const MODERN_MENU_XAML_UTF16: [u16; 23] = utf16_array(b"Xaml_WindowedPopupClass");
+
 fn menu_kind(hwnd: HWND) -> Option<MenuKind> {
     let mut buffer = [0u16; 64];
     let len = unsafe { GetClassNameW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32) };
     if len <= 0 {
         return None;
     }
-    let class = String::from_utf16_lossy(&buffer[..len as usize]);
-    menu_kind_from_class(&class)
+    let class = &buffer[..len as usize];
+    if class == CLASSIC_MENU_UTF16 {
+        Some(MenuKind::Classic)
+    } else if class == MODERN_MENU_BRIDGE_UTF16 || class == MODERN_MENU_XAML_UTF16 {
+        Some(MenuKind::Modern)
+    } else {
+        None
+    }
+}
+
+fn is_excluded_shell_popup(hwnd: HWND) -> bool {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    if pid == 0 {
+        return false;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return false;
+    }
+    let mut buf = [0u16; 260];
+    let mut len = buf.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) } != 0;
+    unsafe { CloseHandle(handle) };
+    if !ok || len == 0 {
+        return false;
+    }
+    let path = String::from_utf16_lossy(&buf[..len as usize]);
+    let exe = path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        exe.as_str(),
+        "startmenuexperiencehost.exe"
+            | "searchhost.exe"
+            | "searchapp.exe"
+            | "shellexperiencehost.exe"
+            | "lockapp.exe"
+            | "textinputhost.exe"
+            | "screenclippinghost.exe"
+            | "widgets.exe"
+            | "widgetservice.exe"
+            | "taskmgr.exe"
+    )
+}
+
+fn owner_is_taskbar_surface(hwnd: HWND) -> bool {
+    let owner = unsafe { GetWindow(hwnd, GW_OWNER) };
+    if owner.is_null() {
+        return false;
+    }
+    let mut buffer = [0u16; 64];
+    let len = unsafe { GetClassNameW(owner, buffer.as_mut_ptr(), buffer.len() as i32) };
+    if len <= 0 {
+        return false;
+    }
+    let name = String::from_utf16_lossy(&buffer[..len as usize]);
+    matches!(
+        name.as_str(),
+        "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "TaskListThumbnailWnd"
+    )
 }
 
 fn is_modern_menu_candidate(hwnd: HWND) -> bool {
     if ex_style(hwnd) & WS_EX_TRANSPARENT != 0 {
+        return false;
+    }
+    if owner_is_taskbar_surface(hwnd) || is_excluded_shell_popup(hwnd) {
         return false;
     }
     let Some(rect) = window_rect(hwnd) else {
@@ -1557,7 +2261,7 @@ fn is_modern_menu_candidate(hwnd: HWND) -> bool {
     if let Some(mon) = backdrop::monitor_rect(hwnd) {
         let mon_w = (mon.right - mon.left).max(1);
         let mon_h = (mon.bottom - mon.top).max(1);
-        if width * 100 >= mon_w * 85 && height * 100 >= mon_h * 85 {
+        if width * 100 >= mon_w * 70 && height * 100 >= mon_h * 40 {
             return false;
         }
     }
@@ -1576,20 +2280,34 @@ fn menu_radius(hwnd: HWND) -> i32 {
     MENU_RADIUS_DIP * dpi as i32 / 96
 }
 
-/// Событие меню от WinEvent: поток должен немедленно провести проход.
-static MENU_EVENT: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    static MENU_EVENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // WinEvent вызывается на потоке наложений. Окно WinUI может скрыться и
+    // открыться с тем же HWND между двумя кадрами. Старый захват ему не подходит.
+    static CLOSED_MENUS: std::cell::RefCell<Vec<isize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
 unsafe extern "system" fn menu_event(
     _hook: HWINEVENTHOOK,
-    _event: u32,
+    event: u32,
     hwnd: HWND,
     object: i32,
     _child: i32,
     _thread: u32,
     _time: u32,
 ) {
-    if object == OBJID_WINDOW && !hwnd.is_null() && menu_kind(hwnd).is_some() {
-        MENU_EVENT.store(true, Ordering::Release);
+    // К моменту MENUEND класс уничтоженного окна уже недоступен.
+    if matches!(event, EVENT_SYSTEM_FOREGROUND..=EVENT_SYSTEM_MENUPOPUPEND)
+        || (object == OBJID_WINDOW && !hwnd.is_null() && menu_kind(hwnd).is_some())
+    {
+        if !hwnd.is_null() && matches!(event, EVENT_SYSTEM_MENUPOPUPEND | EVENT_OBJECT_HIDE) {
+            CLOSED_MENUS.with_borrow_mut(|closed| {
+                if closed.len() < 64 && !closed.contains(&(hwnd as isize)) {
+                    closed.push(hwnd as isize);
+                }
+            });
+        }
+        MENU_EVENT.set(true);
     }
 }
 
@@ -1599,11 +2317,13 @@ struct State {
     overlays: HashMap<isize, Overlay>,
     layers: [Layer; 2],
     status: Arc<Mutex<Status>>,
+    last_status: Status,
     guard: Option<Guard>,
-    device: Option<wgc::Device>,
-    device_failed: bool,
     thread_id: u32,
     menu_hooks: Vec<HWINEVENTHOOK>,
+    menu_dirty: bool,
+    menu_recheck_due: Instant,
+    cached_menus: Vec<(HWND, MenuKind)>,
 }
 
 impl State {
@@ -1613,11 +2333,13 @@ impl State {
             overlays: HashMap::new(),
             layers: [Layer::new(), Layer::new()],
             status,
+            last_status: Status::default(),
             guard: None,
-            device: None,
-            device_failed: false,
             thread_id,
             menu_hooks: Vec::new(),
+            menu_dirty: true,
+            menu_recheck_due: Instant::now(),
+            cached_menus: Vec::new(),
         }
     }
 
@@ -1626,6 +2348,7 @@ impl State {
         self.layers[Surface::Taskbar.layer_index()].set(taskbar);
         self.layers[Surface::ClassicMenu.layer_index()].set(spec.menu.clone());
         self.set_menu_hooks(spec.menu.is_some());
+        self.menu_dirty |= self.spec.as_deref().is_none_or(|old| old.menu != spec.menu);
         self.spec = Some(Arc::new(spec));
     }
 
@@ -1633,9 +2356,8 @@ impl State {
     fn set_menu_hooks(&mut self, wanted: bool) {
         if wanted && self.menu_hooks.is_empty() {
             for (from, to) in [
-                (EVENT_SYSTEM_MENUPOPUPSTART, EVENT_SYSTEM_MENUPOPUPEND),
-                (EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE),
-                (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+                (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MENUPOPUPEND),
+                (EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE),
             ] {
                 let hook = unsafe {
                     SetWinEventHook(
@@ -1670,41 +2392,79 @@ impl State {
         let Some(spec) = self.spec.clone() else {
             return next;
         };
-        if self.device.is_none() && !self.device_failed {
-            self.device = wgc::Device::new();
-            self.device_failed = self.device.is_none();
-        }
 
         // Цели прохода: панели из запроса и меню, найденные сейчас.
-        let mut targets: Vec<(isize, Surface, Mask)> = spec
+        type PassTarget = (isize, u32, Surface, Mask, BorderSpec, bool, Option<u8>);
+        let mut targets: Vec<PassTarget> = spec
             .targets
             .iter()
-            .map(|target| (target.hwnd, Surface::Taskbar, target.mask.clone()))
+            .map(|target| {
+                (
+                    target.hwnd,
+                    target.pid,
+                    Surface::Taskbar,
+                    target.mask.clone(),
+                    target.border,
+                    target.strip_top_line,
+                    target.see_through_override,
+                )
+            })
             .collect();
         if spec.menu.is_some() {
-            for (hwnd, kind) in menu_windows() {
+            if self.menu_dirty || now >= self.menu_recheck_due {
+                self.cached_menus = menu_windows();
+                self.menu_dirty = false;
+                self.menu_recheck_due = now
+                    + if self.cached_menus.is_empty() {
+                        Duration::from_secs(1)
+                    } else {
+                        HEARTBEAT
+                    };
+            }
+            for &(hwnd, kind) in &self.cached_menus {
+                if unsafe { IsWindowVisible(hwnd) } == 0 || menu_kind(hwnd) != Some(kind) {
+                    self.menu_dirty = true;
+                    continue;
+                }
+                if kind == MenuKind::Classic && !classic_menu_active(hwnd) {
+                    continue;
+                }
                 let surface = match kind {
                     MenuKind::Classic => Surface::ClassicMenu,
                     MenuKind::Modern => Surface::ModernMenu,
                 };
+                let mut pid = 0u32;
+                unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
                 targets.push((
                     hwnd as isize,
+                    pid,
                     surface,
                     Mask {
                         islands: Vec::new(),
                         radius: menu_radius(hwnd),
                     },
+                    BorderSpec::default(),
+                    false,
+                    None,
                 ));
             }
+        } else {
+            self.cached_menus.clear();
         }
+        let closed = CLOSED_MENUS.with(|ended| ended.take());
         let stale: Vec<isize> = self
             .overlays
-            .keys()
-            .copied()
-            .filter(|handle| {
-                !targets.iter().any(|(live, _, _)| live == handle)
-                    || unsafe { IsWindow(*handle as HWND) } == 0
+            .iter()
+            .filter(|(handle, overlay)| {
+                (overlay.surface != Surface::Taskbar && closed.contains(*handle))
+                    || !targets.iter().any(|(live, pid, surface, _, _, _, _)| {
+                        live == *handle
+                            && overlay.surface == *surface
+                            && (*pid == 0 || overlay.target_pid == 0 || *pid == overlay.target_pid)
+                    })
+                    || unsafe { IsWindow(**handle as HWND) } == 0
             })
+            .map(|(&handle, _)| handle)
             .collect();
         for handle in stale {
             #[cfg(debug_assertions)]
@@ -1713,13 +2473,13 @@ impl State {
                 overlay.release(&mut self.guard);
             }
         }
-        for (handle, surface, mask) in &targets {
+        for (handle, pid, surface, mask, border, strip_top_line, see_through_override) in &targets {
             let hwnd = *handle as HWND;
             if unsafe { IsWindow(hwnd) } == 0 {
                 continue;
             }
             if !self.overlays.contains_key(handle) {
-                match Overlay::create(hwnd) {
+                match Overlay::create(hwnd, *pid, *surface) {
                     Some(overlay) => {
                         #[cfg(debug_assertions)]
                         debug_stats::event(&format!("create overlay for {handle:#x}"));
@@ -1739,20 +2499,35 @@ impl State {
                     paint: &layer.paint,
                     serial: layer.serial,
                     thread_id: self.thread_id,
-                    device: self.device.as_ref(),
+                    border: *border,
+                    strip_top_line: *strip_top_line,
+                    see_through_override: *see_through_override,
                 };
                 overlay.update(mask, &pass, &mut self.guard);
             }
+        }
+        if spec.targets.is_empty()
+            && self.overlays.is_empty()
+            && !self
+                .layers
+                .iter()
+                .any(|l| l.preparer.busy() || l.animate_due.is_some())
+        {
+            next = next.max(Duration::from_millis(2000));
         }
         self.publish();
         next.max(Duration::from_millis(4))
     }
 
-    fn publish(&self) {
+    fn publish(&mut self) {
         let taskbar = &self.layers[Surface::Taskbar.layer_index()];
         let error = taskbar.preparer.error.clone().or_else(|| {
-            self.device_failed
-                .then(|| "Захват окна панели недоступен на этом компьютере.".to_string())
+            self.overlays
+                .values()
+                .any(|o| o.surface == Surface::Taskbar && o.retry_at.is_some())
+                .then(|| {
+                    "Захват приостановлен. Видна панель Windows, Такт повторит попытку.".to_string()
+                })
         });
         let status = Status {
             overlays: self.overlays.len(),
@@ -1766,12 +2541,34 @@ impl State {
                 .canvas
                 .as_ref()
                 .map_or(0, |canvas| canvas.frames.len()),
-            preparing: self.layers.iter().any(|layer| layer.preparer.job.is_some()),
+            preparing: self.layers.iter().any(|layer| layer.preparer.busy()),
             error,
         };
-        if let Ok(mut guard) = self.status.lock() {
-            *guard = status;
+        if status != self.last_status {
+            self.last_status = status.clone();
+            if let Ok(mut guard) = self.status.lock() {
+                *guard = status;
+            }
         }
+    }
+
+    /// Убирает только наложения панели задач (при перезапуске Проводника), оставляя меню.
+    fn reset_taskbars(&mut self) {
+        let taskbar_handles: Vec<isize> = self
+            .overlays
+            .iter()
+            .filter(|(_, o)| o.surface == Surface::Taskbar)
+            .map(|(&h, _)| h)
+            .collect();
+        for handle in taskbar_handles {
+            if let Some(overlay) = self.overlays.remove(&handle) {
+                overlay.release(&mut self.guard);
+            }
+        }
+        if self.overlays.is_empty() {
+            self.guard = None;
+        }
+        self.publish();
     }
 
     /// Убирает наложения и возвращает панели прежний вид.
@@ -1790,6 +2587,8 @@ impl State {
 
 enum Command {
     Set(Spec),
+    ResetTaskbars,
+    Clear,
     Stop,
 }
 
@@ -1826,22 +2625,47 @@ fn run(receiver: Receiver<Command>, thread_id: Arc<AtomicU32>, status: Arc<Mutex
                     .and_then(|mut file| file.write_all(line.as_bytes()));
             }
         }
-        let mut wanted = MENU_EVENT.swap(false, Ordering::AcqRel);
+        let mut wanted = MENU_EVENT.take();
+        if wanted {
+            state.menu_dirty = true;
+        }
+        let mut pending = None;
         loop {
             match receiver.try_recv() {
                 Ok(Command::Set(spec)) => {
-                    state.set(spec);
+                    pending = Some(spec);
                     wanted = true;
+                }
+                Ok(Command::ResetTaskbars) => {
+                    state.reset_taskbars();
+                    if let Some(spec) = pending.take().or_else(|| state.spec.as_deref().cloned()) {
+                        let mut cleared = spec;
+                        cleared.targets.clear();
+                        state.set(cleared);
+                    }
+                    wanted = false;
+                }
+                Ok(Command::Clear) => {
+                    pending = None;
+                    state.clear();
+                    wanted = false;
                 }
                 Ok(Command::Stop) | Err(TryRecvError::Disconnected) => break 'outer,
                 Err(TryRecvError::Empty) => break,
             }
         }
+        if let Some(spec) = pending {
+            state.set(spec);
+        }
         let now = Instant::now();
         if wanted || now >= next_due {
             next_due = now + state.pass(now);
         }
-        let wait = next_due.saturating_duration_since(Instant::now());
+        let wait = if state.spec.is_some() {
+            next_due.saturating_duration_since(Instant::now())
+        } else {
+            Duration::from_secs(60)
+        };
         unsafe {
             MsgWaitForMultipleObjectsEx(
                 0,
@@ -1860,7 +2684,8 @@ fn run(receiver: Receiver<Command>, thread_id: Arc<AtomicU32>, status: Arc<Mutex
                 DispatchMessageW(&message);
             }
         }
-        if MENU_EVENT.load(Ordering::Acquire) {
+        if MENU_EVENT.get() {
+            state.menu_dirty = true;
             next_due = Instant::now();
         }
     }
@@ -1884,13 +2709,21 @@ impl Glass {
     }
 
     pub fn is_active(&self) -> bool {
-        self.worker.is_some()
+        self.sent.is_some()
     }
 
-    /// Приводит наложения в соответствие с запросом. `None` — убрать всё.
+    /// Приводит наложения в соответствие с запросом. `None` — убрать всё без блокировки UI.
     pub fn sync(&mut self, spec: Option<Spec>) {
-        let Some(spec) = spec else {
+        if self.worker.as_ref().is_some_and(|w| w.join.is_finished()) {
             self.stop();
+        }
+        let Some(spec) = spec else {
+            if self.sent.take().is_some()
+                && let Some(worker) = &self.worker
+                && worker.sender.send(Command::Clear).is_ok()
+            {
+                wake(worker);
+            }
             return;
         };
         if self.worker.is_none() {
@@ -1903,8 +2736,8 @@ impl Glass {
             && worker.sender.send(Command::Set(spec.clone())).is_ok()
         {
             wake(worker);
+            self.sent = Some(spec);
         }
-        self.sent = Some(spec);
     }
 
     fn start(&mut self) {
@@ -1921,6 +2754,16 @@ impl Glass {
                 join,
                 thread_id,
             });
+        }
+    }
+
+    /// Сбрасывает наложения и захват панелей задач при перезапуске Проводника.
+    pub fn reset_taskbars(&mut self) {
+        self.sent = None;
+        if let Some(worker) = &self.worker
+            && worker.sender.send(Command::ResetTaskbars).is_ok()
+        {
+            wake(worker);
         }
     }
 
@@ -1967,6 +2810,27 @@ mod tests {
     };
     /// Тот же цвет как пиксель кадра (BGRA).
     const FILL_PIXEL: [u8; 4] = [49, 49, 46, 245];
+
+    #[test]
+    fn taskbar_opacity_and_duplicate_requests_reuse_rendered_pixels() {
+        let mut layer = Layer::new();
+        let mut cfg = backdrop::Settings {
+            enabled: true,
+            ..Default::default()
+        };
+        layer.set(Some(cfg.clone()));
+        let initial = layer.serial;
+        layer.set(Some(cfg.clone()));
+        for opacity in 1..=90 {
+            cfg.see_through = opacity;
+            layer.set(Some(cfg.clone()));
+        }
+        assert_eq!(layer.serial, initial);
+        assert_eq!(layer.settings.as_ref().unwrap().surface_alpha(), 25);
+        cfg.attach = backdrop::Attach::Screen;
+        layer.set(Some(cfg));
+        assert_ne!(layer.serial, initial);
+    }
 
     #[test]
     fn coverage_is_full_inside_and_empty_outside_the_islands() {
@@ -2218,9 +3082,338 @@ mod tests {
     }
 
     #[test]
+    fn lost_capture_after_a_good_frame_releases_the_taskbar() {
+        let target = test_window(WS_EX_LAYERED);
+        let mut overlay = Overlay::create(target.0, 0, Surface::Taskbar).unwrap();
+        let cfg = backdrop::Settings {
+            enabled: true,
+            ..Default::default()
+        };
+        let paint = PaintState::new();
+        let pass = Pass {
+            surface: Surface::Taskbar,
+            layer: &cfg,
+            paint: &paint,
+            serial: 0,
+            thread_id: 0,
+            border: BorderSpec::default(),
+            strip_top_line: false,
+            see_through_override: None,
+        };
+        overlay.update(&Mask::default(), &pass, &mut None);
+        overlay.frame = vec![128; 80 * 40 * 4];
+        overlay.dirty = false;
+        overlay.last_good_frame = Some(Instant::now() - Duration::from_secs(5));
+        overlay.shown = true;
+        overlay.hidden = true;
+        unsafe { SetLayeredWindowAttributes(target.0, 0, HIDDEN_ALPHA, LWA_ALPHA) };
+        overlay.update(&Mask::default(), &pass, &mut None);
+        let visible = overlay.shown;
+        let hidden = is_takt_hidden(target.0);
+        overlay.release(&mut None);
+        assert!(
+            !visible && !hidden,
+            "потеря потока оставила поверх панели предыдущий кадр"
+        );
+    }
+
+    #[test]
+    fn caption_menu_is_native_even_when_opening_upwards_or_scaled() {
+        let owner = RECT {
+            top: -100,
+            bottom: 750,
+            ..Default::default()
+        };
+        let popup = |top| RECT {
+            top,
+            bottom: top + 147,
+            ..Default::default()
+        };
+        assert!(at_explorer_caption(popup(-80), owner, 96));
+        assert!(at_explorer_caption(popup(-227), owner, 96));
+        assert!(at_explorer_caption(popup(-36), owner, 144));
+        assert!(!at_explorer_caption(popup(120), owner, 144));
+        let window = test_window(0);
+        assert!(!classic_menu_active(window.0));
+    }
+
+    #[test]
+    fn native_menu_end_wakes_the_worker_without_a_popup_handle() {
+        MENU_EVENT.set(false);
+        unsafe {
+            menu_event(
+                null_mut(),
+                EVENT_SYSTEM_MENUEND,
+                null_mut(),
+                OBJID_SYSMENU,
+                0,
+                0,
+                0,
+            )
+        };
+        assert!(MENU_EVENT.take());
+        let menu = test_window(0);
+        for _ in 0..4 {
+            unsafe {
+                menu_event(
+                    null_mut(),
+                    EVENT_SYSTEM_MENUPOPUPEND,
+                    menu.0,
+                    OBJID_WINDOW,
+                    0,
+                    0,
+                    0,
+                )
+            };
+        }
+        assert!(MENU_EVENT.take());
+        assert_eq!(
+            CLOSED_MENUS.with(|ended| ended.take()),
+            vec![menu.0 as isize]
+        );
+    }
+
+    #[test]
+    fn closing_a_menu_releases_its_window_even_when_capture_is_stalled() {
+        let menu = test_window(0);
+        let (feed, resume, closed) = wgc::Feed::stalled();
+        let mut overlay = Overlay::create(menu.0, 0, Surface::ClassicMenu).unwrap();
+        let hwnd = overlay.hwnd;
+        overlay.grabber = Some(feed);
+        overlay.shown = true;
+        let mut state = State::new(Arc::new(Mutex::new(Status::default())), 0);
+        state.set(Spec {
+            targets: vec![],
+            layer: backdrop::Settings::default(),
+            menu: None,
+        });
+        state.overlays.insert(menu.0 as isize, overlay);
+        drop(menu);
+        state.pass(Instant::now());
+        assert_eq!(unsafe { IsWindow(hwnd) }, 0);
+        assert!(state.overlays.is_empty());
+        resume.send(()).unwrap();
+        assert!(closed.recv_timeout(Duration::from_secs(2)).unwrap());
+    }
+
+    #[test]
+    fn idle_taskbar_only_expects_updates_after_pointer_activity() {
+        let target = test_window(0);
+        let mut overlay = Overlay::create(target.0, 0, Surface::Taskbar).unwrap();
+        overlay.shown = true;
+        let now = Instant::now();
+        overlay.last_good_frame = Some(now - Duration::from_secs(60));
+        assert!(!overlay.missing_response(now, Some((20, 20))));
+        assert!(overlay.expect_frame.is_none());
+        assert!(!overlay.missing_response(now, Some((24, 22))));
+        assert!(overlay.expect_frame.is_none());
+        assert!(!overlay.missing_response(now, Some((80, 30))));
+        assert!(!overlay.missing_response(now + Duration::from_millis(400), Some((81, 30))));
+        assert!(overlay.missing_response(now + Duration::from_millis(1100), Some((82, 30))));
+        overlay.release(&mut None);
+    }
+
+    #[test]
+    fn leaving_taskbar_cancels_expected_frame_deadline() {
+        let target = test_window(0);
+        let mut overlay = Overlay::create(target.0, 0, Surface::Taskbar).unwrap();
+        overlay.shown = true;
+        let now = Instant::now();
+        overlay.last_good_frame = Some(now - Duration::from_secs(60));
+        overlay.last_pointer = Some((20, 20));
+        assert!(!overlay.missing_response(now, Some((90, 20))));
+        assert!(overlay.expect_frame.is_some());
+        assert!(!overlay.missing_response(now, None));
+        assert!(overlay.expect_frame.is_none());
+        assert!(overlay.last_pointer.is_none());
+        overlay.release(&mut None);
+    }
+
+    #[test]
+    fn plate_stays_below_overlay_when_target_is_above_overlay() {
+        let target = test_window(0);
+        let mut overlay = Overlay::create(target.0, 0, Surface::Taskbar).unwrap();
+        overlay.shown = true;
+        unsafe {
+            SetWindowPos(
+                overlay.hwnd,
+                target.0,
+                -4000,
+                -4000,
+                80,
+                40,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+        assert!(!z_ordered_above(overlay.hwnd, target.0));
+        overlay.update_plate(true, window_rect(target.0).unwrap());
+        let plate = overlay.plates[0].hwnd;
+        let ok = z_ordered_above(overlay.hwnd, plate);
+        overlay.release(&mut None);
+        assert!(ok, "blur plate must remain below overlay");
+    }
+
+    #[test]
+    fn invisible_windows_between_overlay_target_and_plate_do_not_require_restack() {
+        let target = test_window(0);
+        let hidden = test_window(0);
+        let overlay = test_window(0);
+        unsafe {
+            ShowWindow(hidden.0, SW_HIDE);
+            SetWindowPos(hidden.0, target.0, -4000, -4000, 80, 40, SWP_NOACTIVATE);
+            SetWindowPos(
+                overlay.0,
+                HWND_TOPMOST,
+                -4000,
+                -4000,
+                80,
+                40,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            SetWindowPos(hidden.0, overlay.0, -4000, -4000, 80, 40, SWP_NOACTIVATE);
+            SetWindowPos(
+                target.0,
+                hidden.0,
+                -4000,
+                -4000,
+                80,
+                40,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+        assert_eq!(unsafe { GetWindow(overlay.0, GW_HWNDNEXT) }, hidden.0);
+        assert!(!has_visible_between(
+            overlay.0,
+            target.0,
+            window_rect(target.0)
+        ));
+    }
+
+    #[test]
+    fn blank_incoming_frame_preserves_last_good_frame_and_ignores_top_border() {
+        let (w, h) = (32usize, 8usize);
+        let cover = vec![255u8; w * h];
+        let mut border_only = Vec::with_capacity(w * h * 4);
+        for _ in 0..w * h {
+            border_only.extend_from_slice(&FILL_PIXEL);
+        }
+        for x in 0..w {
+            let i = x * 4;
+            border_only[i..i + 4].copy_from_slice(&[220, 220, 220, 255]);
+            let j = (w + x) * 4;
+            border_only[j..j + 4].copy_from_slice(&[220, 220, 220, 255]);
+        }
+        assert!(!frame_has_content_ex(&border_only, &cover, FILL, 2, w));
+
+        let target = test_window(0);
+        let mut overlay = Overlay::create(target.0, 0, Surface::Taskbar).unwrap();
+        overlay.cover = cover;
+        overlay.strip_top_line = true;
+        let mut good = border_only.clone();
+        for x in 0..20 {
+            let i = (4 * w + x) * 4;
+            good[i..i + 4].copy_from_slice(&[250, 250, 250, 255]);
+        }
+        let now = Instant::now();
+        overlay.incoming = good.clone();
+        assert!(overlay.ingest_taskbar_frame(now, w));
+        assert_eq!(overlay.frame, good);
+        assert_eq!(overlay.blank_frames, 0);
+
+        overlay.incoming = border_only;
+        assert!(!overlay.ingest_taskbar_frame(now, w));
+        assert_eq!(overlay.frame, good);
+        assert_eq!(overlay.blank_frames, 1);
+        overlay.release(&mut None);
+    }
+
+    #[test]
+    fn release_does_not_modify_a_reassigned_window() {
+        let target = test_window(WS_EX_LAYERED);
+        unsafe { SetLayeredWindowAttributes(target.0, 0, 164, LWA_ALPHA) };
+        let mut stale = Overlay::create(target.0, u32::MAX, Surface::Taskbar).unwrap();
+        stale.hidden = true;
+        stale.added_layer = true;
+        stale.release(&mut None);
+        assert_ne!(ex_style(target.0) & WS_EX_LAYERED, 0);
+    }
+
+    #[test]
+    fn both_overlay_windows_are_click_through() {
+        let overlay = create_overlay().unwrap();
+        let plate = create_plate().unwrap();
+        let flags = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
+        let styles = [ex_style(overlay) & flags, ex_style(plate) & flags];
+        unsafe {
+            DestroyWindow(overlay);
+            DestroyWindow(plate);
+        }
+        assert_eq!(styles, [flags, flags]);
+    }
+
+    #[test]
+    fn opacity_and_border_color_change_composition_without_rebuilding_the_mask() {
+        let target = test_window(0);
+        let mut overlay = Overlay::create(target.0, 0, Surface::Taskbar).unwrap();
+        let mut layer = Layer::new();
+        let cfg = backdrop::Settings {
+            enabled: true,
+            ..Default::default()
+        };
+        layer.set(Some(cfg.clone()));
+        let mask = Mask {
+            radius: 8,
+            ..Default::default()
+        };
+        let mut pass = Pass {
+            surface: Surface::Taskbar,
+            layer: &cfg,
+            paint: &layer.paint,
+            serial: layer.serial,
+            thread_id: 0,
+            border: BorderSpec {
+                color: 0x112233,
+                alpha: 128,
+                width: 2,
+            },
+            strip_top_line: false,
+            see_through_override: None,
+        };
+        overlay.update(&mask, &pass, &mut None);
+        assert!(!overlay.cover.is_empty());
+        let original = overlay.cover.as_ptr();
+        let ring = overlay.border_cover.as_ptr();
+        let background = overlay.background.clone();
+        overlay.dirty = false;
+        let translucent = backdrop::Settings {
+            see_through: 40,
+            ..cfg.clone()
+        };
+        pass.layer = &translucent;
+        overlay.update(&mask, &pass, &mut None);
+        assert!(overlay.dirty);
+        assert_eq!(overlay.surface_alpha, 153);
+        overlay.dirty = false;
+        pass.border.color = 0xabcdef;
+        pass.border.alpha = 77;
+        overlay.update(&mask, &pass, &mut None);
+        assert!(overlay.dirty);
+        assert_eq!(overlay.border, pass.border);
+        assert_eq!(original, overlay.cover.as_ptr());
+        assert_eq!(ring, overlay.border_cover.as_ptr());
+        assert_eq!(background, overlay.background);
+        assert!(overlay.border_cover.iter().any(|&value| value > 0));
+        pass.border.alpha = 0;
+        overlay.update(&mask, &pass, &mut None);
+        assert!(overlay.border_cover.iter().all(|&value| value == 0));
+        overlay.release(&mut None);
+    }
+
+    #[test]
     fn an_overlay_sits_directly_above_its_target_and_goes_away_with_it() {
         let target = test_window(0);
-        let mut overlay = Overlay::create(target.0).expect("наложение создано");
+        let mut overlay =
+            Overlay::create(target.0, 0, Surface::Taskbar).expect("наложение создано");
         overlay.shown = true;
         unsafe {
             SetWindowPos(
@@ -2240,7 +3433,17 @@ mod tests {
             "наложение прямо над панелью"
         );
         let hwnd = overlay.hwnd;
+        overlay.update_plate(true, window_rect(target.0).unwrap());
+        let plate = overlay.plates[0].hwnd;
+        let below_overlay = unsafe { GetWindow(hwnd, GW_HWNDNEXT) };
+        let below_target = unsafe { GetWindow(target.0, GW_HWNDNEXT) };
         overlay.release(&mut None);
+        assert_eq!(
+            below_overlay, target.0,
+            "пластина закрывает панель от захвата"
+        );
+        assert_eq!(below_target, plate);
+        assert_eq!(unsafe { IsWindow(plate) }, 0);
         assert_eq!(unsafe { IsWindow(hwnd) }, 0, "окно наложения уничтожено");
         assert_eq!(ex_style(target.0) & WS_EX_LAYERED, 0, "панель не тронута");
     }
@@ -2258,7 +3461,11 @@ mod tests {
         state.set(Spec {
             targets: vec![TargetSpec {
                 hwnd: target.0 as isize,
+                pid: 1,
                 mask: Mask::default(),
+                border: BorderSpec::default(),
+                strip_top_line: false,
+                see_through_override: None,
             }],
             layer,
             menu: None,
@@ -2366,5 +3573,150 @@ mod tests {
             [20, 40, 60, 255],
             "фон карточки заменяет заливку"
         );
+    }
+
+    #[test]
+    fn coverage_with_border_builds_ring_only_on_island_perimeter() {
+        let mask = Mask {
+            islands: vec![IRect::new(4, 4, 24, 16)],
+            radius: 4,
+        };
+        let (fill, ring) = coverage_with_border(28, 20, &mask, 2);
+        assert_eq!(fill.len(), 28 * 20);
+        assert_eq!(ring.len(), 28 * 20);
+        // Внутри центра острова заливка полная, а кольца рамки нет.
+        assert_eq!(fill[10 * 28 + 14], 255);
+        assert_eq!(ring[10 * 28 + 14], 0);
+        // На верхней границе острова (y = 4, x = 14) рамка присутствует.
+        assert!(ring[4 * 28 + 14] > 0);
+        // Снаружи (0, 0) пусто.
+        assert_eq!(fill[0], 0);
+        assert_eq!(ring[0], 0);
+    }
+
+    #[test]
+    fn border_compositing_keeps_valid_premultiplied_alpha() {
+        let mut out = vec![10, 20, 30, 128, 0, 0, 0, 0];
+        let ring = [200u8, 255];
+        apply_border(
+            &mut out,
+            &ring,
+            BorderSpec {
+                color: 0xFF8040,
+                alpha: 180,
+                width: 1,
+            },
+        );
+        for chunk in out.chunks_exact(4) {
+            assert!(chunk[0] <= chunk[3] && chunk[1] <= chunk[3] && chunk[2] <= chunk[3]);
+        }
+        assert!(out[7] == 180);
+    }
+
+    #[test]
+    fn frame_has_content_distinguishes_blank_frames_from_icons() {
+        let cover = [255u8; 64];
+        let blank = vec![0u8; 64 * 4];
+        assert!(!frame_has_content(&blank, &cover, FILL));
+
+        let mut fill_only = Vec::with_capacity(64 * 4);
+        for _ in 0..64 {
+            fill_only.extend_from_slice(&FILL_PIXEL);
+        }
+        assert!(!frame_has_content(&fill_only, &cover, FILL));
+
+        let mut with_icons = fill_only;
+        for pixel in with_icons.as_chunks_mut::<4>().0.iter_mut().take(20) {
+            pixel.copy_from_slice(&[240, 240, 240, 255]);
+        }
+        assert!(frame_has_content(&with_icons, &cover, FILL));
+    }
+
+    #[test]
+    fn is_takt_hidden_detects_hidden_alpha_only_and_hide_real_adopts_it() {
+        let win = test_window(0);
+        assert!(!is_takt_hidden(win.0));
+
+        // Чужой слой с альфой 200 не считается скрытым Тактом и не трогается.
+        set_ex_style(win.0, ex_style(win.0) | WS_EX_LAYERED);
+        unsafe { SetLayeredWindowAttributes(win.0, 0, 200, LWA_ALPHA) };
+        assert!(!is_takt_hidden(win.0));
+        let mut overlay =
+            Overlay::create(win.0, std::process::id(), Surface::Taskbar).expect("overlay");
+        overlay.hide_real(true, &mut None);
+        assert!(!overlay.hidden, "чужой слой не перехватывается");
+        overlay.release(&mut None);
+
+        // Слой с HIDDEN_ALPHA перехватывается и корректно снимается.
+        unsafe { SetLayeredWindowAttributes(win.0, 0, HIDDEN_ALPHA, LWA_ALPHA) };
+        assert!(is_takt_hidden(win.0));
+        let mut overlay =
+            Overlay::create(win.0, std::process::id(), Surface::Taskbar).expect("overlay");
+        overlay.hide_real(true, &mut None);
+        assert!(overlay.hidden);
+        assert!(overlay.added_layer);
+        overlay.hide_real(false, &mut None);
+        assert!(!overlay.hidden);
+        assert_eq!(ex_style(win.0) & WS_EX_LAYERED, 0);
+        overlay.release(&mut None);
+
+        // Для уничтоженного окна restore_real возвращает true.
+        let gone = test_window(0);
+        let gone_hwnd = gone.0;
+        drop(gone);
+        assert!(restore_real(gone_hwnd, true));
+    }
+
+    #[test]
+    fn target_pid_mismatch_replaces_stale_overlay() {
+        let target = test_window(0);
+        let status = Arc::new(Mutex::new(Status::default()));
+        let mut state = State::new(status, 0);
+        let layer = backdrop::Settings {
+            enabled: true,
+            ..backdrop::Settings::default()
+        };
+        state.set(Spec {
+            targets: vec![TargetSpec {
+                hwnd: target.0 as isize,
+                pid: 101,
+                mask: Mask::default(),
+                border: BorderSpec::default(),
+                strip_top_line: false,
+                see_through_override: None,
+            }],
+            layer: layer.clone(),
+            menu: None,
+        });
+        state.pass(Instant::now());
+        assert_eq!(
+            state
+                .overlays
+                .get(&(target.0 as isize))
+                .map(|o| o.target_pid),
+            Some(101)
+        );
+
+        state.set(Spec {
+            targets: vec![TargetSpec {
+                hwnd: target.0 as isize,
+                pid: 202,
+                mask: Mask::default(),
+                border: BorderSpec::default(),
+                strip_top_line: false,
+                see_through_override: None,
+            }],
+            layer,
+            menu: None,
+        });
+        state.pass(Instant::now());
+        assert_eq!(
+            state
+                .overlays
+                .get(&(target.0 as isize))
+                .map(|o| o.target_pid),
+            Some(202)
+        );
+        state.clear();
     }
 }

@@ -1,3 +1,4 @@
+use crate::reg;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -13,7 +14,8 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, GetDiskFreeSpaceExW};
 use windows_sys::Win32::System::Power::*;
 use windows_sys::Win32::System::ProcessStatus::{
-    K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+    K32EmptyWorkingSet, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::SystemInformation::{
@@ -152,6 +154,13 @@ pub(crate) struct SelfMetrics {
     pub working_set_bytes: u64,
     pub private_bytes: u64,
     pub exe_bytes: u64,
+}
+
+/// Освобождает неиспользуемые страницы памяти процесса (при сворачивании в трей).
+pub(crate) fn trim_working_set() {
+    unsafe {
+        K32EmptyWorkingSet(GetCurrentProcess());
+    }
 }
 
 /// Reads current process memory working set, private usage, and executable file size.
@@ -813,9 +822,46 @@ fn scan_directory(root: &Path, deadline: Instant) -> io::Result<TempReport> {
     Ok(result)
 }
 
+const STARTUP_APPROVED_RUN: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+
 pub(crate) struct StartupItem {
     pub name: String,
     pub source: &'static str,
+    pub enabled: bool,
+    pub can_toggle: bool,
+}
+
+fn startup_approved_enabled(subkey: &str, name: &str) -> bool {
+    let Ok(Some(key)) = reg::Key::open_read(HKEY_CURRENT_USER, subkey) else {
+        return true;
+    };
+    let Ok(Some(data)) = key.binary(name) else {
+        return true;
+    };
+    if data.len() < 4 {
+        return true;
+    }
+    (data[0] & 1) == 0
+}
+
+fn toggle_startup_under(subkey: &str, name: &str, enable: bool) -> io::Result<()> {
+    let key = reg::Key::create(HKEY_CURRENT_USER, subkey)?;
+    if enable {
+        let blob = [0x02u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        key.set_binary(name, &blob)
+    } else {
+        let mut blob = [0x03u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut ft = FILETIME::default();
+        unsafe { windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime(&mut ft) };
+        blob[4..8].copy_from_slice(&ft.dwLowDateTime.to_le_bytes());
+        blob[8..12].copy_from_slice(&ft.dwHighDateTime.to_le_bytes());
+        key.set_binary(name, &blob)
+    }
+}
+
+pub(crate) fn toggle_startup(name: &str, enable: bool) -> io::Result<()> {
+    toggle_startup_under(STARTUP_APPROVED_RUN, name, enable)
 }
 
 pub(crate) fn startup() -> (Vec<StartupItem>, bool) {
@@ -838,6 +884,7 @@ pub(crate) fn startup() -> (Vec<StartupItem>, bool) {
             incomplete = true;
             continue;
         }
+        let can_toggle = root == HKEY_CURRENT_USER;
         let mut name = [0u16; 16_384];
         for index in 0..4096 {
             let mut len = name.len() as u32;
@@ -860,9 +907,17 @@ pub(crate) fn startup() -> (Vec<StartupItem>, bool) {
                 incomplete = true;
                 break;
             }
+            let item_name = String::from_utf16_lossy(&name[..len as usize]);
+            let enabled = if can_toggle {
+                startup_approved_enabled(STARTUP_APPROVED_RUN, &item_name)
+            } else {
+                true
+            };
             result.push(StartupItem {
-                name: String::from_utf16_lossy(&name[..len as usize]),
+                name: item_name,
                 source,
+                enabled,
+                can_toggle,
             });
         }
         unsafe { RegCloseKey(handle) };
@@ -976,5 +1031,16 @@ mod tests {
                 "missing prompt section: {needle}"
             );
         }
+    }
+
+    #[test]
+    fn startup_approved_toggles_in_isolated_key() {
+        let base = format!(r"Software\TaktTest\Startup_{}", std::process::id());
+        assert!(startup_approved_enabled(&base, "AppOne"));
+        toggle_startup_under(&base, "AppOne", false).unwrap();
+        assert!(!startup_approved_enabled(&base, "AppOne"));
+        toggle_startup_under(&base, "AppOne", true).unwrap();
+        assert!(startup_approved_enabled(&base, "AppOne"));
+        reg::cleanup_test_key(&base);
     }
 }

@@ -1,6 +1,8 @@
 use super::kit::TextInput;
 use super::*;
-use crate::{ai, diag, dns, http, integrations, killswitch, network, profiles, proxy, transfer};
+use crate::{
+    ai, diag, dns, http, integrations, killswitch, menu, network, profiles, proxy, transfer,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -9,6 +11,23 @@ pub(super) const WORK_DONE: u32 = WM_APP + 4;
 pub(super) const DOWNLOAD_TIMER: usize = 2;
 pub(super) const NETWORK_TIMER: usize = 3;
 pub(super) const KILLSWITCH_TIMER: usize = 6;
+pub(super) const LEDGER_DNS: WPARAM = 16;
+const ADAPTERS: WPARAM = 17;
+const TCP: WPARAM = 18;
+pub(super) const EFFECTS_WRITE: WPARAM = 19;
+pub(super) const LAST_JOB: WPARAM = EFFECTS_WRITE;
+
+type Job<T> = Option<Receiver<io::Result<T>>>;
+
+fn completed<T>(slot: &mut Job<T>) -> Option<io::Result<T>> {
+    let result = match slot.as_ref()?.try_recv() {
+        Ok(result) => result,
+        Err(mpsc::TryRecvError::Empty) => return None,
+        Err(mpsc::TryRecvError::Disconnected) => Err(io::Error::other("Фоновая задача прервана.")),
+    };
+    *slot = None;
+    Some(result)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Field {
@@ -148,6 +167,12 @@ pub(super) struct Tools {
     ai_initialized: bool,
     pub adapters: Vec<network::Adapter>,
     adapter_sample: Option<Instant>,
+    pub adapter_job: Job<(Instant, Vec<network::Adapter>)>,
+    pub tcp_job: Job<(network::TcpDiagnostics, Option<String>)>,
+    pub tcp_error: Option<String>,
+    pub ledger_dns: Job<dns::Rules>,
+    pub dns_error: Option<String>,
+    pub proxy_has_auth: bool,
     pub channel_store: network::ChannelStore,
     pub channel_choice: ChannelChoice,
     pub speed_limit_mib: u64,
@@ -182,9 +207,25 @@ pub(super) struct Tools {
     pub integrations_checked_at: Option<Instant>,
     pub integrations_job: Option<Receiver<io::Result<integrations::IntegrationSnapshot>>>,
     pub integration_action_job: Option<Receiver<io::Result<IntegrationActionWork>>>,
+    pub opt_proc_job: Option<Receiver<io::Result<OptProcWork>>>,
+    pub opt_elevated_job: Option<Receiver<io::Result<OptElevatedWork>>>,
+    pub menu_job: Option<Receiver<io::Result<menu::Inventory>>>,
     pub pending_auto_install: Option<(usize, usize)>,
     pub github_latest: HashMap<&'static str, String>,
     pub custom_selected: usize,
+}
+
+pub(super) struct OptProcWork {
+    pub ram: Option<Capacity>,
+    pub procs: Vec<optimizer::ProcEntry>,
+    pub hklm_gaming: bool,
+    pub trim_note: Option<String>,
+    pub feedback: Option<String>,
+}
+
+pub(super) struct OptElevatedWork {
+    pub hklm_gaming: bool,
+    pub message: String,
 }
 
 pub(super) struct IntegrationActionWork {
@@ -297,52 +338,100 @@ pub(super) fn spawn<T: Send + 'static>(
     index: WPARAM,
     job: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> io::Result<Receiver<io::Result<T>>> {
-    let (send, receive) = mpsc::channel();
-    let hwnd = hwnd as usize;
-    std::thread::Builder::new()
-        .name("takt-work".into())
-        .spawn(move || {
-            if send.send(job()).is_ok() {
-                unsafe {
-                    PostMessageW(hwnd as HWND, WORK_DONE, index, 0);
-                }
-            }
-        })?;
-    Ok(receive)
+    background::spawn(
+        "takt-work",
+        job,
+        background::notify(hwnd as usize, WORK_DONE, index),
+    )
 }
 
 impl App {
     pub(super) fn refresh_network(&mut self) {
-        match network::adapters() {
-            Ok(mut adapters) => {
-                let now = Instant::now();
-                if let Some(previous) = self.tools.adapter_sample.replace(now) {
-                    let elapsed = now.duration_since(previous);
-                    for adapter in &mut adapters {
-                        if let Some(prior) = self
-                            .tools
-                            .adapters
-                            .iter()
-                            .find(|prior| prior.id == adapter.id)
-                        {
-                            adapter.update_rates(prior, elapsed);
-                        }
+        if self.tools.adapter_job.is_none() {
+            match spawn(self.hwnd, ADAPTERS, || {
+                let adapters = network::adapters()?;
+                Ok((Instant::now(), adapters))
+            }) {
+                Ok(rx) => self.tools.adapter_job = Some(rx),
+                Err(error) => self.report(Err(error), ""),
+            }
+        }
+    }
+
+    fn apply_adapters(&mut self, sampled: Instant, mut adapters: Vec<network::Adapter>) {
+        if self.page == Page::Network && self.sampling_active() {
+            if let Some(previous) = self.tools.adapter_sample.replace(sampled) {
+                let elapsed = sampled.saturating_duration_since(previous);
+                for adapter in &mut adapters {
+                    if let Some(prior) = self.tools.adapters.iter().find(|p| p.id == adapter.id) {
+                        adapter.update_rates(prior, elapsed);
                     }
                 }
-                self.tools.adapters = adapters;
             }
-            Err(error) => self.report(Err(error), ""),
+        } else {
+            self.tools.adapter_sample = None;
+        }
+        self.tools.adapters = adapters;
+    }
+
+    pub(super) fn refresh_ledger_dns(&mut self) {
+        if self.hwnd.is_null() || self.tools.ledger_dns.is_some() || self.tools.dns_job.is_some() {
+            return;
+        }
+        match spawn(self.hwnd, LEDGER_DNS, dns::list_takt_rules) {
+            Ok(rx) => self.tools.ledger_dns = Some(rx),
+            Err(error) => self.tools.dns_error = Some(error.to_string()),
+        }
+    }
+
+    fn update_conflicts(&mut self) {
+        if let Some(snap) = self.tools.integrations.as_mut() {
+            snap.conflicts = integrations::audit_conflicts(
+                snap,
+                self.tools.ks.state.is_guard_active,
+                &self.tools.ks.config.services,
+                &self.tools.takt_dns_rules,
+            );
+        }
+    }
+
+    fn refresh_tcp(&mut self) {
+        if self.tools.tcp_job.is_none() {
+            match spawn(self.hwnd, TCP, || {
+                Ok((network::read_tcp_diagnostics()?, None))
+            }) {
+                Ok(rx) => self.tools.tcp_job = Some(rx),
+                Err(error) => self.tools.tcp_error = Some(error.to_string()),
+            }
         }
     }
 
     pub(super) fn refresh_net_diag(&mut self) {
         self.refresh_network();
-        self.tools.tcp_diag = Some(network::read_tcp_diagnostics());
+        self.ledger_flags.tcp = diag::has_tcp_rollback();
+        self.refresh_tcp();
         if self.tools.get(Field::SqmPass).is_empty()
             && let Ok(Some(pw)) = diag::load_sqm_password()
         {
             self.tools.set(Field::SqmPass, &pw);
         }
+    }
+
+    pub(super) fn start_tcp_change(&mut self, undo: bool) -> io::Result<()> {
+        if self.tools.tcp_job.is_some() {
+            return Err(io::Error::other("Дождитесь завершения операции TCP."));
+        }
+        let hwnd = self.hwnd as usize;
+        self.tools.tcp_job = Some(spawn(self.hwnd, TCP, move || {
+            let (snapshot, message) = if undo {
+                diag::rollback_tcp_ecn(hwnd as HWND)?
+            } else {
+                diag::toggle_tcp_ecn(hwnd as HWND)?
+            };
+            Ok((snapshot, Some(message)))
+        })?);
+        self.feedback = Some((false, "Ожидаем подтверждение Windows для TCP ECN…".into()));
+        Ok(())
     }
 
     pub(super) fn refresh_ai(&mut self) {
@@ -550,16 +639,8 @@ impl App {
                 })?);
                 self.feedback = Some((false, "Обращаемся к OpenWrt ubus…".into()));
             }
-            Action::TcpEcnToggle => {
-                let msg = diag::toggle_tcp_ecn(self.hwnd)?;
-                self.tools.tcp_diag = Some(network::read_tcp_diagnostics());
-                self.feedback = Some((false, msg));
-            }
-            Action::TcpEcnUndo => {
-                let msg = diag::rollback_tcp_ecn(self.hwnd)?;
-                self.tools.tcp_diag = Some(network::read_tcp_diagnostics());
-                self.feedback = Some((false, msg));
-            }
+            Action::TcpEcnToggle => self.start_tcp_change(false)?,
+            Action::TcpEcnUndo => self.start_tcp_change(true)?,
             Action::AiSave => {
                 let settings = self.ai_settings();
                 settings.save()?;
@@ -802,8 +883,10 @@ impl App {
                 self.tools.socks5_remote_dns = !self.tools.socks5_remote_dns;
             }
             Action::ProxyAuth => {
-                if proxy::has_local_auth() {
+                self.tools.proxy_has_auth = proxy::has_local_auth();
+                if self.tools.proxy_has_auth {
                     proxy::clear_local_auth()?;
+                    self.tools.proxy_has_auth = false;
                     self.feedback = Some((
                         false,
                         "Локальные учётные данные прокси удалены из хранилища Windows.".into(),
@@ -812,6 +895,7 @@ impl App {
                     let ep = self.tools.get(Field::ProxyUrl);
                     let host = ep.split("://").nth(1).unwrap_or("proxy");
                     proxy::save_local_auth(host, "session-local")?;
+                    self.tools.proxy_has_auth = true;
                     self.feedback = Some((
                         false,
                         "Маркер локальных данных прокси сохранён в Windows (не экспортируется)."
@@ -872,9 +956,12 @@ impl App {
     }
 
     pub(super) fn killswitch_timer(&self) {
+        if self.hwnd.is_null() {
+            return;
+        }
         unsafe {
             let need = self.page == Page::KillSwitch || self.tools.ks.state.is_guard_active;
-            if need && IsIconic(self.hwnd) == 0 {
+            if need && self.visible() {
                 SetTimer(self.hwnd, KILLSWITCH_TIMER, 1000, None);
             } else if !self.tools.ks.state.is_guard_active {
                 KillTimer(self.hwnd, KILLSWITCH_TIMER);
@@ -893,7 +980,7 @@ impl App {
             return;
         };
         if !force
-            && !killswitch::is_daemon_alive(&data_dir)
+            && !self.tools.ks.state.is_guard_active
             && self
                 .tools
                 .ks
@@ -902,7 +989,7 @@ impl App {
         {
             return;
         }
-        if !killswitch::is_daemon_alive(&data_dir) {
+        if !self.tools.ks.state.is_guard_active {
             self.tools.ks.last_idle_scan = Some(Instant::now());
         }
         let cfg = self.tools.ks.config.clone();
@@ -956,6 +1043,7 @@ impl App {
         self.tools.ks.config.prevented_leak_count = state.prevented_leak_count;
         self.tools.ks.config.custom_vpn_endpoint = state.custom_vpn_endpoint.clone();
         self.tools.ks.state = state;
+        self.update_conflicts();
         self.killswitch_timer();
         self.refresh_ks_external_ip();
     }
@@ -1381,9 +1469,10 @@ impl App {
             .transpose()?;
         self.tools.dns_review = None;
         self.tools.dns_job = Some(spawn(self.hwnd, 3, move || {
+            let (review, rules) = dns::review(name, proposed)?;
             Ok(DnsWork {
-                review: dns::review(name, proposed)?,
-                rules: dns::list_takt_rules().unwrap_or_default(),
+                review,
+                rules,
                 audit: dns::audit_dns(),
                 status: "Состояние DNS перечитано.",
             })
@@ -1408,9 +1497,10 @@ impl App {
                 dns::Change::Apply => "Windows подтвердила применение DNS.",
                 dns::Change::Remove => "Локальное правило Такта удалено.",
             };
+            let (review, rules) = dns::review(review.name, review.proposed)?;
             Ok(DnsWork {
-                review: dns::review(review.name, review.proposed)?,
-                rules: dns::list_takt_rules().unwrap_or_default(),
+                review,
+                rules,
                 audit: dns::audit_dns(),
                 status,
             })
@@ -1682,11 +1772,14 @@ impl App {
     }
 
     pub(super) fn transfer_timer(&self) {
+        if self.hwnd.is_null() {
+            return;
+        }
         unsafe {
             if matches!(self.page, Page::Network | Page::Catalogue)
                 && self.tools.download.is_some()
                 && !self.fullscreen
-                && IsIconic(self.hwnd) == 0
+                && self.visible()
             {
                 SetTimer(self.hwnd, DOWNLOAD_TIMER, 400, None);
             } else {
@@ -1696,12 +1789,11 @@ impl App {
     }
 
     pub(super) fn network_timer(&mut self) {
+        if self.hwnd.is_null() {
+            return;
+        }
         unsafe {
-            if self.page == Page::Network
-                && !self.fullscreen
-                && !self.manual_pause
-                && IsIconic(self.hwnd) == 0
-            {
+            if self.page == Page::Network && self.sampling_active() {
                 if self.tools.adapter_sample.is_none() {
                     self.refresh_network();
                 }
@@ -1715,6 +1807,58 @@ impl App {
 
     pub(super) fn work_finished(&mut self, which: WPARAM) {
         match which {
+            EFFECTS_WRITE => {
+                if let Some(Err(error)) = completed(&mut self.effects_writer) {
+                    self.feedback =
+                        Some((true, format!("Настройки эффектов не сохранены. {error}")));
+                    self.invalidate();
+                }
+                return;
+            }
+            LEDGER_DNS => {
+                let Some(result) = completed(&mut self.tools.ledger_dns) else {
+                    return;
+                };
+                match result {
+                    Ok(rules) => {
+                        self.tools.dns_error = None;
+                        self.tools.takt_dns_rules = rules;
+                        self.update_conflicts();
+                    }
+                    Err(error) => self.tools.dns_error = Some(error.to_string()),
+                }
+            }
+            ADAPTERS => {
+                let Some(result) = completed(&mut self.tools.adapter_job) else {
+                    return;
+                };
+                match result {
+                    Ok((time, adapters)) => self.apply_adapters(time, adapters),
+                    Err(error) if matches!(self.page, Page::NetDiag | Page::Network) => {
+                        self.report(Err(error), "")
+                    }
+                    Err(_) => return,
+                }
+            }
+            TCP => {
+                let Some(result) = completed(&mut self.tools.tcp_job) else {
+                    return;
+                };
+                self.ledger_flags.tcp = diag::has_tcp_rollback();
+                match result {
+                    Ok((diag, message)) => {
+                        self.tools.tcp_diag = Some(diag);
+                        self.tools.tcp_error = None;
+                        if let Some(message) = message {
+                            self.feedback = Some((false, message));
+                        }
+                    }
+                    Err(error) => {
+                        self.tools.tcp_error = Some(error.to_string());
+                        self.report(Err(error), "");
+                    }
+                }
+            }
             1 => {
                 if let Some(job) = self.tools.download.take() {
                     match job.status.try_recv() {
@@ -1839,7 +1983,11 @@ impl App {
                     match job.try_recv() {
                         Ok(Ok(work)) => {
                             self.tools.dns_review = Some(work.review);
+                            // Ручная проверка новее любого фонового чтения журнала.
+                            self.tools.ledger_dns = None;
+                            self.tools.dns_error = None;
                             self.tools.takt_dns_rules = work.rules;
+                            self.update_conflicts();
                             self.tools.dns_audit = Some(work.audit);
                             self.feedback = Some((false, work.status.into()));
                         }
@@ -1912,8 +2060,10 @@ impl App {
                 if let Some(job) = self.tools.ks.poll_job.take() {
                     match job.try_recv() {
                         Ok(Ok(state)) => self.apply_ks_state(state),
-                        Ok(Err(_)) => {}
-                        Err(mpsc::TryRecvError::Disconnected) => {}
+                        Ok(Err(error)) => self.report(Err(error), ""),
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            self.report(Err(io::Error::other("Опрос службы защиты прерван.")), "")
+                        }
                         Err(mpsc::TryRecvError::Empty) => self.tools.ks.poll_job = Some(job),
                     }
                 }
@@ -1997,6 +2147,7 @@ impl App {
                                 self.tools.custom_selected = 0;
                             }
                             self.tools.integrations = Some(snap);
+                            self.update_conflicts();
                             self.tools.integrations_checked_at = Some(Instant::now());
                             self.ledger_flags.dpi_lists =
                                 integrations::dpi::can_rollback_user_lists();
@@ -2031,6 +2182,66 @@ impl App {
                         }
                         Err(mpsc::TryRecvError::Empty) => {
                             self.tools.integration_action_job = Some(job);
+                        }
+                    }
+                }
+            }
+            13 => {
+                if let Some(job) = self.tools.opt_proc_job.take() {
+                    match job.try_recv() {
+                        Ok(Ok(work)) => {
+                            if let Some(ram) = work.ram {
+                                self.ram = Some(ram);
+                            }
+                            self.opt_procs = work.procs;
+                            self.opt_hklm_gaming = work.hklm_gaming;
+                            if let Some(note) = work.trim_note {
+                                self.opt_trim_note = Some(note);
+                            }
+                            if let Some(msg) = work.feedback {
+                                self.feedback = Some((false, msg));
+                            }
+                        }
+                        Ok(Err(error)) => self.report(Err(error), ""),
+                        Err(mpsc::TryRecvError::Disconnected) => {}
+                        Err(mpsc::TryRecvError::Empty) => {
+                            self.tools.opt_proc_job = Some(job);
+                        }
+                    }
+                }
+            }
+            14 => {
+                if let Some(job) = self.tools.opt_elevated_job.take() {
+                    match job.try_recv() {
+                        Ok(Ok(work)) => {
+                            self.opt_hklm_gaming = work.hklm_gaming;
+                            self.feedback = Some((false, work.message));
+                        }
+                        Ok(Err(error)) => self.report(Err(error), ""),
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            self.report(Err(io::Error::other("Повышенная задача прервана.")), "");
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {
+                            self.tools.opt_elevated_job = Some(job);
+                        }
+                    }
+                }
+            }
+            15 => {
+                if let Some(job) = self.tools.menu_job.take() {
+                    match job.try_recv() {
+                        Ok(Ok(inventory)) => {
+                            self.menu_inv = Some(inventory);
+                            self.invalidate();
+                        }
+                        Ok(Err(error)) => {
+                            self.menu_inv = None;
+                            self.feedback =
+                                Some((true, format!("Меню не удалось прочитать. {error}")));
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => {}
+                        Err(mpsc::TryRecvError::Empty) => {
+                            self.tools.menu_job = Some(job);
                         }
                     }
                 }

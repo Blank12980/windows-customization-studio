@@ -9,21 +9,26 @@ use image::imageops::{self, FilterType};
 use image::{AnimationDecoder, ImageDecoder, ImageFormat};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Файл больше этого размера не читается.
 pub(crate) const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// Крупные неподвижные картинки уменьшаются до этой стороны.
-pub(crate) const MAX_STILL_SIDE: u32 = 2560;
+pub(crate) const MAX_STILL_SIDE: u32 = 1920;
 /// Кадры GIF уменьшаются до этой стороны, пока не уложатся в бюджет памяти.
 pub(crate) const MAX_GIF_SIDE: u32 = 1280;
 /// Предел памяти под кадры одной анимации.
 pub(crate) const FRAME_BUDGET_BYTES: usize = 160 * 1024 * 1024;
+const MAX_GIF_FRAMES: usize = 4096;
+const MAX_DECODE_SIDE: u32 = 16384;
+const MAX_DECODE_BYTES: u64 = 256 * 1024 * 1024;
 /// Слишком короткая задержка кадра делает анимацию нагрузкой на процессор.
 pub(crate) const MIN_DELAY_MS: u32 = 40;
 const DEFAULT_DELAY_MS: u32 = 100;
 /// Нижняя граница стороны кадра при подгонке под бюджет памяти.
+#[cfg_attr(not(test), allow(dead_code))]
 const MIN_GIF_SIDE: u32 = 240;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,7 +86,10 @@ impl Media {
     }
 
     pub fn load(path: &Path) -> Result<Self, String> {
-        let meta = fs::metadata(path).map_err(|error| format!("Файл недоступен: {error}."))?;
+        let file = fs::File::open(path).map_err(|error| format!("Файл недоступен: {error}."))?;
+        let meta = file
+            .metadata()
+            .map_err(|error| format!("Файл недоступен: {error}."))?;
         if !meta.is_file() {
             return Err("Это не файл.".into());
         }
@@ -91,14 +99,23 @@ impl Media {
                 MAX_FILE_BYTES / (1024 * 1024)
             ));
         }
-        let bytes = fs::read(path).map_err(|error| format!("Файл не прочитан: {error}."))?;
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        file.take(MAX_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("Файл не прочитан: {error}."))?;
         Self::decode(&bytes)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() as u64 > MAX_FILE_BYTES {
+            return Err(format!(
+                "Файл больше {} МБ.",
+                MAX_FILE_BYTES / (1024 * 1024)
+            ));
+        }
         match image::guess_format(bytes) {
             Ok(ImageFormat::Gif) => decode_gif(bytes),
-            Ok(_) => decode_still(bytes),
+            Ok(format) => decode_still(bytes, format),
             Err(_) => Err("Формат не распознан. Подходят PNG, JPEG, BMP, GIF и WebP.".into()),
         }
     }
@@ -121,9 +138,36 @@ pub(crate) fn scale_to(width: u32, height: u32, max: u32) -> (u32, u32) {
     )
 }
 
-fn decode_still(bytes: &[u8]) -> Result<Media, String> {
-    let decoded = image::load_from_memory(bytes).map_err(describe)?;
-    let mut rgba = decoded.to_rgba8();
+fn decode_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_SIDE);
+    limits.max_image_height = Some(MAX_DECODE_SIDE);
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    limits
+}
+
+fn check_canvas(decoder: &impl ImageDecoder) -> Result<(), String> {
+    let (w, h) = decoder.dimensions();
+    if w == 0
+        || h == 0
+        || w > MAX_DECODE_SIDE
+        || h > MAX_DECODE_SIDE
+        || u64::from(w) * u64::from(h) * 4 > MAX_DECODE_BYTES
+        || decoder.total_bytes() > MAX_DECODE_BYTES
+    {
+        return Err("Изображение слишком большое для обработки.".into());
+    }
+    Ok(())
+}
+
+fn decode_still(bytes: &[u8], format: ImageFormat) -> Result<Media, String> {
+    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
+    reader.limits(decode_limits());
+    let decoder = reader.into_decoder().map_err(describe)?;
+    check_canvas(&decoder)?;
+    let mut rgba = image::DynamicImage::from_decoder(decoder)
+        .map_err(describe)?
+        .into_rgba8();
     let (width, height) = scale_to(rgba.width(), rgba.height(), MAX_STILL_SIDE);
     if (width, height) != rgba.dimensions() {
         rgba = imageops::resize(&rgba, width, height, FilterType::Triangle);
@@ -139,6 +183,7 @@ fn decode_still(bytes: &[u8]) -> Result<Media, String> {
 }
 
 /// Сторона кадра, при которой `count` кадров умещаются в бюджет памяти.
+#[cfg(test)]
 fn gif_side_for(width: u32, height: u32, count: usize) -> u32 {
     let mut side = MAX_GIF_SIDE;
     loop {
@@ -165,21 +210,17 @@ fn decimate(frames: &mut Vec<Frame>) {
 }
 
 fn decode_gif(bytes: &[u8]) -> Result<Media, String> {
-    let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).map_err(describe)?;
+    let mut decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).map_err(describe)?;
+    check_canvas(&decoder)?;
+    decoder.set_limits(decode_limits()).map_err(describe)?;
     let (width, height) = decoder.dimensions();
-    // Первый проход только считает кадры, чтобы заранее выбрать размер под бюджет.
-    let count = image::codecs::gif::GifDecoder::new(Cursor::new(bytes))
-        .map_err(describe)?
-        .into_frames()
-        .take_while(Result::is_ok)
-        .count();
-    if count == 0 {
-        return Err("В GIF нет кадров.".into());
-    }
-    let side = gif_side_for(width, height, count);
-    let (target_w, target_h) = scale_to(width, height, side);
+    let (target_w, target_h) = scale_to(width, height, MAX_GIF_SIDE);
 
-    let mut frames = Vec::with_capacity(count);
+    let mut frames: Vec<Frame> = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut keep_every = 1usize;
+    let mut seen = 0usize;
+
     for frame in decoder.into_frames() {
         let frame = frame.map_err(describe)?;
         let (numerator, denominator) = frame.delay().numer_denom_ms();
@@ -187,19 +228,31 @@ fn decode_gif(bytes: &[u8]) -> Result<Media, String> {
             .checked_div(denominator)
             .unwrap_or(DEFAULT_DELAY_MS)
             .max(MIN_DELAY_MS);
+        seen += 1;
+        if !(seen - 1).is_multiple_of(keep_every) {
+            if let Some(last) = frames.last_mut() {
+                last.delay_ms = last.delay_ms.saturating_add(delay);
+            }
+            continue;
+        }
         let mut buffer = frame.into_buffer();
         if buffer.dimensions() != (target_w, target_h) {
             buffer = imageops::resize(&buffer, target_w, target_h, FilterType::Triangle);
         }
+        let rgba = buffer.into_raw();
+        total_bytes = total_bytes.saturating_add(rgba.len());
         frames.push(Frame {
-            rgba: buffer.into_raw(),
+            rgba,
             delay_ms: delay,
         });
+        if frames.len() > MAX_GIF_FRAMES || total_bytes > FRAME_BUDGET_BYTES {
+            decimate(&mut frames);
+            total_bytes = frames.iter().map(|f| f.rgba.len()).sum();
+            keep_every = keep_every.saturating_mul(2);
+        }
     }
-    while frames.len() > 1
-        && frames.iter().map(|frame| frame.rgba.len()).sum::<usize>() > FRAME_BUDGET_BYTES
-    {
-        decimate(&mut frames);
+    if frames.is_empty() {
+        return Err("В GIF нет кадров.".into());
     }
     Ok(Media {
         width: target_w,
@@ -259,20 +312,55 @@ pub(crate) fn prepare_color(look: &Look) -> Prepared {
     }
 }
 
-pub(crate) fn prepare(media: &Media, look: &Look) -> Prepared {
-    let frames = media
-        .frames
-        .iter()
-        .map(|frame| PreparedFrame {
+pub(crate) fn prepare(media: &Media, look: &Look, cancelled: &AtomicBool) -> Option<Prepared> {
+    let process = |frame: &Frame| {
+        if cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
+        Some(PreparedFrame {
             bgra: prepare_frame(&frame.rgba, media.width, media.height, look),
             delay_ms: frame.delay_ms,
         })
-        .collect();
-    Prepared {
+    };
+    let frames = if media.frames.len() >= 4 {
+        let threads = std::thread::available_parallelism()
+            .map_or(2, usize::from)
+            .div_ceil(2)
+            .clamp(1, 4)
+            .min(media.frames.len());
+        let chunk_size = media.frames.len().div_ceil(threads);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = media
+                .frames
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || chunk.iter().map(process).collect::<Option<Vec<_>>>())
+                })
+                .collect();
+            let mut out = Vec::with_capacity(media.frames.len());
+            for handle in handles {
+                // Не отдаём неполную анимацию. Граница фоновой задачи
+                // превратит сбой подготовки в ошибку всего изображения.
+                out.extend(
+                    handle
+                        .join()
+                        .unwrap_or_else(|err| std::panic::resume_unwind(err))?,
+                );
+            }
+            Some(out)
+        })?
+    } else {
+        media
+            .frames
+            .iter()
+            .map(process)
+            .collect::<Option<Vec<_>>>()?
+    };
+    (!cancelled.load(Ordering::Relaxed)).then_some(Prepared {
         width: media.width,
         height: media.height,
         frames,
-    }
+    })
 }
 
 fn prepare_frame(rgba: &[u8], width: u32, height: u32, look: &Look) -> Vec<u8> {
@@ -333,48 +421,107 @@ fn box_radii(sigma: f64) -> [usize; 3] {
     })
 }
 
-/// Скользящее среднее по линии: `lines` строк по `length` отсчётов с шагом `stride`.
-#[allow(clippy::too_many_arguments)]
-fn box_pass(
+/// Горизонтальное скользящее среднее: строки обрабатываются последовательно.
+fn box_pass_horizontal(
     src: &[u8],
     dst: &mut [u8],
-    length: usize,
-    stride: usize,
-    lines: usize,
-    line_stride: usize,
+    width: usize,
+    height: usize,
     radius: usize,
     channels: usize,
 ) {
-    if radius == 0 || length == 0 {
+    if radius == 0 || width == 0 || height == 0 {
         dst.copy_from_slice(src);
         return;
     }
+    let channels = channels.min(4);
     let size = (2 * radius + 1) as u32;
-    let last = length - 1;
-    for line in 0..lines {
-        let origin = line * line_stride;
-        for channel in 0..channels {
-            let at = |index: usize| u32::from(src[origin + index * stride + channel]);
-            let mut sum = (radius as u32 + 1) * at(0);
-            for k in 1..=radius {
-                sum += at(k.min(last));
-            }
-            for index in 0..length {
-                dst[origin + index * stride + channel] = ((sum + size / 2) / size) as u8;
-                let add = (index + radius + 1).min(last);
-                let drop = index.saturating_sub(radius);
-                sum = sum + at(add) - at(drop);
+    let half = size / 2;
+    let last = width - 1;
+    let row_stride = width * 4;
+    for y in 0..height {
+        let origin = y * row_stride;
+        let src_row = &src[origin..origin + row_stride];
+        let dst_row = &mut dst[origin..origin + row_stride];
+        let mut sum = [0u32; 4];
+        for (c, slot) in sum.iter_mut().enumerate().take(channels) {
+            *slot = (radius as u32 + 1) * u32::from(src_row[c]);
+        }
+        for k in 1..=radius {
+            let off = k.min(last) * 4;
+            for (c, slot) in sum.iter_mut().enumerate().take(channels) {
+                *slot += u32::from(src_row[off + c]);
             }
         }
-        if channels < 4 {
-            for index in 0..length {
-                dst[origin + index * stride + 3] = src[origin + index * stride + 3];
+        for x in 0..width {
+            let dst_off = x * 4;
+            let add_off = (x + radius + 1).min(last) * 4;
+            let drop_off = x.saturating_sub(radius) * 4;
+            for (c, slot) in sum.iter_mut().enumerate().take(channels) {
+                dst_row[dst_off + c] = ((*slot + half) / size) as u8;
+                *slot = *slot + u32::from(src_row[add_off + c]) - u32::from(src_row[drop_off + c]);
+            }
+            if channels < 4 {
+                dst_row[dst_off + 3] = src_row[dst_off + 3];
             }
         }
     }
 }
 
-fn blur_channels(bgra: &mut [u8], width: usize, height: usize, sigma: f64, channels: usize) {
+/// Вертикальное скользящее среднее в порядке строк (дружественно к кэшу L1).
+fn box_pass_vertical(
+    src: &[u8],
+    dst: &mut [u8],
+    width: usize,
+    height: usize,
+    radius: usize,
+    channels: usize,
+) {
+    if radius == 0 || width == 0 || height == 0 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let channels = channels.min(4);
+    let size = (2 * radius + 1) as u32;
+    let half = size / 2;
+    let last = height - 1;
+    let row_stride = width * 4;
+    let mut sums = vec![[0u32; 4]; width];
+    let row0 = &src[..row_stride];
+    for (x, slot) in sums.iter_mut().enumerate() {
+        let off = x * 4;
+        for c in 0..channels {
+            slot[c] = (radius as u32 + 1) * u32::from(row0[off + c]);
+        }
+    }
+    for k in 1..=radius {
+        let row = &src[k.min(last) * row_stride..][..row_stride];
+        for (x, slot) in sums.iter_mut().enumerate() {
+            let off = x * 4;
+            for c in 0..channels {
+                slot[c] += u32::from(row[off + c]);
+            }
+        }
+    }
+    for y in 0..height {
+        let add_row = &src[(y + radius + 1).min(last) * row_stride..][..row_stride];
+        let drop_row = &src[y.saturating_sub(radius) * row_stride..][..row_stride];
+        let src_row = &src[y * row_stride..][..row_stride];
+        let dst_row = &mut dst[y * row_stride..][..row_stride];
+        for (x, slot) in sums.iter_mut().enumerate() {
+            let off = x * 4;
+            for c in 0..channels {
+                dst_row[off + c] = ((slot[c] + half) / size) as u8;
+                slot[c] = slot[c] + u32::from(add_row[off + c]) - u32::from(drop_row[off + c]);
+            }
+            if channels < 4 {
+                dst_row[off + 3] = src_row[off + 3];
+            }
+        }
+    }
+}
+
+fn blur_channels_direct(bgra: &mut [u8], width: usize, height: usize, sigma: f64, channels: usize) {
     if width == 0 || height == 0 || sigma <= 0.0 {
         return;
     }
@@ -383,27 +530,88 @@ fn blur_channels(bgra: &mut [u8], width: usize, height: usize, sigma: f64, chann
         let radius = radius
             .min(width.saturating_sub(1))
             .min(height.saturating_sub(1));
-        box_pass(
-            bgra,
-            &mut scratch,
-            width,
-            4,
-            height,
-            width * 4,
-            radius,
-            channels,
-        );
-        box_pass(
-            &scratch,
-            bgra,
-            height,
-            width * 4,
-            width,
-            4,
-            radius,
-            channels,
-        );
+        box_pass_horizontal(bgra, &mut scratch, width, height, radius, channels);
+        box_pass_vertical(&scratch, bgra, width, height, radius, channels);
     }
+}
+
+fn blur_channels(bgra: &mut [u8], width: usize, height: usize, sigma: f64, channels: usize) {
+    if width == 0 || height == 0 || sigma <= 0.0 {
+        return;
+    }
+    let channels = channels.min(4);
+    if sigma >= 3.5 && width >= 256 && height >= 256 {
+        let factor = if sigma >= 10.0 && width >= 512 && height >= 512 {
+            4usize
+        } else {
+            2usize
+        };
+        let sw = (width / factor).max(1);
+        let sh = (height / factor).max(1);
+        let area = (factor * factor) as u32;
+        let half = area / 2;
+        let mut small = vec![0u8; sw * sh * 4];
+        for sy in 0..sh {
+            let y_base = sy * factor;
+            for sx in 0..sw {
+                let x_base = sx * factor;
+                let mut acc = [0u32; 4];
+                for dy in 0..factor {
+                    let row = &bgra[(y_base + dy) * width * 4..];
+                    for dx in 0..factor {
+                        let off = (x_base + dx) * 4;
+                        for (c, slot) in acc.iter_mut().enumerate().take(channels) {
+                            *slot += u32::from(row[off + c]);
+                        }
+                    }
+                }
+                let dst_off = (sy * sw + sx) * 4;
+                for (c, &sum) in acc.iter().enumerate().take(channels) {
+                    small[dst_off + c] = ((sum + half) / area) as u8;
+                }
+                if channels < 4 {
+                    small[dst_off + 3] = 255;
+                }
+            }
+        }
+        blur_channels_direct(&mut small, sw, sh, sigma / factor as f64, channels);
+        let x_lut: Vec<(usize, usize, u32)> = (0..width)
+            .map(|x| {
+                let u = ((x as f64 + 0.5) * (sw as f64) / (width as f64) - 0.5)
+                    .clamp(0.0, (sw - 1) as f64);
+                let x0 = u.floor() as usize;
+                let x1 = (x0 + 1).min(sw - 1);
+                let fx = ((u - x0 as f64) * 256.0).round() as u32;
+                (x0, x1, fx)
+            })
+            .collect();
+        for y in 0..height {
+            let v = ((y as f64 + 0.5) * (sh as f64) / (height as f64) - 0.5)
+                .clamp(0.0, (sh - 1) as f64);
+            let y0 = v.floor() as usize;
+            let y1 = (y0 + 1).min(sh - 1);
+            let fy = ((v - y0 as f64) * 256.0).round() as u32;
+            let wy0 = 256 - fy;
+            let wy1 = fy;
+            let r0 = &small[y0 * sw * 4..][..sw * 4];
+            let r1 = &small[y1 * sw * 4..][..sw * 4];
+            let dst_row = &mut bgra[y * width * 4..][..width * 4];
+            for (x, &(x0, x1, fx)) in x_lut.iter().enumerate() {
+                let wx0 = 256 - fx;
+                let wx1 = fx;
+                let off00 = x0 * 4;
+                let off10 = x1 * 4;
+                let dst_off = x * 4;
+                for c in 0..channels {
+                    let top = u32::from(r0[off00 + c]) * wx0 + u32::from(r0[off10 + c]) * wx1;
+                    let bot = u32::from(r1[off00 + c]) * wx0 + u32::from(r1[off10 + c]) * wx1;
+                    dst_row[dst_off + c] = ((top * wy0 + bot * wy1 + (1 << 15)) >> 16) as u8;
+                }
+            }
+        }
+        return;
+    }
+    blur_channels_direct(bgra, width, height, sigma, channels);
 }
 
 /// Гауссово размытие приближением из трёх блочных проходов по обеим осям.
@@ -801,6 +1009,13 @@ mod tests {
     }
 
     #[test]
+    fn oversized_gif_canvas_is_rejected_before_decoding() {
+        let mut bytes = two_frame_gif();
+        bytes[6..8].copy_from_slice(&65535u16.to_le_bytes());
+        assert!(Media::decode(&bytes).is_err());
+    }
+
+    #[test]
     fn animated_gif_keeps_frames_and_delays() {
         let media = Media::decode(&two_frame_gif()).expect("GIF читается");
         assert!(media.is_animated());
@@ -902,5 +1117,53 @@ mod tests {
             "alpha edge blurred: {near_alpha}"
         );
         assert!(far_left_alpha < 10 && far_right_alpha > 245);
+    }
+
+    #[test]
+    fn blur_softens_a_vertical_edge_and_pyramid_keeps_flat_and_edges() {
+        let mut v_edge = vec![0u8; 32 * 32 * 4];
+        for y in 16..32 {
+            for x in 0..32 {
+                v_edge[(y * 32 + x) * 4..][..4].copy_from_slice(&[255, 255, 255, 42]);
+            }
+        }
+        gaussian_blur(&mut v_edge, 32, 32, 3.0);
+        let near = v_edge[(15 * 32 + 16) * 4];
+        let far_top = v_edge[16 * 4];
+        let far_bottom = v_edge[(31 * 32 + 16) * 4];
+        assert!(near > 20 && near < 235, "вертикальная граница: {near}");
+        assert!(far_top < 10 && far_bottom > 245);
+        assert_eq!(v_edge[(20 * 32 + 5) * 4 + 3], 42, "альфа не тронута");
+
+        for sigma in [4.0, 12.0] {
+            let mut flat: Vec<u8> = std::iter::repeat_n([80u8, 120, 160, 77], 512 * 512)
+                .flatten()
+                .collect();
+            gaussian_blur(&mut flat, 512, 512, sigma);
+            assert!(
+                flat.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|p| *p == [80, 120, 160, 77]),
+                "flat color preserved at sigma={sigma}"
+            );
+
+            let mut split = vec![0u8; 512 * 512 * 4];
+            for y in 0..512 {
+                for x in 256..512 {
+                    split[(y * 512 + x) * 4..][..4].copy_from_slice(&[240, 200, 160, 200]);
+                }
+            }
+            gaussian_blur_premul(&mut split, 512, 512, sigma);
+            let near_val = split[(256 * 512 + 255) * 4];
+            let near_a = split[(256 * 512 + 255) * 4 + 3];
+            let far_left = split[(256 * 512) * 4];
+            let far_right = split[(256 * 512 + 511) * 4];
+            assert!(
+                near_val > 20 && near_val < 220 && near_a > 20 && near_a < 185,
+                "pyramid blurred edge at sigma={sigma}: b={near_val} a={near_a}"
+            );
+            assert!(far_left < 5 && far_right > 235);
+        }
     }
 }

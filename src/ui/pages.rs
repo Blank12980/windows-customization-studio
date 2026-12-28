@@ -30,6 +30,7 @@ impl App {
             Page::ExplorerFx
                 | Page::TaskbarFx
                 | Page::ContextMenu
+                | Page::WindowStyle
                 | Page::InputStyle
                 | Page::Personalize
         )
@@ -37,7 +38,11 @@ impl App {
 
     fn has_bottom_bar(&self) -> bool {
         match self.page {
-            Page::Tuning | Page::TaskbarOptions | Page::Appearance | Page::MenuEditor => true,
+            Page::Tuning
+            | Page::TaskbarOptions
+            | Page::Appearance
+            | Page::MenuEditor
+            | Page::Optimizer => true,
             Page::Catalogue => !self.batch_selected.is_empty(),
             _ => false,
         }
@@ -99,6 +104,8 @@ impl App {
             Page::TrayIcons => self.page_tray(ui),
             Page::ContextMenu => self.page_menu(ui),
             Page::MenuEditor => self.page_menu_editor(ui),
+            Page::WindowStyle => self.page_window_style(ui),
+            Page::Optimizer => self.page_optimizer(ui),
             Page::InputStyle => self.page_input(ui),
             Page::Appearance => self.page_displays(ui),
             Page::Network => self.page_network(ui),
@@ -154,7 +161,15 @@ impl App {
                 self.act(ExplorerPreset, None, Btn::Standard),
                 self.act(ExplorerReset, Some(icon::UNDO), Btn::Standard),
             ],
-            Page::TaskbarFx => vec![self.act(TaskbarReset, Some(icon::UNDO), Btn::Standard)],
+            Page::TaskbarFx => vec![
+                self.act(TaskbarPreset, None, Btn::Standard),
+                self.act(TaskbarReset, Some(icon::UNDO), Btn::Standard),
+            ],
+            Page::WindowStyle => vec![self.act(WindowStyleReset, Some(icon::UNDO), Btn::Standard)],
+            Page::Optimizer => vec![
+                self.act(OptTrimRam, Some(icon::DRIVE), Btn::Accent),
+                self.act(OptRefreshProcs, Some(icon::REFRESH), Btn::Standard),
+            ],
             Page::TrayIcons => vec![
                 self.act(TrayAll, None, Btn::Standard),
                 self.act(TrayNone, None, Btn::Standard),
@@ -296,7 +311,7 @@ impl App {
         if !items.is_empty() {
             ui.info_bar(
                 Severity::Info,
-                "Пока не реализовано.",
+                "Ограничения Windows 11",
                 &items.join("; "),
                 None,
                 None,
@@ -435,6 +450,24 @@ impl App {
                     self.act(Action::MenuSave, None, Btn::Accent),
                 ],
             ),
+            Page::Optimizer => {
+                let count = self
+                    .opt_current
+                    .zip(self.opt_draft)
+                    .map_or(0, |(a, b)| a.differences(b));
+                (
+                    changes_title(count),
+                    if count > 0 {
+                        "Настройки применятся к HKCU с сохранением отката.".into()
+                    } else {
+                        "Измените переключатели выше или выберите пресет.".into()
+                    },
+                    vec![
+                        self.act(Action::OptUndo, Some(icon::UNDO), Btn::Standard),
+                        self.act(Action::OptApply, None, Btn::Accent),
+                    ],
+                )
+            }
             _ => (
                 format!("В пакете программ: {}", self.batch_selected.len()),
                 "Проверка или обновление выбранных через WinGet.".into(),
@@ -473,14 +506,27 @@ impl App {
 
     // ---- обзор --------------------------------------------------------------
 
+    pub(super) fn dns_status(&self, ui: &mut Ui) {
+        if self.tools.ledger_dns.is_some() {
+            ui.status(icon::INFO, "Читаем правила DNS Windows…", ui.t.text2);
+        } else if let Some(error) = &self.tools.dns_error {
+            ui.status(
+                icon::WARNING,
+                &format!("Не удалось обновить правила DNS. {error}"),
+                ui.t.text2,
+            );
+        }
+    }
+
     fn page_overview(&self, ui: &mut Ui) {
         let entries = self.ledger();
         ui.group("Журнал изменений");
+        self.dns_status(ui);
         let direct = entries
             .iter()
             .filter(|e| e.direct && e.kind != super::ledger::Undo::Tcp)
             .count();
-        if entries.is_empty() {
+        if entries.is_empty() && self.tools.ledger_dns.is_none() && self.tools.dns_error.is_none() {
             ui.setting(
                 Setting::new(
                     "Такт сейчас ничего не меняет",
@@ -489,7 +535,7 @@ impl App {
                 )
                 .icon(icon::CHECK),
             );
-        } else {
+        } else if !entries.is_empty() {
             ui.setting(
                 Setting::new(
                     format!("Действует изменений: {}", entries.len()),
@@ -508,7 +554,8 @@ impl App {
                     true,
                 )];
                 if entry.direct {
-                    buttons.push(("Откатить".into(), Target::Undo(i), Btn::Standard, true));
+                    let enabled = entry.kind != ledger::Undo::Tcp || self.tools.tcp_job.is_none();
+                    buttons.push(("Откатить".into(), Target::Undo(i), Btn::Standard, enabled));
                 }
                 ui.setting(
                     Setting::new(
@@ -520,6 +567,7 @@ impl App {
                 );
             }
         }
+        ui.scene.ledger = entries;
         if !self.ledger_undone.is_empty() {
             ui.group("Откачено в этом сеансе");
             for (i, undone) in self.ledger_undone.iter().enumerate() {
@@ -739,6 +787,10 @@ impl App {
                     Page::Startup,
                     "Программы, которые стартуют вместе с Windows.",
                 ),
+                (
+                    Page::Optimizer,
+                    "Сброс памяти, EcoQoS процессов, таймер 1 мс и отзывчивость системы.",
+                ),
             ],
             Page::SecShell => &[
                 (
@@ -749,6 +801,10 @@ impl App {
                 (
                     Page::TaskbarOptions,
                     "Кнопки, поиск, часы и другие параметры Windows.",
+                ),
+                (
+                    Page::WindowStyle,
+                    "Mica, акрил, тёмный заголовок, рамки и закрепление поверх всех.",
                 ),
                 (
                     Page::TrayIcons,
@@ -1196,30 +1252,36 @@ impl App {
             return;
         }
         let start = self.startup_page * STARTUP_PAGE;
-        let rows: Vec<Vec<String>> = self
+        let rows: Vec<rows::Row> = self
             .startup
             .iter()
+            .enumerate()
             .skip(start)
             .take(STARTUP_PAGE)
-            .map(|e| {
-                vec![
-                    if e.name.is_empty() {
-                        "(без имени)".into()
-                    } else {
-                        e.name.clone()
-                    },
-                    e.source.to_owned(),
-                ]
+            .map(|(idx, e)| {
+                let title = if e.name.is_empty() {
+                    "(без имени)".to_owned()
+                } else {
+                    e.name.clone()
+                };
+                if e.can_toggle {
+                    rows::Row::new(
+                        super::fx::id::STARTUP_TOGGLE_BASE + idx as u32,
+                        title,
+                        format!("{} · StartupApproved\\Run", e.source),
+                        rows::Kind::Toggle(e.enabled),
+                    )
+                } else {
+                    rows::Row::new(
+                        super::fx::id::STARTUP_TOGGLE_BASE + idx as u32,
+                        title,
+                        format!("{} · системный ключ (только чтение)", e.source),
+                        rows::Kind::Info(if e.enabled { "Вкл." } else { "Выкл." }.into()),
+                    )
+                }
             })
             .collect();
-        ui.table(
-            &[
-                ("Запись Run", 0.62, Align::Left),
-                ("Область", 0.38, Align::Left),
-            ],
-            &rows,
-            Some(1),
-        );
+        ui.rows(&rows, &|_| Some(icon::POWER), &|_| None);
         ui.space(8.0);
         let h = t.control_h();
         let y = ui.y;
@@ -1347,7 +1409,6 @@ impl App {
     }
 
     fn page_taskbar(&self, ui: &mut Ui) {
-        self.research_bar(ui, "Панель задач");
         let rows = self.rows_taskbar();
         ui.rows(&rows, &|id| fx_icon(id), &|_| None);
     }
@@ -1358,9 +1419,11 @@ impl App {
         let was = |id: u32| {
             let draft = rows.iter().find(|r| r.id == id)?;
             let before = current.iter().find(|r| r.id == id)?;
-            (draft.kind != before.kind && id < 233).then(|| kind_text(&before.kind))
+            (draft.kind != before.kind && (id < 233 || (330..=337).contains(&id)))
+                .then(|| kind_text(&before.kind))
         };
         ui.rows(&rows, &|id| fx_icon(id), &was);
+        self.research_bar(ui, "Параметры панели");
     }
 
     /// Строки «было» для полосы «Применить» на странице «Параметры панели».
@@ -1368,7 +1431,7 @@ impl App {
         let rows = self.rows_options();
         let current = self.rows_options_for(self.shell_current);
         rows.iter()
-            .filter(|r| r.id < 233)
+            .filter(|r| r.id < 233 || (330..=337).contains(&r.id))
             .filter_map(|r| {
                 let before = current.iter().find(|c| c.id == r.id)?;
                 (before.kind != r.kind).then(|| {
@@ -1599,6 +1662,34 @@ impl App {
             }
             ui.card_end(start, t.card);
             ui.y += t.card_gap();
+            let pref_rows: Vec<rows::Row> = self
+                .monitors
+                .iter()
+                .enumerate()
+                .map(|(i, m)| {
+                    let cur = self
+                        .monitor_store
+                        .profiles
+                        .iter()
+                        .find(|p| p.device_path == m.device_path)
+                        .map_or("system", |p| p.taskbar_preference.as_str());
+                    let label = match cur {
+                        "always" => "Всегда эффекты",
+                        "never" => "Никогда не трогать",
+                        _ => "Как в настройках панели",
+                    };
+                    rows::Row::new(
+                        super::fx::id::MON_PREF_BASE + i as u32,
+                        format!("Эффекты панели на {}", m.name),
+                        format!(
+                            "Устройство {} · работает независимо от глобального фильтра.",
+                            m.device
+                        ),
+                        rows::Kind::Choice(label.into()),
+                    )
+                })
+                .collect();
+            ui.rows(&pref_rows, &|_| Some(icon::DISPLAY), &|_| None);
         }
         if self.enabled(Action::RemapMonitor) {
             ui.info_bar(
@@ -1718,6 +1809,80 @@ impl App {
             ],
         );
         self.form_end(ui, form);
+    }
+
+    fn page_window_style(&self, ui: &mut Ui) {
+        let rows = self.rows_window_style();
+        ui.rows(&rows, &|id| fx_icon(id), &|_| None);
+    }
+
+    fn page_optimizer(&self, ui: &mut Ui) {
+        let t = ui.t;
+        ui.group("Память и быстрые профили");
+        let form = self.form_begin(ui);
+        let ram_text = match self.ram {
+            Some(m) => format!(
+                "Оперативная память: {}% занято (свободно {:.1} ГиБ из {:.1} ГиБ)",
+                m.percent_used(),
+                (m.total.saturating_sub(m.used())) as f64 / (1024.0 * 1024.0 * 1024.0),
+                m.total as f64 / (1024.0 * 1024.0 * 1024.0),
+            ),
+            None => "Данные об ОЗУ недоступны.".into(),
+        };
+        self.status_line(ui, &ram_text, t.text);
+        let hklm_gaming = self.opt_hklm_gaming;
+        self.caption_line(
+            ui,
+            &format!(
+                "MMCSS Игры и Delivery Optimization: {}{}",
+                if hklm_gaming {
+                    "включён игровой профиль"
+                } else {
+                    "по умолчанию Windows"
+                },
+                self.opt_trim_note
+                    .as_deref()
+                    .map_or_else(String::new, |s| format!(" · {s}"))
+            ),
+        );
+        self.form_buttons(
+            ui,
+            &[
+                self.act(Action::OptTrimRam, Some(icon::DRIVE), Btn::Accent),
+                self.act(Action::OptPresetGaming, Some(icon::GAME), Btn::Standard),
+                self.act(Action::OptPresetLatency, Some(icon::TUNE), Btn::Standard),
+                self.act(Action::OptElevatedGaming, Some(icon::SHIELD), Btn::Standard),
+                self.act(Action::OptUltimatePlan, None, Btn::Standard),
+            ],
+        );
+        self.form_end(ui, form);
+
+        let rows = self.rows_optimizer();
+        ui.rows(&rows, &|id| fx_icon(id), &|_| None);
+
+        ui.group("Тяжёлые фоновые процессы (EcoQoS)");
+        if self.opt_procs.is_empty() {
+            ui.status(icon::INFO, "Сторонних процессов не найдено.", t.text2);
+        } else {
+            let proc_rows: Vec<rows::Row> = self
+                .opt_procs
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    rows::Row::new(
+                        super::fx::id::OPT_PROC_BASE + i as u32,
+                        format!("{} · {} МиБ", p.name, p.ram_mib),
+                        format!(
+                            "PID {} · приоритет: {}. Включите EcoQoS, чтобы перевести процесс в энергоэффективный режим.",
+                            p.pid,
+                            p.priority.label()
+                        ),
+                        rows::Kind::Toggle(p.eco_mode),
+                    )
+                })
+                .collect();
+            ui.rows(&proc_rows, &|_| Some(icon::POWER), &|_| None);
+        }
     }
 
     // ---- персонализация ------------------------------------------------------

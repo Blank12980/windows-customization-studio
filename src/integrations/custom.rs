@@ -4,6 +4,7 @@
 
 use super::svc::{self, ServiceInfo};
 use crate::killswitch::procs::RawProc;
+use crate::probe::ProbeCommand;
 use crate::{catalogue, profiles, system};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -324,7 +325,7 @@ pub(crate) fn inspect_custom(
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null())
                     .creation_flags(CREATE_NO_WINDOW)
-                    .output()
+                    .probe_output(5)
                     .ok()
                     .filter(|o| o.status.success())
                     .and_then(|o| {
