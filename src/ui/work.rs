@@ -3477,26 +3477,41 @@ impl App {
             io::Error::other("Секрет профиля не найден в DPAPI-хранилище. Добавьте конфиг заново.")
         })?;
         let parsed = vpn::parser::parse_single(raw_secret, Some(&active.name))?;
-        let server_ips: Vec<String> = if active.server != "unknown" && active.server != "custom" {
-            killswitch::domains::resolve_hosts(
+        let mut server_ip_set = BTreeSet::<String>::new();
+        if active.server != "unknown" && active.server != "custom" {
+            server_ip_set.extend(killswitch::domains::resolve_hosts(
                 std::slice::from_ref(&active.server),
                 Duration::from_secs(3),
-            )
-            .into_iter()
-            .collect()
-        } else {
-            Vec::new()
-        };
+            ));
+        }
+        // Исключаем все сохранённые IP-адреса прокси-профилей из TUN и добавляем их в белый список WFP,
+        // чтобы браузеры с тем же или другим прокси не попадали в двойное туннелирование в Full TUN.
+        for p in &self.tools.vpn.store.profiles {
+            if killswitch::domains::is_numeric_ip(&p.server)
+                && !killswitch::domains::is_protected_ai_host(&p.server)
+            {
+                server_ip_set.insert(p.server.clone());
+            }
+        }
+        let server_ips: Vec<String> = server_ip_set.into_iter().collect();
         let services: BTreeSet<String> = self.tools.ks.config.services.iter().cloned().collect();
         let mode = self.tools.vpn.store.routing_mode;
         let routed_ipv4_addrs: Vec<String> = if mode == vpn::TunnelRoutingMode::SplitTun {
-            killswitch::domains::resolve_host_ips_with_custom(
-                &services,
-                &self.tools.ks.config.custom_domains,
-            )
-            .into_iter()
-            .filter(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok() && !server_ips.contains(ip))
-            .collect()
+            let mut host_set = BTreeSet::<String>::new();
+            for h in killswitch::domains::hosts_for(&services) {
+                host_set.insert(h.to_owned());
+            }
+            for h in killswitch::domains::split_tun_extra_hosts(&services) {
+                host_set.insert(h.to_owned());
+            }
+            for dom in &self.tools.ks.config.custom_domains {
+                host_set.insert(dom.clone());
+            }
+            let names: Vec<String> = host_set.into_iter().collect();
+            killswitch::domains::resolve_hosts(&names, Duration::from_secs(5))
+                .into_iter()
+                .filter(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok() && !server_ips.contains(ip))
+                .collect()
         } else {
             Vec::new()
         };
@@ -3757,6 +3772,7 @@ impl App {
                 &env_snapshot,
                 local_proxy_port,
                 run_stun,
+                Some(&desktop),
             );
             Ok(ClaudeAuditWork {
                 desktop,

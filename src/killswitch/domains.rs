@@ -327,6 +327,19 @@ pub(crate) const STUN_PROBE_SERVERS: &[(&str, u16)] = &[
     ("stun.stunprotocol.org", 3478),
 ];
 
+/// Выделенные хосты hCaptcha (обычно 2 IP `/32`), нужные только для `Split TUN` при активном Claude,
+/// без глобальной блокировки в WFP (чтобы не затрагивать сторонние сайты и браузеры).
+pub(crate) const CLAUDE_CAPTCHA_HOSTS: &[&str] = &[
+    "hcaptcha.com",
+    "js.hcaptcha.com",
+    "api.hcaptcha.com",
+    "newassets.hcaptcha.com",
+    "assets.hcaptcha.com",
+    "imgs.hcaptcha.com",
+    "imgs2.hcaptcha.com",
+    "imgs3.hcaptcha.com",
+];
+
 pub(crate) fn all_service_keys() -> Vec<&'static str> {
     SERVICES.iter().map(|s| s.key).collect()
 }
@@ -626,6 +639,29 @@ pub(crate) fn all_routed_domains(
     out.into_iter().collect()
 }
 
+/// Дополнительные хосты (только для резолва в `Split TUN`, не для глобальной блокировки WFP).
+pub(crate) fn split_tun_extra_hosts(services: &BTreeSet<String>) -> Vec<&'static str> {
+    if services.contains("Claude") {
+        CLAUDE_CAPTCHA_HOSTS.to_vec()
+    } else {
+        Vec::new()
+    }
+}
+
+/// Доменные суффиксы для `Split TUN` (`dns.rules` и `route.rules`), включая `hcaptcha.com` для Claude.
+pub(crate) fn split_tun_domains(
+    services: &BTreeSet<String>,
+    custom_domains: &[String],
+) -> Vec<String> {
+    let mut out: BTreeSet<String> = all_routed_domains(services, custom_domains)
+        .into_iter()
+        .collect();
+    if services.contains("Claude") {
+        out.insert("hcaptcha.com".to_owned());
+    }
+    out.into_iter().collect()
+}
+
 pub(crate) fn resolve_endpoint_ips(input: &str) -> (String, BTreeSet<String>) {
     let Some(host) = parse_endpoint_host(input) else {
         return (String::new(), BTreeSet::new());
@@ -734,6 +770,10 @@ mod tests {
         assert!(claude_hosts.contains(&"api.anthropic.com"));
         assert!(!claude_hosts.contains(&"accounts.google.com"));
         assert!(!claude_hosts.contains(&"hcaptcha.com"));
+        assert!(split_tun_extra_hosts(&claude_key).contains(&"imgs.hcaptcha.com"));
+        let split_doms = split_tun_domains(&claude_key, &[]);
+        assert!(split_doms.contains(&"hcaptcha.com".to_owned()));
+        assert!(split_doms.contains(&"claude.ai".to_owned()));
 
         let gemini = static_cidrs(&BTreeSet::from(["Gemini".to_owned()]));
         assert!(gemini.contains("142.250.0.0/15"));

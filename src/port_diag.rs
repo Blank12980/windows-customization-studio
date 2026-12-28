@@ -798,6 +798,131 @@ fn read_process_proxy_vars(_pid: u32) -> Vec<(String, String)> {
     Vec::new()
 }
 
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn read_process_command_line(pid: u32) -> Option<String> {
+    const PROCESS_BASIC_INFORMATION: u32 = 0;
+    const PROCESS_WOW64_INFORMATION: u32 = 26;
+    const PEB_PROCESS_PARAMS_OFFSET: usize = 0x20;
+    const PARAMS_COMMAND_LINE_OFFSET: usize = 0x70;
+    const MAX_CMDLINE_BYTES: usize = 32 * 1024;
+
+    if pid <= 4 {
+        return None;
+    }
+    let api = proc_api()?;
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let result = (|| {
+        let mut wow64_peb: usize = 0;
+        let mut ret_len: u32 = 0;
+        // SAFETY: Валидный дескриптор `handle` с `PROCESS_QUERY_INFORMATION`, буфер `usize`.
+        let st = unsafe {
+            (api.nt_query)(
+                handle,
+                PROCESS_WOW64_INFORMATION,
+                (&mut wow64_peb as *mut usize).cast(),
+                size_of::<usize>() as u32,
+                &mut ret_len,
+            )
+        };
+        if st != 0 || wow64_peb != 0 {
+            return None;
+        }
+
+        let mut pbi: ProcessBasicInfo = unsafe { zeroed() };
+        let st = unsafe {
+            (api.nt_query)(
+                handle,
+                PROCESS_BASIC_INFORMATION,
+                (&mut pbi as *mut ProcessBasicInfo).cast(),
+                size_of::<ProcessBasicInfo>() as u32,
+                &mut ret_len,
+            )
+        };
+        if st != 0 || pbi.peb_base.is_null() {
+            return None;
+        }
+
+        let read_usize = |addr: usize| -> Option<usize> {
+            let mut val: usize = 0;
+            let mut read = 0usize;
+            // SAFETY: Читаем один указатель из адресного пространства процесса с `PROCESS_VM_READ`.
+            let ok = unsafe {
+                (api.read_mem)(
+                    handle,
+                    addr as *const c_void,
+                    (&mut val as *mut usize).cast(),
+                    size_of::<usize>(),
+                    &mut read,
+                )
+            };
+            (ok != 0 && read == size_of::<usize>() && val != 0).then_some(val)
+        };
+
+        let params_addr = (pbi.peb_base as usize).checked_add(PEB_PROCESS_PARAMS_OFFSET)?;
+        let params_ptr = read_usize(params_addr)?;
+        let cmd_ustr_addr = params_ptr.checked_add(PARAMS_COMMAND_LINE_OFFSET)?;
+
+        // UNICODE_STRING (x64): Length u16, MaximumLength u16, padding [u8; 4], Buffer usize.
+        let mut header = [0u8; 16];
+        let mut read = 0usize;
+        // SAFETY: `header` длиной 16 байт действителен на запись.
+        let ok = unsafe {
+            (api.read_mem)(
+                handle,
+                cmd_ustr_addr as *const c_void,
+                header.as_mut_ptr().cast(),
+                header.len(),
+                &mut read,
+            )
+        };
+        if ok == 0 || read != header.len() {
+            return None;
+        }
+        let len_bytes = u16::from_le_bytes([header[0], header[1]]) as usize;
+        let buf_ptr = usize::from_le_bytes([
+            header[8], header[9], header[10], header[11], header[12], header[13], header[14],
+            header[15],
+        ]);
+        if len_bytes < 2 || buf_ptr == 0 {
+            return None;
+        }
+        let to_read = len_bytes.min(MAX_CMDLINE_BYTES) & !1;
+        let mut raw = vec![0u8; to_read];
+        let mut got = 0usize;
+        // SAFETY: `raw` длиной `to_read` байт действителен на запись.
+        let ok = unsafe {
+            (api.read_mem)(
+                handle,
+                buf_ptr as *const c_void,
+                raw.as_mut_ptr().cast(),
+                to_read,
+                &mut got,
+            )
+        };
+        if ok == 0 || got < 2 {
+            return None;
+        }
+        let units: Vec<u16> = raw[..got]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_le_bytes(pair))
+            .collect();
+        raw.fill(0);
+        Some(String::from_utf16_lossy(&units))
+    })();
+    unsafe { CloseHandle(handle) };
+    result
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) fn read_process_command_line(_pid: u32) -> Option<String> {
+    None
+}
+
 fn check_proxy_var(
     findings: &mut Vec<StaleProxyFinding>,
     seen: &mut HashSet<(String, String)>,
@@ -989,5 +1114,22 @@ Start Port    End Port
         let owner = find_port_owner(port).expect("owner must be detected");
         assert_eq!(owner.pid, std::process::id());
         drop(listener);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn read_process_command_line_reads_current_test_exe() {
+        let exe_name = std::env::current_exe()
+            .ok()
+            .and_then(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            })
+            .unwrap_or_default();
+        let cmd = read_process_command_line(std::process::id())
+            .expect("command line of current process must be readable")
+            .to_ascii_lowercase();
+        assert!(!exe_name.is_empty());
+        assert!(cmd.contains(&exe_name), "cmd={cmd} exe={exe_name}");
     }
 }

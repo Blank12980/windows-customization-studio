@@ -52,7 +52,15 @@ const LAN_ALLOW_V4: &[&str] = &[
     "169.254.0.0/16",
     "127.0.0.0/8",
 ];
-const LAN_ALLOW_V6: &[&str] = &["::1/128", "fc00::/7", "fe80::/10"];
+const LAN_ALLOW_V6: &[&str] = &[
+    "::1/128",
+    "fc00::/7",
+    "fe80::/10",
+    "::ffff:127.0.0.0/104",
+    "::ffff:10.0.0.0/104",
+    "::ffff:172.16.0.0/108",
+    "::ffff:192.168.0.0/112",
+];
 
 const IP_PROTO_UDP: u8 = 17;
 const HIGH_UDP_MIN_PORT: u16 = 1024;

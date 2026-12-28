@@ -1977,6 +1977,23 @@ impl App {
             );
         }
 
+        let is_plain_proxy = v.store.active_profile().is_some_and(|p| {
+            matches!(
+                p.protocol,
+                crate::vpn::VpnProtocol::Socks5 | crate::vpn::VpnProtocol::Http
+            ) || p.security.eq_ignore_ascii_case("socks")
+                || p.security.eq_ignore_ascii_case("http")
+        });
+        if v.store.routing_mode == crate::vpn::TunnelRoutingMode::FullTun && is_plain_proxy {
+            ui.info_bar(
+                Severity::Warning,
+                "Full TUN с SOCKS5/HTTP-прокси может перегружать сервер.",
+                "В Full TUN весь фоновый трафик Windows и браузеров открывает десятки отдельных TCP-соединений на прокси, что часто упирается в лимит подключений, ломает капчу и браузеры с тем же прокси (а также конфликтует с zapret/winws). Для SOCKS5/HTTP рекомендуем «Split TUN» или «Локальный прокси».",
+                None,
+                None,
+            );
+        }
+
         ui.group("Состояние туннеля");
         let card = ui.card_begin();
         let x = ui.x + 16.0;
@@ -2969,7 +2986,7 @@ impl App {
             Setting::new(
                 "Прокси для Claude Code",
                 format!(
-                    "Сейчас: {}. Привязка записывает HTTP_PROXY, HTTPS_PROXY, ALL_PROXY и NO_PROXY в settings.json.",
+                    "Сейчас: {}. Привязка записывает HTTP_PROXY, HTTPS_PROXY, NO_PROXY и no_proxy в settings.json.",
                     ce.code.proxy_url.as_deref().unwrap_or("не задан")
                 ),
                 Ctl::Buttons(vec![
@@ -2997,6 +3014,18 @@ impl App {
         );
 
         ui.group("Claude Desktop");
+        if desk.running_with_proxy_flag == Some(false)
+            && self.tools.ks.state.is_firewall_live()
+            && self.tools.ks.state.vpn_managed_mode.as_deref() != Some("Full TUN")
+        {
+            ui.info_bar(
+                Severity::Warning,
+                "Claude Desktop запущен без --proxy-server.",
+                "В режиме Split TUN WFP App-Lock блокирует загрузку MCP-расширений (uv/GitHub) и сторонних хостов из Claude.exe (ERR_NETWORK_ACCESS_DENIED). Нажмите «Через прокси Такта» ниже.",
+                None,
+                None,
+            );
+        }
         let mode_text = match desk.deployment.mode {
             Some(m) => m.label().to_owned(),
             None => "не определён".into(),

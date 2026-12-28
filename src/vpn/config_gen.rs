@@ -10,11 +10,14 @@ use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 const PRIVATE_IPV4_EXCLUDES: &[&str] = &[
+    "127.0.0.0/8",
     "10.0.0.0/8",
     "172.16.0.0/12",
     "192.168.0.0/16",
     "169.254.0.0/16",
 ];
+
+const DEFAULT_OUTBOUND_CONNECT_TIMEOUT: &str = "15s";
 
 const FALLBACK_DIRECT_DNS_IPV4: Ipv4Addr = Ipv4Addr::new(9, 9, 9, 9);
 
@@ -62,7 +65,7 @@ pub(crate) fn generate_singbox_config(opts: &GenOptions<'_>) -> Value {
     if effective_services.is_empty() {
         effective_services.insert("Claude".to_owned());
     }
-    let routed_domains = domains::all_routed_domains(&effective_services, opts.custom_domains);
+    let routed_domains = domains::split_tun_domains(&effective_services, opts.custom_domains);
     let server_cidrs: Vec<String> = opts
         .server_ips
         .iter()
@@ -256,9 +259,18 @@ pub(crate) fn generate_singbox_config(opts: &GenOptions<'_>) -> Value {
 
     match opts.target {
         SingBoxTarget::Outbound(ob) => {
+            let mut outbound = ob.clone();
+            if let Some(map) = outbound.as_object_mut()
+                && !map.contains_key("connect_timeout")
+            {
+                map.insert(
+                    "connect_timeout".into(),
+                    json!(DEFAULT_OUTBOUND_CONNECT_TIMEOUT),
+                );
+            }
             root.insert(
                 "outbounds".into(),
-                json!([ob, { "type": "direct", "tag": "direct" }]),
+                json!([outbound, { "type": "direct", "tag": "direct" }]),
             );
         }
         SingBoxTarget::Endpoint(ep) => {
@@ -338,8 +350,16 @@ mod tests {
         let exclude = cfg["inbounds"][1]["route_exclude_address"]
             .as_array()
             .unwrap();
+        assert!(exclude.contains(&json!("127.0.0.0/8")));
         assert!(exclude.contains(&json!("192.168.0.0/16")));
         assert!(exclude.contains(&json!("203.0.113.7/32")));
+        assert_eq!(cfg["outbounds"][0]["connect_timeout"], "15s");
+        assert!(
+            cfg["dns"]["rules"][0]["domain_suffix"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("hcaptcha.com"))
+        );
 
         assert_eq!(
             cfg["route"]["default_domain_resolver"]["server"],
@@ -347,6 +367,11 @@ mod tests {
         );
         assert_eq!(cfg["route"]["final"], "direct");
         let rules = cfg["route"]["rules"].as_array().unwrap();
+        assert!(rules.iter().any(|r| {
+            r["domain_suffix"]
+                .as_array()
+                .is_some_and(|a| a.contains(&json!("hcaptcha.com")))
+        }));
         assert!(rules.iter().any(|r| r["action"] == "sniff"));
         assert!(rules.iter().any(|r| r["action"] == "hijack-dns"));
         assert!(rules.iter().any(|r| {
@@ -387,6 +412,7 @@ mod tests {
             physical_dns_ipv4: Some(Ipv4Addr::new(192, 168, 0, 1)),
             block_stun_udp: true,
         });
+        assert_eq!(cfg_s["outbounds"][0]["connect_timeout"], "15s");
         assert!(
             cfg_s["route"]["rules"]
                 .as_array()

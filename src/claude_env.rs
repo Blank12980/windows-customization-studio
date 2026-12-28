@@ -404,11 +404,11 @@ pub(crate) fn set_claude_code_proxy(path: &Path, proxy_url: Option<&str>) -> io:
             }
             let normalized = parsed.as_str().trim_end_matches('/').to_owned();
             env_map.insert("HTTP_PROXY".into(), Value::String(normalized.clone()));
-            env_map.insert("HTTPS_PROXY".into(), Value::String(normalized.clone()));
-            env_map.insert("ALL_PROXY".into(), Value::String(normalized));
+            env_map.insert("HTTPS_PROXY".into(), Value::String(normalized));
             env_map.insert("NO_PROXY".into(), Value::String(NO_PROXY_VALUE.into()));
-            for lower in ["http_proxy", "https_proxy", "all_proxy", "no_proxy"] {
-                env_map.remove(lower);
+            env_map.insert("no_proxy".into(), Value::String(NO_PROXY_VALUE.into()));
+            for obsolete in ["ALL_PROXY", "all_proxy", "http_proxy", "https_proxy"] {
+                env_map.remove(obsolete);
             }
         }
         None => {
@@ -475,6 +475,7 @@ pub(crate) struct ClaudeDesktopInfo {
     pub install_dir: Option<PathBuf>,
     pub package_family: Option<String>,
     pub running_pids: Vec<u32>,
+    pub running_with_proxy_flag: Option<bool>,
     pub cli_path: Option<PathBuf>,
     pub deployment: DeploymentModeInfo,
 }
@@ -561,6 +562,16 @@ pub(crate) fn claude_3p_dir() -> Option<PathBuf> {
     env::var_os("APPDATA").map(|r| PathBuf::from(r).join("Claude-3p"))
 }
 
+fn is_claude_desktop_exe(path: &str) -> bool {
+    if !killswitch::procs::exe_basename(path).eq_ignore_ascii_case("claude.exe") {
+        return false;
+    }
+    let lower = path.to_ascii_lowercase();
+    !lower.contains(".vscode")
+        && !lower.contains("\\claude-code\\")
+        && !lower.contains("\\.local\\bin\\")
+}
+
 pub(crate) fn detect_claude_desktop() -> ClaudeDesktopInfo {
     let mut info = ClaudeDesktopInfo {
         cli_path: find_claude_cli(),
@@ -570,17 +581,30 @@ pub(crate) fn detect_claude_desktop() -> ClaudeDesktopInfo {
         ..Default::default()
     };
 
-    // Проверяем запущенные процессы claude.exe.
+    // Проверяем запущенные процессы claude.exe (исключая расширения VS Code и CLI).
     let all = killswitch::procs::snapshot_processes();
     info.running_pids = all
         .iter()
-        .filter(|(_, p)| {
-            killswitch::procs::exe_basename(&p.path).eq_ignore_ascii_case("claude.exe")
-                && !p.path.to_ascii_lowercase().contains(".vscode")
-        })
+        .filter(|(_, p)| is_claude_desktop_exe(&p.path))
         .map(|(&pid, _)| pid)
         .collect();
     info.running_pids.sort_unstable();
+    let mut proxy_flag: Option<bool> = None;
+    for &pid in &info.running_pids {
+        let Some(cmd) = port_diag::read_process_command_line(pid) else {
+            continue;
+        };
+        let lower = cmd.to_ascii_lowercase();
+        if lower.contains("--type=") {
+            continue;
+        }
+        let has_flag = lower.contains("--proxy-server=");
+        proxy_flag = Some(proxy_flag.unwrap_or(false) || has_flag);
+        if has_flag {
+            break;
+        }
+    }
+    info.running_with_proxy_flag = proxy_flag;
 
     // MSIX (Get-AppxPackage -Name Claude).
     if let Ok(out) = Command::new("powershell.exe")
@@ -723,16 +747,27 @@ Write-Output $fixed
     }
 }
 
-pub(crate) fn find_claude_msix_alias() -> Option<PathBuf> {
+pub(crate) fn find_claude_msix_alias_for(package_family: Option<&str>) -> Option<PathBuf> {
     let local = env::var_os("LOCALAPPDATA")?;
     let wa = PathBuf::from(local).join("Microsoft").join("WindowsApps");
-    for name in ["claude-desktop.exe", "claude-desktop-msstore.exe"] {
+    let prefers_msstore =
+        package_family.is_some_and(|f| f.to_ascii_lowercase().starts_with("anthropicpbc.claude"));
+    let names = if prefers_msstore {
+        ["claude-desktop-msstore.exe", "claude-desktop.exe"]
+    } else {
+        ["claude-desktop.exe", "claude-desktop-msstore.exe"]
+    };
+    for name in names {
         let p = wa.join(name);
         if fs::symlink_metadata(&p).is_ok() {
             return Some(p);
         }
     }
     None
+}
+
+pub(crate) fn find_claude_msix_alias() -> Option<PathBuf> {
+    find_claude_msix_alias_for(None)
 }
 
 fn spawn_claude_with_proxy(exe: &Path, local_proxy: Option<&str>) -> io::Result<()> {
@@ -744,8 +779,10 @@ fn spawn_claude_with_proxy(exe: &Path, local_proxy: Option<&str>) -> io::Result<
             .arg("--enforce-webrtc-ip-permission-check")
             .env("HTTP_PROXY", proxy)
             .env("HTTPS_PROXY", proxy)
-            .env("ALL_PROXY", proxy)
-            .env("NO_PROXY", NO_PROXY_VALUE);
+            .env("NO_PROXY", NO_PROXY_VALUE)
+            .env("no_proxy", NO_PROXY_VALUE)
+            .env_remove("ALL_PROXY")
+            .env_remove("all_proxy");
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -761,7 +798,7 @@ pub(crate) fn launch_claude_desktop(
     match info.install_kind {
         DesktopInstallKind::Msix => {
             if local_proxy.is_some_and(|s| !s.trim().is_empty())
-                && let Some(alias) = find_claude_msix_alias()
+                && let Some(alias) = find_claude_msix_alias_for(info.package_family.as_deref())
             {
                 return spawn_claude_with_proxy(&alias, local_proxy);
             }
@@ -1630,8 +1667,10 @@ pub(crate) fn restart_unproxied_service(
                 if let Some(proxy) = local_proxy.map(str::trim).filter(|s| !s.is_empty()) {
                     cmd.env("HTTP_PROXY", proxy)
                         .env("HTTPS_PROXY", proxy)
-                        .env("ALL_PROXY", proxy)
-                        .env("NO_PROXY", NO_PROXY_VALUE);
+                        .env("NO_PROXY", NO_PROXY_VALUE)
+                        .env("no_proxy", NO_PROXY_VALUE)
+                        .env_remove("ALL_PROXY")
+                        .env_remove("all_proxy");
                 }
                 cmd.stdin(Stdio::null())
                     .stdout(Stdio::null())
@@ -1658,7 +1697,13 @@ pub(crate) fn restart_claude_desktop_via_proxy(
     let my_pid = std::process::id();
     let mut targets: Vec<(u32, u64)> = Vec::new();
     let mut pid_set = BTreeSet::<u32>::new();
-    for &pid in &info.running_pids {
+    let mut candidate_pids: BTreeSet<u32> = info.running_pids.iter().copied().collect();
+    for (&pid, p) in &before {
+        if is_claude_desktop_exe(&p.path) {
+            candidate_pids.insert(pid);
+        }
+    }
+    for pid in candidate_pids {
         if pid <= 4 || pid == my_pid {
             continue;
         }
@@ -1711,6 +1756,7 @@ pub(crate) fn run_audit(
     snap: &LocalEnvSnapshot,
     local_proxy_port: u16,
     run_stun: bool,
+    desktop: Option<&ClaudeDesktopInfo>,
 ) -> Vec<AuditItem> {
     let mut items = Vec::new();
 
@@ -2019,6 +2065,19 @@ pub(crate) fn run_audit(
         }
     }
 
+    if desktop.and_then(|d| d.running_with_proxy_flag) == Some(false)
+        && ks_state.is_firewall_live()
+        && ks_state.vpn_managed_mode.as_deref() != Some("Full TUN")
+    {
+        items.push(AuditItem {
+            status: AuditStatus::Warn,
+            title: "Claude Desktop запущен без прокси Такта (--proxy-server)".into(),
+            detail: format!(
+                "В Split TUN фаервол WFP App-Lock блокирует прямые запросы Claude.exe к сторонним доменам (GitHub/uv для MCP-расширений, OAuth, удалённые MCP — ERR_NETWORK_ACCESS_DENIED). Нажмите «Через прокси Такта», чтобы направить 100% трафика через 127.0.0.1:{local_proxy_port}."
+            ),
+        });
+    }
+
     items
 }
 
@@ -2055,15 +2114,78 @@ mod tests {
         assert!(st2.switch_on(ClaudeCodeSwitch::GrowthBook));
         assert!(!st2.switch_on(ClaudeCodeSwitch::GitInstructions));
 
-        // Port 7890 must be refused; 10809 must succeed and clear cleanly.
+        // Port 7890 must be refused; 10809 must succeed, strip ALL_PROXY/all_proxy, set no_proxy, and clear cleanly.
         assert!(set_claude_code_proxy(&file, Some("http://127.0.0.1:7890")).is_err());
+        let mut seed = read_json_doc(&file).unwrap();
+        let mut seed_env = seed
+            .root
+            .get("env")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        seed_env.insert(
+            "ALL_PROXY".into(),
+            Value::String("http://127.0.0.1:9999".into()),
+        );
+        seed_env.insert(
+            "all_proxy".into(),
+            Value::String("http://127.0.0.1:9999".into()),
+        );
+        seed.root.insert("env".into(), Value::Object(seed_env));
+        write_json_doc(&file, &seed).unwrap();
+
         set_claude_code_proxy(&file, Some("http://127.0.0.1:10809")).unwrap();
         assert_eq!(
             read_claude_code_status(&file).proxy_url.as_deref(),
             Some("http://127.0.0.1:10809")
         );
+        let bound_env = read_json_doc(&file)
+            .unwrap()
+            .root
+            .get("env")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            bound_env.get("HTTP_PROXY").and_then(Value::as_str),
+            Some("http://127.0.0.1:10809")
+        );
+        assert_eq!(
+            bound_env.get("HTTPS_PROXY").and_then(Value::as_str),
+            Some("http://127.0.0.1:10809")
+        );
+        assert_eq!(
+            bound_env.get("NO_PROXY").and_then(Value::as_str),
+            Some(NO_PROXY_VALUE)
+        );
+        assert_eq!(
+            bound_env.get("no_proxy").and_then(Value::as_str),
+            Some(NO_PROXY_VALUE)
+        );
+        assert!(!bound_env.contains_key("ALL_PROXY"));
+        assert!(!bound_env.contains_key("all_proxy"));
+
         set_claude_code_proxy(&file, None).unwrap();
         assert!(read_claude_code_status(&file).proxy_url.is_none());
+        let cleared_env = read_json_doc(&file)
+            .unwrap()
+            .root
+            .get("env")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        for k in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "no_proxy",
+        ] {
+            assert!(!cleared_env.contains_key(k), "key {k} should be removed");
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2217,7 +2339,15 @@ mod tests {
             }],
             ..Default::default()
         };
-        let items = run_audit(&ks, &ClaudeCodeStatus::default(), None, &snap, 10809, false);
+        let items = run_audit(
+            &ks,
+            &ClaudeCodeStatus::default(),
+            None,
+            &snap,
+            10809,
+            false,
+            None,
+        );
         assert!(items.iter().any(|i| i.status == AuditStatus::Fail
             && i.title.contains("прямые сокеты")
             && i.detail.contains("2 прямых соединения (Ethernet 2)")
@@ -2290,5 +2420,67 @@ mod tests {
         );
         let claude = list.iter().find(|s| s.category == "Claude").unwrap();
         assert!(claude.reason.contains("HTTPS_PROXY"));
+    }
+
+    #[test]
+    fn audit_warns_when_claude_desktop_lacks_proxy_flag_in_split_tun() {
+        let mut ks = KillSwitchState {
+            is_guard_active: true,
+            rule_count: 10,
+            vpn_managed_mode: Some("Split TUN".into()),
+            ..Default::default()
+        };
+        let snap = LocalEnvSnapshot::default();
+        let desk_no_proxy = ClaudeDesktopInfo {
+            installed: true,
+            running_pids: vec![1234],
+            running_with_proxy_flag: Some(false),
+            ..Default::default()
+        };
+        let desk_with_proxy = ClaudeDesktopInfo {
+            running_with_proxy_flag: Some(true),
+            ..desk_no_proxy.clone()
+        };
+        let warn_items = run_audit(
+            &ks,
+            &ClaudeCodeStatus::default(),
+            None,
+            &snap,
+            10809,
+            false,
+            Some(&desk_no_proxy),
+        );
+        assert!(
+            warn_items
+                .iter()
+                .any(|i| i.status == AuditStatus::Warn && i.title.contains("--proxy-server"))
+        );
+
+        let ok_items = run_audit(
+            &ks,
+            &ClaudeCodeStatus::default(),
+            None,
+            &snap,
+            10809,
+            false,
+            Some(&desk_with_proxy),
+        );
+        assert!(!ok_items.iter().any(|i| i.title.contains("--proxy-server")));
+
+        ks.vpn_managed_mode = Some("Full TUN".into());
+        let full_tun_items = run_audit(
+            &ks,
+            &ClaudeCodeStatus::default(),
+            None,
+            &snap,
+            10809,
+            false,
+            Some(&desk_no_proxy),
+        );
+        assert!(
+            !full_tun_items
+                .iter()
+                .any(|i| i.title.contains("--proxy-server"))
+        );
     }
 }
