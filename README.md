@@ -7,7 +7,7 @@
 Один исполняемый файл (`takt.exe`) без Electron и WebView2 и опциональная библиотека `takt_tap.dll` для оформления элементов оболочки.
 
 [![Release](https://img.shields.io/github/v/release/Blank12980/windows-customization-studio?style=flat-square&color=83E0C1&label=Release)](https://github.com/Blank12980/windows-customization-studio/releases/latest)
-[![Status](https://img.shields.io/badge/Status-Stable%20v1.0.0-2EA043?style=flat-square)](https://github.com/Blank12980/windows-customization-studio/releases/tag/v1.0.0)
+[![Status](https://img.shields.io/badge/Status-Stable%20v1.1.0-2EA043?style=flat-square)](https://github.com/Blank12980/windows-customization-studio/releases/tag/v1.1.0)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D4?style=flat-square&logo=windows11&logoColor=white)](https://github.com/Blank12980/windows-customization-studio/releases/latest)
 [![Stack](https://img.shields.io/badge/Built%20with-Rust%202024%20%C2%B7%20Win32%20%C2%B7%20Direct2D-DEA584?style=flat-square&logo=rust&logoColor=white)](Cargo.toml)
 [![CI](https://img.shields.io/github/actions/workflow/status/Blank12980/windows-customization-studio/ci.yml?branch=main&style=flat-square&label=CI)](.github/workflows/ci.yml)
@@ -38,7 +38,7 @@
 ### Обзор и телеметрия
 - Журнал всех активных изменений Такта: где параметр настраивается, срок жизни («пока работает Такт» или «параметр Windows») и кнопка выборочного отката или повтора.
 - Живые показания системы: загрузка ЦП (график до 40 замеров с интервалом 1,5 с), ОЗУ, свободное место на системном диске, собственные метрики процесса (`working set`, `private memory`, размер EXE) и экспорт снимка метрик.
-- Быстрый поиск параметров по всем 25 страницам интерфейса (`Ctrl+F`).
+- Быстрый поиск параметров по всем 29 страницам интерфейса (`Ctrl+F`).
 
 ### Оболочка Windows 11
 - **Проводник**:
@@ -62,15 +62,22 @@
 - **Автозагрузка**: просмотр записей `Run` текущего пользователя и локальной машины.
 
 ### Сеть и защита ИИ
+- **VPN и туннель (`sing-box` 1.14)**:
+  - встроенное туннелирование с отдельной страницей управления профилями (`vless://`, `trojan://`, `ss://`, `vmess://`, `hysteria2://`, `socks5://`/`socks5h://`, `http://`/`https://`, `host:port:user:pass`, WireGuard `.conf`, JSON `sing-box`, импорт из файла и буфера обмена);
+  - секреты профилей (UUID, пароли, ключи) шифруются per-user через Windows DPAPI (`vpn-secrets.v1.bin`);
+  - три режима работы: **Split TUN** (`takt-tun` — через VPN идут только Claude, выбранные ИИ-сервисы и пользовательские домены), **Full TUN** (весь трафик) и **Локальный прокси** без прав администратора (`mixed` на порту по умолчанию `10809`, защита от выбора порта `7890`);
+  - проверка конфигурации `sing-box check -c`, TCP-пинг серверов, трекер доступности профилей (circuit breaker с автоподбором «Лучший сервер»), диагностика занятости/резервирования портов Windows (Hyper-V/WSL) с автоподбором свободного порта, блокировка STUN/TURN UDP, точечный сброс DNS-кэша для защищаемых доменов и автоматическое добавление IP активного VPN-сервера в белый список WFP Kill Switch.
 - **Защита ИИ (Kill Switch)**:
-  - ядро фаервола на базе **Windows Filtering Platform (WFP)** и повышенный фоновый демон: трафик к выбранным ИИ-сервисам (`Claude`, `Cursor`, `ChatGPT & Codex`, `Google Gemini & Antigravity` и др.) разрешается только через активный VPN-туннель;
-  - обнаружение VPN-туннеля, System Proxy, зонд утечек, кэширование адресов VPN-сервера (без сохранения ключей и UUID), автоматическая заморозка ИИ-процессов при обрыве туннеля (с задержкой сглаживания 4 с и без затрагивания терминальных CLI) и встроенная самодиагностика.
+  - ядро фаервола на базе **Windows Filtering Platform (WFP)** и повышенный фоновый демон: трафик к выбранным ИИ-сервисам (`Claude`, `Cursor`, `ChatGPT & Codex`, `Google Gemini & Antigravity` и др.) и пользовательским доменам разрешается только через активный VPN-туннель;
+  - блокировка прямых UDP-запросов STUN/TURN (порты `3478`, `3479`, `5349`, `19302–19309`), опциональная строгая блокировка всего прямого UDP для браузеров и Claude Desktop вне туннеля, встроенный RFC 5389 STUN-зонд;
+  - обнаружение VPN-туннеля, System Proxy, зонд утечек, проверка живых сокетов ИИ-процессов и глобального IPv6 на физических адаптерах, точечный сброс DNS-кэша Windows для маршрутизируемых доменов, определение внешнего IP/страны/пояса через `ipinfo.io` (в режиме встроенного VPN — через его локальный прокси, чтобы видеть реальный выход туннеля; запасные `ipapi.co` и `api.ipify.org`), автоматическая заморозка ИИ-процессов при обрыве туннеля (задержка 4 с, без затрагивания терминальных CLI) и самодиагностика.
 - **Сеть и загрузки Multi-WAN**: показатели активных адаптеров (`IPv4`/`IPv6`, DNS, шлюзы, метрика, флаг VPN), сегментированные загрузки по `HTTP Range` с паузой, продолжением, лимитом скорости, привязкой к выбранному адаптеру или балансировкой Мульти-WAN по квотам и проверкой `SHA-256`.
 - **Диагностика и SQM**: замеры скорости и задержки «До / После» (3 повтора: полезная скорость, idle/loaded RTT p50/p95, джиттер, потери, ЦП и подсказки по узким местам), диагностика TCP/SMB/Delivery Optimization, обратимое переключение `TCP ECN` и клиент **OpenWrt SQM** (`CAKE` / `fq_codel`) через `ubus`.
 - **Правила DNS**: управление таблицей `NRPT` для домена и поддоменов, выявление конфликтов с GPO и VPN, аудит DoH браузеров и запуск Chrome/Edge с отключённым DoH.
-- **Прокси приложений**: изолированный запуск Chrome, Edge, Firefox и VS Code с HTTP/SOCKS5-прокси, маршрутизацией по спискам доменов (`PAC`), удалённым DNS SOCKS5, хранением учётных данных в Windows Credential Manager и матрицей запущенных процессов.
+- **Прокси приложений**: изолированный запуск Chrome, Edge, Firefox и VS Code с HTTP/SOCKS5-прокси, маршрутизацией по спискам доменов (`PAC`), удалённым DNS SOCKS5, защитой от утечки WebRTC (`disable_non_proxied_udp`, `Preferences`, `user.js`), хранением учётных данных в Windows Credential Manager и матрицей запущенных процессов.
 
 ### ИИ и DPI-обход
+- **Среда Claude**: управление приватностью Claude Code (`~/.claude/settings.json` с сохранением остальных ключей, отступов, переносов и BOM), привязка локального прокси Такта (с проверкой порта `7890`), обнаружение Claude Desktop (MSIX/Squirrel), безопасный запуск, переключение режима `1p`/`3p`, починка битых MSIX-ярлыков на рабочем столе, **предложение перезапуска сервисов** с соединениями мимо туннеля или устаревшим прокси (мягкое закрытие и повторный запуск, включая MSIX AUMID; CLI-процессы помечаются для ручного перезапуска), **перезапуск Claude Desktop через локальный прокси Такта** (включая MSIX App Execution Alias с `--proxy-server` и анти-WebRTC флагами) и **WFP App-Lock**, блокирующий весь прямой TCP/UDP-трафик `claude.exe` вне туннеля и loopback, **инспектор среды Windows (только чтение)** со ссылками на официальные параметры Windows («Дата и время», «Язык и регион») и копированием санитизированной сводки (без имени пользователя, путей профиля и секретов), а также аудит готовности среды (порт `7890` с именем процесса, сторонние прокси-порты, Kill Switch, живые сокеты процессов ИИ, устаревшие переменные прокси в реестре и PEB процессов, глобальный IPv6, записи ИИ в `hosts`, пользовательские корневые CA, STUN-зонд, согласованность пояса/локали/языков UI и внешнего IP, телеметрия при `ANTHROPIC_BASE_URL`). Без модификации `claude.exe` и `app.asar` и без подмены системных параметров региона.
 - **Подключение ИИ**: настройка OpenAI-совместимого API (`Base URL`, ID модели, хранение ключа в памяти сеанса или в Windows Credential Manager), проверка модели с отчётом HTTP-статуса и задержки, экспорт/импорт конфигурации без ключа.
 - **Zapret и DPI-обход**: автообнаружение `Flowseal/zapret-discord-youtube`, `bol-van/zapret2` (`winws2`) и `GoodbyeDPI`, **ИИ-генератор стратегий `zapret2` (`winws2`) и `zapret v1`** со строгой валидацией флагов по справочнику `bol-van/zapret2` (`--wf-*`, `--filter-l7`, `--payload`, `--lua-desync`), копированием CLI, экспортом `.bat` и проверкой `--dry-run`, управление службами Win32 SCM и драйвером WinDivert, проверка шаблонов и обратимое применение пользовательских списков доменов.
 
@@ -182,8 +189,8 @@
 
 Скачайте готовый релиз на странице [**Releases**](https://github.com/Blank12980/windows-customization-studio/releases/latest):
 
-- `takt-v1.0.0-x86_64-windows.exe` — автономный исполняемый файл;
-- `takt-v1.0.0-x86_64-windows-portable.zip` — архив с `takt.exe`, `takt_tap.dll`, `README.md`, `CHANGELOG.md` и `LICENSE` для портативного использования.
+- `takt-v1.1.0-x86_64-windows.exe` — автономный исполняемый файл;
+- `takt-v1.1.0-x86_64-windows-portable.zip` — архив с `takt.exe`, `takt_tap.dll`, `README.md`, `CHANGELOG.md` и `LICENSE` для портативного использования.
 
 Релизы с `takt-signing.cer` и `SHA256SUMS.txt` содержат подписанный EXE. Порядок проверки скачанного файла описан в [инструкции по релизам](docs/RELEASING.md#проверка-скачанного-релиза).
 
