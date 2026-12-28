@@ -104,7 +104,7 @@ impl App {
                 ui.x,
                 ui.y + 4.0,
                 ui.w,
-                (total > 0).then(|| done as f32 / total as f32),
+                (total > 0).then_some(done as f32 / total as f32),
             );
             ui.y += 14.0;
             self.status_line(
@@ -1458,7 +1458,7 @@ impl App {
                 ui.x,
                 ui.y + 4.0,
                 ui.w,
-                (total > 0).then(|| done as f32 / total as f32),
+                (total > 0).then_some(done as f32 / total as f32),
             );
             ui.y += 14.0;
         } else if self.catalogue_job.is_some() || self.tools.integration_action_job.is_some() {

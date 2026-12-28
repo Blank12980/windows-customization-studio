@@ -45,12 +45,21 @@ struct Permit(&'static AtomicUsize);
 
 impl Permit {
     fn acquire(counter: &'static AtomicUsize) -> Option<Self> {
-        counter
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < 8).then_some(n + 1)
-            })
-            .ok()?;
-        Some(Self(counter))
+        let mut current = counter.load(Ordering::Acquire);
+        loop {
+            if current >= 8 {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(counter)),
+                Err(actual) => current = actual,
+            }
+        }
     }
 }
 impl Drop for Permit {

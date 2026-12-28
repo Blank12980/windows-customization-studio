@@ -527,8 +527,6 @@ dependencies = [
 name = "takt-tap"
 version = "0.1.0"
 dependencies = [
- "serde",
- "serde_json",
  "windows",
  "windows-core",
  "windows-sys",

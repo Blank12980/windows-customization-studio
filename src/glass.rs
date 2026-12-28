@@ -3229,8 +3229,11 @@ mod tests {
         overlay.release(&mut None);
     }
 
+    static Z_ORDER_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn plate_stays_below_overlay_when_target_is_above_overlay() {
+        let _guard = Z_ORDER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let target = test_window(0);
         let mut overlay = Overlay::create(target.0, 0, Surface::Taskbar).unwrap();
         overlay.shown = true;
@@ -3255,6 +3258,7 @@ mod tests {
 
     #[test]
     fn invisible_windows_between_overlay_target_and_plate_do_not_require_restack() {
+        let _guard = Z_ORDER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let target = test_window(0);
         let hidden = test_window(0);
         let overlay = test_window(0);
@@ -3411,6 +3415,7 @@ mod tests {
 
     #[test]
     fn an_overlay_sits_directly_above_its_target_and_goes_away_with_it() {
+        let _guard = Z_ORDER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let target = test_window(0);
         let mut overlay =
             Overlay::create(target.0, 0, Surface::Taskbar).expect("наложение создано");
@@ -3607,7 +3612,7 @@ mod tests {
                 width: 1,
             },
         );
-        for chunk in out.chunks_exact(4) {
+        for chunk in out.as_chunks::<4>().0 {
             assert!(chunk[0] <= chunk[3] && chunk[1] <= chunk[3] && chunk[2] <= chunk[3]);
         }
         assert!(out[7] == 180);

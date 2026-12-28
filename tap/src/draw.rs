@@ -486,7 +486,7 @@ mod tests {
         }
         let pixels = canvas.pixels_mut();
         assert_eq!(&pixels[..4], &[0x77, 0x54, 0x14, 255]);
-        assert!(pixels.chunks_exact(4).any(|p| p[2] > 0x14));
+        assert!(pixels.as_chunks::<4>().0.iter().any(|p| p[2] > 0x14));
     }
 
     #[test]
@@ -519,7 +519,7 @@ mod tests {
             100,
             None,
         );
-        for chunk in c.pixels_mut().chunks_exact(4) {
+        for chunk in c.pixels_mut().as_chunks::<4>().0 {
             assert!(chunk[0] <= chunk[3] && chunk[1] <= chunk[3] && chunk[2] <= chunk[3]);
         }
         // Центр прямоугольника без скругления получил альфу 128
