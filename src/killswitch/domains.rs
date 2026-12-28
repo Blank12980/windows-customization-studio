@@ -159,16 +159,6 @@ pub(crate) const SERVICES: &[AiService] = &[
             "s-cdn.anthropic.com",
             "a-cdn.anthropic.com",
             "bridge.claudeusercontent.com",
-            "hcaptcha.com",
-            "js.hcaptcha.com",
-            "api.hcaptcha.com",
-            "newassets.hcaptcha.com",
-            "assets.hcaptcha.com",
-            "challenges.cloudflare.com",
-            "accounts.google.com",
-            "oauth2.googleapis.com",
-            "apis.google.com",
-            "appleid.apple.com",
         ],
         cidrs: &["160.79.104.0/23", "2607:6bc0::/48"],
         uses_cloudflare: true,
@@ -368,13 +358,20 @@ pub(crate) fn hosts_for(keys: &BTreeSet<String>) -> Vec<&'static str> {
 }
 
 pub(crate) fn static_cidrs(keys: &BTreeSet<String>) -> BTreeSet<String> {
+    static_cidrs_with_cf(keys, false)
+}
+
+pub(crate) fn static_cidrs_with_cf(
+    keys: &BTreeSet<String>,
+    include_cloudflare: bool,
+) -> BTreeSet<String> {
     let chosen = selected_services(keys);
     let mut out: BTreeSet<String> = chosen
         .iter()
         .flat_map(|s| s.cidrs.iter().copied())
         .map(str::to_owned)
         .collect();
-    if chosen.iter().any(|s| s.uses_cloudflare) {
+    if include_cloudflare && chosen.iter().any(|s| s.uses_cloudflare) {
         out.extend(CLOUDFLARE_CIDRS.iter().copied().map(str::to_owned));
     }
     out
@@ -722,10 +719,21 @@ mod tests {
 
     #[test]
     fn service_selection_controls_ranges() {
-        let claude = static_cidrs(&BTreeSet::from(["Claude".to_owned()]));
+        let claude_key = BTreeSet::from(["Claude".to_owned()]);
+        let claude = static_cidrs(&claude_key);
         assert!(claude.contains("160.79.104.0/23"));
-        assert!(claude.contains("104.16.0.0/13"));
+        assert!(!claude.contains("104.16.0.0/13"));
         assert!(!claude.contains("142.250.0.0/15"));
+
+        let claude_cf = static_cidrs_with_cf(&claude_key, true);
+        assert!(claude_cf.contains("160.79.104.0/23"));
+        assert!(claude_cf.contains("104.16.0.0/13"));
+
+        let claude_hosts = hosts_for(&claude_key);
+        assert!(claude_hosts.contains(&"claude.ai"));
+        assert!(claude_hosts.contains(&"api.anthropic.com"));
+        assert!(!claude_hosts.contains(&"accounts.google.com"));
+        assert!(!claude_hosts.contains(&"hcaptcha.com"));
 
         let gemini = static_cidrs(&BTreeSet::from(["Gemini".to_owned()]));
         assert!(gemini.contains("142.250.0.0/15"));

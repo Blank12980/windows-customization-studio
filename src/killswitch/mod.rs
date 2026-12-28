@@ -109,9 +109,12 @@ pub(crate) struct KillSwitchConfig {
     /// Блокировать прямые UDP-запросы STUN/TURN (порты 3478, 3479, 5349, 19302–19309) вне туннеля.
     #[serde(default = "default_true")]
     pub block_webrtc_udp: bool,
-    /// Строгий режим: блокировать весь прямой UDP (порты 1024–65535) для браузеров и Claude Desktop вне туннеля.
+    /// Строгий режим: блокировать весь прямой UDP (порты 1024–65535) для браузеров и Claude Desktop при Full TUN.
     #[serde(default)]
     pub strict_browser_udp_block: bool,
+    /// Блокировать общие подсети Cloudflare в WFP при активном Full TUN.
+    #[serde(default)]
+    pub block_cloudflare_cidrs: bool,
 }
 
 impl Default for KillSwitchConfig {
@@ -127,6 +130,7 @@ impl Default for KillSwitchConfig {
             custom_domains: Vec::new(),
             block_webrtc_udp: true,
             strict_browser_udp_block: false,
+            block_cloudflare_cidrs: false,
         }
     }
 }
@@ -220,6 +224,8 @@ pub(crate) struct KillSwitchState {
     #[serde(default)]
     pub strict_browser_udp_block: bool,
     #[serde(default)]
+    pub block_cloudflare_cidrs: bool,
+    #[serde(default)]
     pub stun_probe_passed: Option<bool>,
     #[serde(default)]
     pub stun_leaked_ip: Option<String>,
@@ -260,6 +266,7 @@ impl Default for KillSwitchState {
             custom_domains: Vec::new(),
             block_webrtc_udp: true,
             strict_browser_udp_block: false,
+            block_cloudflare_cidrs: false,
             stun_probe_passed: None,
             stun_leaked_ip: None,
             vpn_managed_running: false,

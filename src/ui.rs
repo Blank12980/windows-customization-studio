@@ -277,6 +277,7 @@ enum Action {
     KsSaveCustomDomains,
     KsToggleWebRtcUdp,
     KsToggleStrictUdp,
+    KsToggleCloudflareCidrs,
     KsAutoFreeze,
     KsSoundAlerts,
     KsShowExternalIp,
@@ -476,6 +477,7 @@ impl Action {
             KsSaveCustomDomains => "Сохранить домены",
             KsToggleWebRtcUdp => "Блокировать STUN/WebRTC UDP",
             KsToggleStrictUdp => "Строгая блокировка UDP",
+            KsToggleCloudflareCidrs => "Общие подсети Cloudflare",
             KsAutoFreeze => "Авто-заморозка",
             KsSoundAlerts => "Звук уведомлений",
             KsShowExternalIp => "Показывать внешний IP",
@@ -1168,10 +1170,17 @@ impl App {
                         .as_ref()
                         .is_some_and(|rule| rule.current.is_some())
             }
-            KsToggleGuard | KsPause | KsUnpause | KsSaveVpn | KsClearVpn | KsSaveCustomDomains
-            | KsToggleWebRtcUdp | KsToggleStrictUdp | KsFreezeNow | KsResumeNow => {
-                self.tools.ks.cmd_job.is_none()
-            }
+            KsToggleGuard
+            | KsPause
+            | KsUnpause
+            | KsSaveVpn
+            | KsClearVpn
+            | KsSaveCustomDomains
+            | KsToggleWebRtcUdp
+            | KsToggleStrictUdp
+            | KsToggleCloudflareCidrs
+            | KsFreezeNow
+            | KsResumeNow => self.tools.ks.cmd_job.is_none(),
             KsSelfTest => self.tools.ks.test_job.is_none() && self.tools.ks.cmd_job.is_none(),
             KsResetStats => {
                 self.tools.ks.cmd_job.is_none() && self.tools.ks.state.prevented_leak_count > 0
@@ -2331,6 +2340,7 @@ impl App {
                 | KsSaveCustomDomains
                 | KsToggleWebRtcUdp
                 | KsToggleStrictUdp
+                | KsToggleCloudflareCidrs
                 | KsAutoFreeze
                 | KsSoundAlerts
                 | KsShowExternalIp

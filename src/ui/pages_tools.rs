@@ -2523,13 +2523,24 @@ impl App {
         ui.setting(
             Setting::new(
                 "Строгая блокировка UDP для браузеров и Claude",
-                "Блокирует весь прямой UDP (порты 1024–65535) для Chrome, Edge, Firefox и Claude Desktop вне туннеля (локальная сеть и VPN разрешены).",
+                "Блокирует прямой UDP (1024–65535) для Chrome, Edge и Firefox только при активном Full TUN. В Split TUN и без Full TUN не затрагивает браузеры и браузерные VPN.",
                 Ctl::Toggle(
                     ks.config.strict_browser_udp_block,
                     Target::Act(Action::KsToggleStrictUdp),
                 ),
             )
             .icon(icon::LOCK),
+        );
+        ui.setting(
+            Setting::new(
+                "Блокировать общие подсети Cloudflare (только Full TUN)",
+                "Добавляет общие диапазоны Cloudflare в WFP при Full TUN. В Split TUN и без Full TUN не применяется, чтобы не нарушать работу сайтов, DoH и браузерных VPN.",
+                Ctl::Toggle(
+                    ks.config.block_cloudflare_cidrs,
+                    Target::Act(Action::KsToggleCloudflareCidrs),
+                ),
+            )
+            .icon(icon::GLOBE),
         );
         ui.setting(
             Setting::new(

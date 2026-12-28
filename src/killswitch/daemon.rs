@@ -72,6 +72,8 @@ pub(crate) enum Command {
         block_webrtc_udp: Option<bool>,
         #[serde(default)]
         strict_browser_udp_block: Option<bool>,
+        #[serde(default)]
+        block_cloudflare_cidrs: Option<bool>,
     },
     VpnStart {
         singbox_exe: String,
@@ -334,6 +336,7 @@ pub(crate) fn local_idle_snapshot(cfg: &KillSwitchConfig) -> KillSwitchState {
         custom_domains: cfg.custom_domains.clone(),
         block_webrtc_udp: cfg.block_webrtc_udp,
         strict_browser_udp_block: cfg.strict_browser_udp_block,
+        block_cloudflare_cidrs: cfg.block_cloudflare_cidrs,
         stun_probe_passed: None,
         stun_leaked_ip: None,
         vpn_managed_running: false,
@@ -350,8 +353,9 @@ pub(crate) fn local_idle_snapshot(cfg: &KillSwitchConfig) -> KillSwitchState {
 pub(crate) fn run_full_self_test(data_dir: &Path, cfg: &KillSwitchConfig) -> SelfTestReport {
     let mut lines = Vec::new();
     let services: BTreeSet<String> = cfg.services.iter().cloned().collect();
-    let targets = domains::static_cidrs(&services);
-    let strict_apps = if cfg.strict_browser_udp_block {
+    let full_tun = net::has_full_tunnel_default_route();
+    let targets = domains::static_cidrs_with_cf(&services, cfg.block_cloudflare_cidrs && full_tun);
+    let strict_apps = if cfg.strict_browser_udp_block && full_tun {
         wfp::detect_browser_and_claude_exes()
     } else {
         Vec::new()
@@ -654,6 +658,7 @@ impl DaemonServer {
             custom_domains: config.custom_domains.clone(),
             block_webrtc_udp: config.block_webrtc_udp,
             strict_browser_udp_block: config.strict_browser_udp_block,
+            block_cloudflare_cidrs: config.block_cloudflare_cidrs,
             stun_probe_passed: None,
             stun_leaked_ip: None,
             vpn_managed_running: false,
@@ -771,8 +776,33 @@ impl DaemonServer {
         fresh
     }
 
+    fn is_full_tunnel_mode(&self, mode_override: Option<&str>) -> bool {
+        if let Some(label) = mode_override {
+            return label == "Full TUN";
+        }
+        let managed = {
+            let inner = self.inner.lock().unwrap();
+            inner
+                .state
+                .vpn_managed_running
+                .then(|| inner.state.vpn_managed_mode.clone())
+                .flatten()
+        };
+        match managed.as_deref() {
+            Some("Full TUN") => true,
+            Some(_) => false,
+            None => net::has_full_tunnel_default_route(),
+        }
+    }
+
     fn apply_guard(&self) -> (bool, String) {
-        let (services, custom_domains, block_webrtc_udp, strict_browser_udp_block) = {
+        let (
+            services,
+            custom_domains,
+            block_webrtc_udp,
+            strict_browser_udp_block,
+            block_cloudflare_cidrs,
+        ) = {
             let inner = self.inner.lock().unwrap();
             (
                 inner
@@ -784,14 +814,20 @@ impl DaemonServer {
                 inner.config.custom_domains.clone(),
                 inner.config.block_webrtc_udp,
                 inner.config.strict_browser_udp_block,
+                inner.config.block_cloudflare_cidrs,
             )
         };
+        let full_tun = self.is_full_tunnel_mode(None);
         let host_ips = domains::resolve_host_ips_with_custom(&services, &custom_domains);
-        let mut targets = domains::static_cidrs(&services);
+        let mut targets =
+            domains::static_cidrs_with_cf(&services, block_cloudflare_cidrs && full_tun);
         targets.extend(host_ips.iter().cloned());
 
         let mut endpoints = net::vpn_endpoint_host_routes();
         endpoints.extend(self.resolve_custom_endpoint());
+        if let Some(dns_ip) = net::primary_physical_dns_ipv4() {
+            endpoints.insert(dns_ip.to_string());
+        }
         if let Ok(slot) = self.vpn_child.lock()
             && let Some(managed) = slot.as_ref()
         {
@@ -802,7 +838,7 @@ impl DaemonServer {
             .filter(|ip| domains::is_numeric_ip(ip) && !host_ips.contains(ip))
             .collect();
         let tunnel_luids = net::tunnel_luids();
-        let strict_apps = if strict_browser_udp_block {
+        let strict_apps = if strict_browser_udp_block && full_tun {
             wfp::detect_browser_and_claude_exes()
         } else {
             Vec::new()
@@ -1378,6 +1414,7 @@ impl DaemonServer {
                 custom_domains,
                 block_webrtc_udp,
                 strict_browser_udp_block,
+                block_cloudflare_cidrs,
             } => {
                 let mut parsed_endpoint: Option<String> = None;
                 if let Some(raw) = custom_vpn_endpoint {
@@ -1450,6 +1487,13 @@ impl DaemonServer {
                         }
                         inner.config.strict_browser_udp_block = sb;
                         inner.state.strict_browser_udp_block = sb;
+                    }
+                    if let Some(bc) = block_cloudflare_cidrs {
+                        if bc != inner.config.block_cloudflare_cidrs {
+                            needs_reload = true;
+                        }
+                        inner.config.block_cloudflare_cidrs = bc;
+                        inner.state.block_cloudflare_cidrs = bc;
                     }
                     let dir = inner.data_dir.clone();
                     let _ = inner.config.save_to(&dir);
@@ -1561,7 +1605,13 @@ impl DaemonServer {
                 // Сначала добавляем IP VPN-сервера в белый список WFP (до запуска sing-box).
                 if guard_live {
                     let endpoints_extra: BTreeSet<String> = server_ips.iter().cloned().collect();
-                    let (services, custom_domains, block_webrtc_udp, strict_browser_udp_block) = {
+                    let (
+                        services,
+                        custom_domains,
+                        block_webrtc_udp,
+                        strict_browser_udp_block,
+                        block_cloudflare_cidrs,
+                    ) = {
                         let inner = self.inner.lock().unwrap();
                         (
                             inner
@@ -1573,20 +1623,28 @@ impl DaemonServer {
                             inner.config.custom_domains.clone(),
                             inner.config.block_webrtc_udp,
                             inner.config.strict_browser_udp_block,
+                            inner.config.block_cloudflare_cidrs,
                         )
                     };
+                    let full_tun = self.is_full_tunnel_mode(Some(mode_label.as_str()));
                     let host_ips =
                         domains::resolve_host_ips_with_custom(&services, &custom_domains);
-                    let mut targets = domains::static_cidrs(&services);
+                    let mut targets = domains::static_cidrs_with_cf(
+                        &services,
+                        block_cloudflare_cidrs && full_tun,
+                    );
                     targets.extend(host_ips.iter().cloned());
                     let mut endpoints = net::vpn_endpoint_host_routes();
                     endpoints.extend(self.resolve_custom_endpoint());
                     endpoints.extend(endpoints_extra);
+                    if let Some(dns_ip) = net::primary_physical_dns_ipv4() {
+                        endpoints.insert(dns_ip.to_string());
+                    }
                     let endpoints: BTreeSet<String> = endpoints
                         .into_iter()
                         .filter(|ip| domains::is_numeric_ip(ip) && !host_ips.contains(ip))
                         .collect();
-                    let strict_apps = if strict_browser_udp_block {
+                    let strict_apps = if strict_browser_udp_block && full_tun {
                         wfp::detect_browser_and_claude_exes()
                     } else {
                         Vec::new()
@@ -2087,6 +2145,7 @@ pub(crate) fn cli_mode() -> Option<i32> {
                             custom_domains: None,
                             block_webrtc_udp: None,
                             strict_browser_udp_block: None,
+                            block_cloudflare_cidrs: None,
                         },
                         Duration::from_secs(20),
                     ) {
@@ -2140,6 +2199,7 @@ pub(crate) fn cli_mode() -> Option<i32> {
                             custom_domains: None,
                             block_webrtc_udp: None,
                             strict_browser_udp_block: None,
+                            block_cloudflare_cidrs: None,
                         },
                         Duration::from_secs(20),
                     ) {
@@ -2210,6 +2270,7 @@ pub(crate) fn cli_mode() -> Option<i32> {
                             custom_domains: None,
                             block_webrtc_udp: None,
                             strict_browser_udp_block: None,
+                            block_cloudflare_cidrs: None,
                         },
                         Duration::from_secs(10),
                     ) {

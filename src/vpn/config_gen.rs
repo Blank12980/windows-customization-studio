@@ -16,6 +16,8 @@ const PRIVATE_IPV4_EXCLUDES: &[&str] = &[
     "169.254.0.0/16",
 ];
 
+const FALLBACK_DIRECT_DNS_IPV4: Ipv4Addr = Ipv4Addr::new(9, 9, 9, 9);
+
 pub(crate) struct GenOptions<'a> {
     pub target: &'a SingBoxTarget,
     pub mode: TunnelRoutingMode,
@@ -24,6 +26,7 @@ pub(crate) struct GenOptions<'a> {
     pub custom_domains: &'a [String],
     pub server_ips: &'a [String],
     pub routed_ipv4_addrs: &'a [String],
+    pub physical_dns_ipv4: Option<Ipv4Addr>,
     pub block_stun_udp: bool,
 }
 
@@ -71,31 +74,58 @@ pub(crate) fn generate_singbox_config(opts: &GenOptions<'_>) -> Value {
         .cloned()
         .collect();
 
+    let direct_dns_ip = opts
+        .physical_dns_ipv4
+        .filter(|ip| {
+            !ip.is_unspecified()
+                && !ip.is_loopback()
+                && !ip.is_link_local()
+                && !crate::killswitch::net::is_takt_tun_ipv4(*ip)
+        })
+        .unwrap_or(FALLBACK_DIRECT_DNS_IPV4);
+    let public_dns_cidr = (opts.mode.needs_elevation()
+        && !crate::killswitch::net::is_private_ipv4(direct_dns_ip))
+    .then(|| format!("{direct_dns_ip}/32"));
+
     let mut split_v4_set = BTreeSet::<String>::new();
     for c in domains::static_cidrs(&effective_services) {
-        if is_ipv4_cidr(&c) && !server_v4_cidrs.contains(&c) {
+        if is_ipv4_cidr(&c)
+            && !server_v4_cidrs.contains(&c)
+            && public_dns_cidr.as_deref() != Some(c.as_str())
+        {
             split_v4_set.insert(c);
         }
     }
     for ip in opts.routed_ipv4_addrs {
         if let Ok(v4) = ip.parse::<Ipv4Addr>() {
             let cidr = format!("{v4}/32");
-            if !server_v4_cidrs.contains(&cidr) {
+            if !server_v4_cidrs.contains(&cidr) && public_dns_cidr.as_deref() != Some(cidr.as_str())
+            {
                 split_v4_set.insert(cidr);
             }
         }
     }
     let split_v4_cidrs: Vec<String> = split_v4_set.into_iter().collect();
 
-    // Используем системный local-dns без обращения к Cloudflare (1.1.1.1),
-    // так как WFP Kill Switch блокирует диапазоны Cloudflare на физических интерфейсах.
-    // `strategy: "ipv4_only"` предотвращает ERR_CONNECTION_RESET при работе через IPv4-прокси
-    // и не ломает сайты с AAAA-записями (например, YouTube).
-    let dns_servers = json!([
-        {
+    // В режиме TUN нельзя использовать `type: "local"`: после `auto_route` Windows направляет
+    // системные DNS-запросы в `takt-tun`, что создаёт бесконечную DNS-петлю.
+    // Для TUN ходим напрямую по UDP:53 на DNS физического адаптера (или 9.9.9.9);
+    // `strategy: "ipv4_only"` предотвращает ERR_CONNECTION_RESET при работе через IPv4-прокси.
+    let local_dns_server = if opts.mode.needs_elevation() {
+        json!({
+            "tag": "local-dns",
+            "type": "udp",
+            "server": direct_dns_ip.to_string(),
+            "server_port": 53
+        })
+    } else {
+        json!({
             "tag": "local-dns",
             "type": "local"
-        },
+        })
+    };
+    let dns_servers = json!([
+        local_dns_server,
         {
             "tag": "remote-dns",
             "type": "https",
@@ -116,12 +146,17 @@ pub(crate) fn generate_singbox_config(opts: &GenOptions<'_>) -> Value {
     };
 
     let mut exclude_v4 =
-        Vec::<String>::with_capacity(PRIVATE_IPV4_EXCLUDES.len() + server_v4_cidrs.len());
+        Vec::<String>::with_capacity(PRIVATE_IPV4_EXCLUDES.len() + server_v4_cidrs.len() + 1);
     for &p in PRIVATE_IPV4_EXCLUDES {
         exclude_v4.push(p.to_owned());
     }
     for c in &server_v4_cidrs {
         exclude_v4.push(c.clone());
+    }
+    if let Some(ref dns_cidr) = public_dns_cidr
+        && !exclude_v4.iter().any(|c| c == dns_cidr)
+    {
+        exclude_v4.push(dns_cidr.clone());
     }
 
     let mut inbounds = vec![json!({
@@ -164,6 +199,9 @@ pub(crate) fn generate_singbox_config(opts: &GenOptions<'_>) -> Value {
         }));
     }
     rules.push(json!({ "ip_is_private": true, "outbound": "direct" }));
+    if let Some(ref dns_cidr) = public_dns_cidr {
+        rules.push(json!({ "ip_cidr": [dns_cidr], "outbound": "direct" }));
+    }
     if !server_cidrs.is_empty() {
         rules.push(json!({ "ip_cidr": server_cidrs, "outbound": "direct" }));
     }
@@ -269,13 +307,16 @@ mod tests {
             custom_domains: &custom,
             server_ips: &["203.0.113.7".to_owned()],
             routed_ipv4_addrs: &routed_v4,
+            physical_dns_ipv4: Some(Ipv4Addr::new(192, 168, 0, 1)),
             block_stun_udp: true,
         });
 
         let text = serde_json::to_string(&cfg).unwrap();
         assert!(!text.contains("\"sniff_override_destination\""));
         assert!(!text.contains("\"address\":\"local\""));
-        assert_eq!(cfg["dns"]["servers"][0]["type"], "local");
+        assert_eq!(cfg["dns"]["servers"][0]["type"], "udp");
+        assert_eq!(cfg["dns"]["servers"][0]["server"], "192.168.0.1");
+        assert_eq!(cfg["dns"]["servers"][0]["server_port"], 53);
         assert_eq!(cfg["dns"]["strategy"], "ipv4_only");
         assert_eq!(cfg["dns"]["final"], "local-dns");
         assert_eq!(cfg["inbounds"][1]["interface_name"], "takt-tun");
@@ -284,8 +325,8 @@ mod tests {
 
         let route_addr = cfg["inbounds"][1]["route_address"].as_array().unwrap();
         assert!(route_addr.contains(&json!("160.79.104.0/23")));
-        assert!(route_addr.contains(&json!("8.6.112.0/24")));
-        assert!(route_addr.contains(&json!("8.47.69.0/24")));
+        assert!(!route_addr.contains(&json!("104.16.0.0/13")));
+        assert!(!route_addr.contains(&json!("172.64.0.0/13")));
         assert!(route_addr.contains(&json!("198.51.100.42/32")));
         assert!(!route_addr.contains(&json!("203.0.113.7/32")));
         assert!(
@@ -343,6 +384,7 @@ mod tests {
             custom_domains: &[],
             server_ips: &["198.51.100.9".to_owned()],
             routed_ipv4_addrs: &[],
+            physical_dns_ipv4: Some(Ipv4Addr::new(192, 168, 0, 1)),
             block_stun_udp: true,
         });
         assert!(
@@ -363,11 +405,41 @@ mod tests {
             custom_domains: &[],
             server_ips: &[],
             routed_ipv4_addrs: &[],
+            physical_dns_ipv4: None,
             block_stun_udp: true,
         });
         assert_eq!(cfg["endpoints"][0]["type"], "wireguard");
         assert_eq!(cfg["inbounds"].as_array().unwrap().len(), 1);
         assert_eq!(cfg["inbounds"][0]["type"], "mixed");
+        assert_eq!(cfg["dns"]["servers"][0]["type"], "local");
         assert_eq!(cfg["route"]["final"], "proxy");
+
+        let cfg_fallback = generate_singbox_config(&GenOptions {
+            target: &socks.target,
+            mode: TunnelRoutingMode::FullTun,
+            local_port: 10809,
+            services: &BTreeSet::from(["Claude".to_owned()]),
+            custom_domains: &[],
+            server_ips: &["198.51.100.9".to_owned()],
+            routed_ipv4_addrs: &[],
+            physical_dns_ipv4: None,
+            block_stun_udp: true,
+        });
+        assert_eq!(cfg_fallback["dns"]["servers"][0]["type"], "udp");
+        assert_eq!(cfg_fallback["dns"]["servers"][0]["server"], "9.9.9.9");
+        assert_eq!(cfg_fallback["dns"]["servers"][0]["server_port"], 53);
+        assert!(
+            cfg_fallback["inbounds"][1]["route_exclude_address"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("9.9.9.9/32"))
+        );
+        assert!(
+            cfg_fallback["route"]["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["ip_cidr"] == json!(["9.9.9.9/32"]) && r["outbound"] == "direct")
+        );
     }
 }

@@ -284,7 +284,11 @@ pub(crate) fn plan_rules_ex(
         strict_all_app_paths: strict_all_app_paths.to_vec(),
         ..Default::default()
     };
-    if !strict_udp_app_paths.is_empty() || !strict_all_app_paths.is_empty() {
+    if !targets.is_empty()
+        || block_webrtc_udp
+        || !strict_udp_app_paths.is_empty()
+        || !strict_all_app_paths.is_empty()
+    {
         for cidr in LAN_ALLOW_V4 {
             if let Some(v4) = domains::parse_target_v4(cidr) {
                 plan.allow_lan_v4.push(v4);
@@ -1073,7 +1077,10 @@ mod tests {
         assert_eq!(plan.tunnel_luids, vec![0x0006_0000_0000_0001u64]);
         assert_eq!(plan.block_v4.len(), 2);
         assert_eq!(plan.block_v6.len(), 1);
-        assert_eq!(plan.total_filters(), 7);
+        assert_eq!(plan.allow_lan_v4.len(), LAN_ALLOW_V4.len());
+        assert_eq!(plan.allow_lan_v6.len(), LAN_ALLOW_V6.len());
+        let base_total = 7 + LAN_ALLOW_V4.len() + LAN_ALLOW_V6.len();
+        assert_eq!(plan.total_filters(), base_total);
         let weights = [
             std::hint::black_box(WEIGHT_PERMIT_ENDPOINT),
             std::hint::black_box(WEIGHT_PERMIT_LAN),
@@ -1091,16 +1098,10 @@ mod tests {
         let webrtc_plan = plan_rules_ex(&targets, &endpoints, &luids, true, &apps, &claude_apps);
         assert_eq!(webrtc_plan.allow_lan_v4.len(), LAN_ALLOW_V4.len());
         assert_eq!(webrtc_plan.allow_lan_v6.len(), LAN_ALLOW_V6.len());
-        assert_eq!(
-            webrtc_plan.total_filters(),
-            7 + LAN_ALLOW_V4.len() + LAN_ALLOW_V6.len() + 8 + 2 + 2
-        );
+        assert_eq!(webrtc_plan.total_filters(), base_total + 8 + 2 + 2);
         let app_lock_only = plan_rules_ex(&targets, &endpoints, &luids, false, &[], &claude_apps);
         assert_eq!(app_lock_only.allow_lan_v4.len(), LAN_ALLOW_V4.len());
         assert_eq!(app_lock_only.allow_lan_v6.len(), LAN_ALLOW_V6.len());
-        assert_eq!(
-            app_lock_only.total_filters(),
-            7 + LAN_ALLOW_V4.len() + LAN_ALLOW_V6.len() + 2
-        );
+        assert_eq!(app_lock_only.total_filters(), base_total + 2);
     }
 }

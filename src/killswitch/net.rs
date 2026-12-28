@@ -441,6 +441,51 @@ pub(crate) fn physical_interfaces() -> Vec<(String, u32, Ipv4Addr)> {
     out
 }
 
+/// Проверяет, принадлежит ли IPv4-адрес служебной подсети `takt-tun` (`172.19.0.0/30`).
+pub(crate) fn is_takt_tun_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 172 && o[1] == 19 && o[2] == 0 && (o[3] & !3) == 0
+}
+
+/// Выбирает первый пригодный физический IPv4 DNS-сервер (пропуская loopback, link-local, `0.0.0.0` и `takt-tun`).
+pub(crate) fn pick_physical_dns_ipv4(candidates: &[IpAddr]) -> Option<Ipv4Addr> {
+    candidates.iter().copied().find_map(|addr| match addr {
+        IpAddr::V4(v4)
+            if !v4.is_unspecified()
+                && !v4.is_loopback()
+                && !v4.is_link_local()
+                && !is_takt_tun_ipv4(v4) =>
+        {
+            Some(v4)
+        }
+        _ => None,
+    })
+}
+
+/// Возвращает IPv4 DNS-сервер основного физического адаптера (для обхода DNS-петли в TUN на Windows).
+pub(crate) fn primary_physical_dns_ipv4() -> Option<Ipv4Addr> {
+    let mut candidates: Vec<_> = crate::network::adapters()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|a| !a.is_vpn && !is_windows_pseudo_or_vm(&a.name.to_ascii_lowercase()))
+        .collect();
+    candidates.sort_by_key(|a| {
+        (
+            a.gateways.is_empty(),
+            a.route_metric.unwrap_or(u32::MAX),
+            a.index,
+        )
+    });
+    candidates
+        .iter()
+        .find_map(|a| pick_physical_dns_ipv4(&a.dns_servers))
+}
+
+/// `true`, только если произвольный публичный IPv4 (не входящий в Split TUN) уходит в VPN-туннель.
+pub(crate) fn has_full_tunnel_default_route() -> bool {
+    check_route(Ipv4Addr::new(9, 9, 9, 9)).is_vpn
+}
+
 pub(crate) fn is_private_ipv4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
     o[0] == 10
@@ -1333,5 +1378,26 @@ mod tests {
         assert!(!is_global_unicast_ipv6("fd12:3456::1".parse().unwrap()));
         assert!(!is_global_unicast_ipv6("ff02::1".parse().unwrap()));
         assert!(!is_global_unicast_ipv6("::ffff:192.0.2.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn picks_first_valid_physical_dns_ipv4() {
+        let candidates = vec![
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::new(169, 254, 1, 1)),
+            IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)),
+            IpAddr::V6("2001:4860:4860::8888".parse().unwrap()),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+        ];
+        assert_eq!(
+            pick_physical_dns_ipv4(&candidates),
+            Some(Ipv4Addr::new(192, 168, 0, 1))
+        );
+        assert_eq!(pick_physical_dns_ipv4(&candidates[..6]), None);
+        assert!(is_takt_tun_ipv4(Ipv4Addr::new(172, 19, 0, 2)));
+        assert!(!is_takt_tun_ipv4(Ipv4Addr::new(172, 19, 0, 4)));
     }
 }

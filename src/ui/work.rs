@@ -380,6 +380,7 @@ impl Tools {
         self.ks.state.custom_domains = ks_cfg.custom_domains.clone();
         self.ks.state.block_webrtc_udp = ks_cfg.block_webrtc_udp;
         self.ks.state.strict_browser_udp_block = ks_cfg.strict_browser_udp_block;
+        self.ks.state.block_cloudflare_cidrs = ks_cfg.block_cloudflare_cidrs;
         self.ks.config = ks_cfg;
 
         if let Ok(dir) = profiles::data_dir() {
@@ -1086,6 +1087,7 @@ impl App {
             | Action::KsSaveCustomDomains
             | Action::KsToggleWebRtcUdp
             | Action::KsToggleStrictUdp
+            | Action::KsToggleCloudflareCidrs
             | Action::KsAutoFreeze
             | Action::KsSoundAlerts
             | Action::KsShowExternalIp
@@ -1190,6 +1192,7 @@ impl App {
         self.tools.ks.config.custom_domains = state.custom_domains.clone();
         self.tools.ks.config.block_webrtc_udp = state.block_webrtc_udp;
         self.tools.ks.config.strict_browser_udp_block = state.strict_browser_udp_block;
+        self.tools.ks.config.block_cloudflare_cidrs = state.block_cloudflare_cidrs;
         self.tools.ks.state = state;
         self.update_conflicts();
         self.killswitch_timer();
@@ -1265,6 +1268,7 @@ impl App {
                         custom_domains: None,
                         block_webrtc_udp: None,
                         strict_browser_udp_block: None,
+                        block_cloudflare_cidrs: None,
                     },
                     Duration::from_secs(20),
                 )?;
@@ -1428,6 +1432,7 @@ impl App {
                                 custom_domains: None,
                                 block_webrtc_udp: None,
                                 strict_browser_udp_block: None,
+                                block_cloudflare_cidrs: None,
                             },
                             Duration::from_secs(20),
                         )?;
@@ -1503,6 +1508,7 @@ impl App {
                                 custom_domains: None,
                                 block_webrtc_udp: Some(next),
                                 strict_browser_udp_block: None,
+                                block_cloudflare_cidrs: None,
                             },
                             Duration::from_secs(20),
                         )?;
@@ -1531,6 +1537,36 @@ impl App {
                                 custom_domains: None,
                                 block_webrtc_udp: None,
                                 strict_browser_udp_block: Some(next),
+                                block_cloudflare_cidrs: None,
+                            },
+                            Duration::from_secs(20),
+                        )?;
+                        Ok(KsCmdWork {
+                            message: resp.message,
+                            error: !resp.success,
+                            state: resp.state,
+                            sync_vpn_field: false,
+                        })
+                    })?);
+                }
+            }
+            Action::KsToggleCloudflareCidrs => {
+                let next = !self.tools.ks.config.block_cloudflare_cidrs;
+                self.tools.ks.config.block_cloudflare_cidrs = next;
+                self.tools.ks.state.block_cloudflare_cidrs = next;
+                self.tools.ks.config.save()?;
+                if killswitch::is_daemon_alive(&data_dir) && self.tools.ks.cmd_job.is_none() {
+                    self.tools.ks.cmd_job = Some(spawn(self.hwnd, 8, move || {
+                        let resp = killswitch::send_command(
+                            &data_dir,
+                            killswitch::Command::Configure {
+                                services: None,
+                                auto_freeze: None,
+                                custom_vpn_endpoint: None,
+                                custom_domains: None,
+                                block_webrtc_udp: None,
+                                strict_browser_udp_block: None,
+                                block_cloudflare_cidrs: Some(next),
                             },
                             Duration::from_secs(20),
                         )?;
@@ -1559,6 +1595,7 @@ impl App {
                                 custom_domains: None,
                                 block_webrtc_udp: None,
                                 strict_browser_udp_block: None,
+                                block_cloudflare_cidrs: None,
                             },
                             Duration::from_secs(10),
                         )?;
@@ -3244,6 +3281,7 @@ impl App {
                         custom_domains: Some(norm),
                         block_webrtc_udp: None,
                         strict_browser_udp_block: None,
+                        block_cloudflare_cidrs: None,
                     },
                     Duration::from_secs(20),
                 )?;
@@ -3470,6 +3508,7 @@ impl App {
             custom_domains: &self.tools.ks.config.custom_domains,
             server_ips: &server_ips,
             routed_ipv4_addrs: &routed_ipv4_addrs,
+            physical_dns_ipv4: killswitch::net::primary_physical_dns_ipv4(),
             block_stun_udp: self.tools.vpn.store.block_stun_udp,
         });
         let runtime_path = vpn::VpnStore::runtime_config_path_in(&data_dir);

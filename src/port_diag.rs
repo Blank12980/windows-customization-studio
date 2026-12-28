@@ -770,10 +770,9 @@ fn read_process_proxy_vars(pid: u32) -> Vec<(String, String)> {
             if read < 2 {
                 break;
             }
-            let pairs = read / 2;
             let start = units.len();
-            for pair in chunk[..pairs * 2].chunks_exact(2) {
-                units.push(u16::from_le_bytes([pair[0], pair[1]]));
+            for &pair in chunk[..read].as_chunks::<2>().0 {
+                units.push(u16::from_le_bytes(pair));
             }
             let check_from = start.saturating_sub(1);
             if units[check_from..].windows(2).any(|w| w == [0, 0]) {
