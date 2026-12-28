@@ -27,6 +27,18 @@ jobs:
           fetch-depth: ${{ !inputs.release-build && 1 || 0 }}
           persist-credentials: false
 
+      - name: Check tracked paths for local workspace files
+        shell: pwsh
+        run: |
+          $paths = git -c core.quotePath=false ls-files
+          if ($LASTEXITCODE -ne 0) { throw 'Could not list tracked files.' }
+          $local = '(^|/)((AGENTS|CLAUDE|GEMINI|QWEN)(\.local)?\.md|\.mcp\.json|\.(codex|qwen|claude|agents?|gemini|cursor(rules)?|windsurf(rules)?|roo(rules)?|cline(rules)?|continue|junie|openhands|aiderignore|aider\.(conf\.yml|input\.history|chat\.history\.md)))(/|$)'
+          $blocked = $paths | Where-Object {
+            $_ -match '^dev(/|$)' -or $_ -match $local -or
+            $_ -match '(^|/)\.github/(copilot-instructions\.md$|(instructions|prompts|agents)/)'
+          }
+          if ($blocked) { throw 'Remove local workspace or agent files from the index.' }
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -66,7 +78,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: takt-release-binary
-          path: target/release/takt.exe
+          path: |
+            target/release/takt.exe
+            target/release/takt_tap.dll
           if-no-files-found: error
           overwrite: true
           retention-days: 1

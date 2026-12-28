@@ -44,25 +44,34 @@ jobs:
           TAKT_SIGNING_PFX_BASE64: ${{ secrets.TAKT_SIGNING_PFX_BASE64 }}
           TAKT_SIGNING_PFX_PASSWORD: ${{ secrets.TAKT_SIGNING_PFX_PASSWORD }}
         run: |
-          if (-not $env:TAKT_SIGNING_PFX_BASE64 -or -not $env:TAKT_SIGNING_PFX_PASSWORD) {
-            throw 'Set TAKT_SIGNING_PFX_BASE64 and TAKT_SIGNING_PFX_PASSWORD in the release environment.'
+          $hasPfx = -not [string]::IsNullOrWhiteSpace($env:TAKT_SIGNING_PFX_BASE64)
+          $hasPwd = -not [string]::IsNullOrWhiteSpace($env:TAKT_SIGNING_PFX_PASSWORD)
+          if ($hasPfx -xor $hasPwd) {
+            throw 'Both TAKT_SIGNING_PFX_BASE64 and TAKT_SIGNING_PFX_PASSWORD must be set together.'
           }
-          $pfx = Join-Path $env:RUNNER_TEMP "takt-$([guid]::NewGuid()).pfx"
-          $signers = @()
-          try {
-            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:TAKT_SIGNING_PFX_BASE64))
-            $password = ConvertTo-SecureString $env:TAKT_SIGNING_PFX_PASSWORD -AsPlainText -Force
-            $signers = @(Import-PfxCertificate -FilePath $pfx -Password $password -CertStoreLocation Cert:\CurrentUser\My |
-              Where-Object HasPrivateKey)
-            if ($signers.Count -ne 1) { throw 'The PFX must contain exactly one signing key.' }
-            .\scripts\New-ReleaseAssets.ps1 -BinaryPath "$env:RUNNER_TEMP/takt-release-binary/takt.exe" `
-              -VersionTag $env:GITHUB_REF_NAME -CertificateThumbprint $signers[0].Thumbprint `
-              -OutputDirectory "$env:RUNNER_TEMP/takt-release-assets" -TrustSelfSigned
-          } finally {
-            if (Test-Path -LiteralPath $pfx) { Remove-Item -LiteralPath $pfx -Force }
-            foreach ($cert in $signers) {
-              Remove-Item -LiteralPath "Cert:\CurrentUser\My\$($cert.Thumbprint)" -DeleteKey
+          if ($hasPfx -and $hasPwd) {
+            $pfx = Join-Path $env:RUNNER_TEMP "takt-$([guid]::NewGuid()).pfx"
+            $signers = @()
+            try {
+              [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:TAKT_SIGNING_PFX_BASE64))
+              $password = ConvertTo-SecureString $env:TAKT_SIGNING_PFX_PASSWORD -AsPlainText -Force
+              $signers = @(Import-PfxCertificate -FilePath $pfx -Password $password -CertStoreLocation Cert:\CurrentUser\My |
+                Where-Object HasPrivateKey)
+              if ($signers.Count -ne 1) { throw 'The PFX must contain exactly one signing key.' }
+              .\scripts\New-ReleaseAssets.ps1 -BinaryPath "$env:RUNNER_TEMP/takt-release-binary/takt.exe" `
+                -VersionTag $env:GITHUB_REF_NAME -CertificateThumbprint $signers[0].Thumbprint `
+                -OutputDirectory "$env:RUNNER_TEMP/takt-release-assets" -TrustSelfSigned
+            } finally {
+              if (Test-Path -LiteralPath $pfx) { Remove-Item -LiteralPath $pfx -Force }
+              foreach ($cert in $signers) {
+                Remove-Item -LiteralPath "Cert:\CurrentUser\My\$($cert.Thumbprint)" -DeleteKey
+              }
             }
+          } else {
+            Write-Host 'Signing secrets are not configured; packaging unsigned release assets.'
+            .\scripts\New-ReleaseAssets.ps1 -BinaryPath "$env:RUNNER_TEMP/takt-release-binary/takt.exe" `
+              -VersionTag $env:GITHUB_REF_NAME `
+              -OutputDirectory "$env:RUNNER_TEMP/takt-release-assets"
           }
 
       - name: Publish verified release assets
@@ -71,9 +80,28 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = $env:GITHUB_REF_NAME
+          $version = $tag.TrimStart('v')
           $assets = Join-Path $env:RUNNER_TEMP 'takt-release-assets'
           $base = Join-Path $assets "takt-$tag-x86_64-windows"
-          gh release create $tag "$base.exe" "$base-portable.zip" `
-            "$assets/takt-signing.cer" "$assets/SHA256SUMS.txt" `
-            --repo $env:GITHUB_REPOSITORY --verify-tag --title "Takt $tag" --generate-notes
+          $files = [System.Collections.Generic.List[string]]@("$base.exe", "$base-portable.zip")
+          $certPath = Join-Path $assets 'takt-signing.cer'
+          if (Test-Path -LiteralPath $certPath) {
+            $files.Add($certPath)
+          }
+          $sumsPath = Join-Path $assets 'SHA256SUMS.txt'
+          $files.Add($sumsPath)
+          $changelog = Get-Content -LiteralPath 'CHANGELOG.md' -Raw -Encoding UTF8
+          $escaped = [regex]::Escape($version)
+          $match = [regex]::Match($changelog, "(?ms)^## \[$escaped\][^\r\n]*\r?\n(.*?)(?=^## \[|\z)")
+          if ($match.Success) {
+            $notesPath = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+            $sums = (Get-Content -LiteralPath $sumsPath -Raw -Encoding UTF8).TrimEnd()
+            $body = $match.Groups[1].Value.Trim()
+            $fence = '```'
+            $notes = "# Такт $tag — Stable Version`n`n$body`n`n## Контрольные суммы (SHA-256)`n`n${fence}text`n$sums`n$fence`n"
+            [IO.File]::WriteAllText($notesPath, $notes, [Text.UTF8Encoding]::new($false))
+            gh release create $tag @files --repo $env:GITHUB_REPOSITORY --verify-tag --latest --title "Такт $tag (Stable)" --notes-file $notesPath
+          } else {
+            gh release create $tag @files --repo $env:GITHUB_REPOSITORY --verify-tag --latest --title "Такт $tag (Stable)" --generate-notes
+          }
           if ($LASTEXITCODE -ne 0) { throw 'GitHub release publication failed.' }

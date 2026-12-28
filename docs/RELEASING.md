@@ -2,7 +2,7 @@
 
 GitHub Actions запускает [Release](../.github/workflows/release.yml) при отправке тега `vMAJOR.MINOR.PATCH`. Тег должен указывать на коммит в `main` и совпадать с версией пакета `takt` в `Cargo.toml`. CI проверяет форматирование, Clippy и тесты, затем передаёт собранный `takt.exe` на подпись.
 
-В релиз входят подписанный EXE, portable ZIP с тем же подписанным `takt.exe`, открытый сертификат `takt-signing.cer` и файл контрольных сумм `SHA256SUMS.txt`. SignTool подписывает EXE с SHA-256, получает метку времени RFC 3161 и проверяет Authenticode перед упаковкой. Ошибка проверки или отсутствие сертификата останавливает публикацию. [Документация SignTool](https://learn.microsoft.com/en-us/windows/win32/seccrypto/signtool)
+В релиз входят `takt-vX.Y.Z-x86_64-windows.exe`, portable ZIP (`takt.exe`, `takt_tap.dll`, `README.md`, `CHANGELOG.md`, `LICENSE`) и файл контрольных сумм `SHA256SUMS.txt`. Если в окружении GitHub `release` заданы секреты `TAKT_SIGNING_PFX_BASE64` и `TAKT_SIGNING_PFX_PASSWORD`, SignTool дополнительно подписывает EXE и `takt_tap.dll` с SHA-256 и меткой времени RFC 3161, проверяет Authenticode перед упаковкой и добавляет открытый сертификат `takt-signing.cer`; если оба секрета не заданы, публикуются неподписанные проверенные артефакты с `SHA256SUMS.txt` (если задан только один из секретов, сборка завершится ошибкой). [Документация SignTool](https://learn.microsoft.com/en-us/windows/win32/seccrypto/signtool)
 
 ## Настройка подписи
 
@@ -34,19 +34,19 @@ gh secret set TAKT_SIGNING_PFX_PASSWORD --env release
 cargo build --release --locked
 if ($LASTEXITCODE -ne 0) { throw 'Сборка завершилась ошибкой.' }
 .\scripts\New-ReleaseAssets.ps1 -BinaryPath .\target\release\takt.exe `
-    -VersionTag v0.9.1 -CertificateThumbprint $cert.Thumbprint `
+    -VersionTag v1.0.0 -CertificateThumbprint $cert.Thumbprint `
     -OutputDirectory (Join-Path $env:TEMP "takt-signing-check-$([guid]::NewGuid())") -TrustSelfSigned
 ```
 
 ## Публикация новой версии
 
 1. Обновите версию `takt` в `Cargo.toml` и `Cargo.lock`, внесите запись в `CHANGELOG.md` и проведите изменения через `main` отдельными коммитами по [правилам участия](../CONTRIBUTING.md#история-коммитов).
-2. Получите актуальный `main` и проверьте коммит, который пометите тегом. В примере используется `v0.9.2`.
+2. Получите актуальный `main` и проверьте коммит, который пометите тегом. В примере используется `v1.0.1`.
 
    ```powershell
    git fetch origin main
-   git log --oneline v0.9.1..origin/main
-   git log --full-history --name-status v0.9.1..origin/main -- dev/
+   git log --oneline v1.0.0..origin/main
+   git log --full-history --name-status v1.0.0..origin/main -- dev/
    git ls-tree --name-only origin/main -- dev
    ```
 
@@ -55,8 +55,8 @@ if ($LASTEXITCODE -ne 0) { throw 'Сборка завершилась ошибк
 3. Поставьте аннотированный тег и отправьте только его. Публикацию с готовыми файлами выполнит GitHub Actions.
 
    ```powershell
-   git tag -a v0.9.2 origin/main -m 'Release v0.9.2'
-   git push origin refs/tags/v0.9.2
+   git tag -a v1.0.1 origin/main -m 'Release v1.0.1 (Stable)'
+   git push origin refs/tags/v1.0.1
    ```
 
 ## Проверка скачанного релиза
