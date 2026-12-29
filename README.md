@@ -7,7 +7,7 @@
 Один исполняемый файл (`takt.exe`) без Electron и WebView2 и опциональная библиотека `takt_tap.dll` для оформления элементов оболочки.
 
 [![Release](https://img.shields.io/github/v/release/Blank12980/windows-customization-studio?style=flat-square&color=83E0C1&label=Release)](https://github.com/Blank12980/windows-customization-studio/releases/latest)
-[![Status](https://img.shields.io/badge/Status-Stable%20v1.1.1-2EA043?style=flat-square)](https://github.com/Blank12980/windows-customization-studio/releases/tag/v1.1.1)
+[![Status](https://img.shields.io/badge/Status-Stable%20v1.1.2-2EA043?style=flat-square)](https://github.com/Blank12980/windows-customization-studio/releases/tag/v1.1.2)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D4?style=flat-square&logo=windows11&logoColor=white)](https://github.com/Blank12980/windows-customization-studio/releases/latest)
 [![Stack](https://img.shields.io/badge/Built%20with-Rust%202024%20%C2%B7%20Win32%20%C2%B7%20Direct2D-DEA584?style=flat-square&logo=rust&logoColor=white)](Cargo.toml)
 [![CI](https://img.shields.io/github/actions/workflow/status/Blank12980/windows-customization-studio/ci.yml?branch=main&style=flat-square&label=CI)](.github/workflows/ci.yml)
@@ -189,8 +189,8 @@
 
 Скачайте готовый релиз на странице [**Releases**](https://github.com/Blank12980/windows-customization-studio/releases/latest):
 
-- `takt-v1.1.1-x86_64-windows.exe` — автономный исполняемый файл;
-- `takt-v1.1.1-x86_64-windows-portable.zip` — архив с `takt.exe`, `takt_tap.dll`, `README.md`, `CHANGELOG.md` и `LICENSE` для портативного использования.
+- `takt-v1.1.2-x86_64-windows.exe` — автономный исполняемый файл;
+- `takt-v1.1.2-x86_64-windows-portable.zip` — архив с `takt.exe`, `takt_tap.dll`, `README.md`, `CHANGELOG.md` и `LICENSE` для портативного использования.
 
 Релизы с `takt-signing.cer` и `SHA256SUMS.txt` содержат подписанный EXE. Порядок проверки скачанного файла описан в [инструкции по релизам](docs/RELEASING.md#проверка-скачанного-релиза).
 

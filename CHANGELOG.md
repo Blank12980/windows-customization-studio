@@ -2,6 +2,20 @@
 
 Все заметные изменения в **Такт** фиксируются в этом файле. Подробные отчёты о проверках и архитектуре см. в [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md).
 
+## [1.1.2] — 2026-12-29
+
+Патч-выпуск **Такт 1.1.2**: загрузка hCaptcha в Claude Desktop (`Split TUN`), стабильность SOCKS5/HTTP-прокси в `Full TUN` и исправление запуска MCP-расширений Claude Desktop.
+
+### Исправлено
+- **Загрузка hCaptcha в Claude Desktop (`Split TUN`) и стабильность SOCKS5/HTTP-прокси в `Full TUN`**:
+  - для outbound-профилей `sing-box` задан `connect_timeout: "15s"` (вместо стандартных `5s`), чтобы высокозадерживающие SOCKS5/HTTP-прокси не обрывали параллельные запросы картинок hCaptcha и TLS-рукопожатия по таймауту;
+  - в `Split TUN` при включённом `Claude` снова маршрутизируются выделенные IP/домены `*.hcaptcha.com` (`hcaptcha.com`, `imgs*.hcaptcha.com`, `api.hcaptcha.com` и др.) без добавления их в глобальную блокировку WFP для браузеров;
+  - в `route_exclude_address` добавлены `127.0.0.0/8` и IP-адреса всех сохранённых прокси-профилей (также передаются в белый список WFP), чтобы в `Full TUN` браузеры с теми же прокси не попадали в двойное туннелирование; в разделе «VPN и туннель» добавлено предупреждение о перегрузке SOCKS5/HTTP-сервера в режиме `Full TUN`.
+- **MCP-расширения Claude Desktop в `Split TUN` (`ERR_NETWORK_ACCESS_DENIED`)**:
+  - `restart_claude_desktop_via_proxy` теперь собирает живой список всех процессов Claude Desktop (не полагаясь на устаревший кэш PID), а `find_claude_msix_alias_for` выбирает правильный alias для пакета `AnthropicPBC.Claude` / `Claude`;
+  - при запуске Claude Desktop через прокси (`spawn_claude_with_proxy`), привязке прокси Claude Code (`set_claude_code_proxy` для `~/.claude/settings.json`) и перезапуске сервисов (`restart_unproxied_service`) убрана переменная `ALL_PROXY` (ломающая Python/`httpx`/`uv`/MCP) и добавлена строчная `no_proxy` (с явным удалением унаследованных `ALL_PROXY`/`all_proxy`); в `LAN_ALLOW_V6` WFP добавлены IPv4-mapped IPv6 адреса loopback/LAN (`::ffff:127.0.0.0/104` и др.);
+  - аудит и страница «Среда Claude» теперь проверяют командную строку основного процесса `Claude.exe` через PEB и предупреждают, если Claude Desktop запущен без `--proxy-server` при активном `Split TUN` + WFP App-Lock.
+
 ## [1.1.1] — 2026-12-28
 
 Патч-выпуск **Такт 1.1.1**: исправление работы браузера и браузерных VPN при включённом `Split TUN` / Kill Switch и совместимость Clippy с Rust 1.101.
