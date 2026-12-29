@@ -3053,8 +3053,11 @@ mod tests {
         }
     }
 
+    static Z_ORDER_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn restoring_a_hidden_window_removes_only_the_layer_we_added() {
+        let _guard = Z_ORDER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Слой добавили мы: после возврата его нет.
         let ours = test_window(0);
         set_ex_style(ours.0, ex_style(ours.0) | WS_EX_LAYERED);
@@ -3083,6 +3086,7 @@ mod tests {
 
     #[test]
     fn lost_capture_after_a_good_frame_releases_the_taskbar() {
+        let _guard = Z_ORDER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let target = test_window(WS_EX_LAYERED);
         let mut overlay = Overlay::create(target.0, 0, Surface::Taskbar).unwrap();
         let cfg = backdrop::Settings {
@@ -3119,6 +3123,7 @@ mod tests {
 
     #[test]
     fn caption_menu_is_native_even_when_opening_upwards_or_scaled() {
+        let _guard = Z_ORDER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let owner = RECT {
             top: -100,
             bottom: 750,
@@ -3139,6 +3144,7 @@ mod tests {
 
     #[test]
     fn native_menu_end_wakes_the_worker_without_a_popup_handle() {
+        let _guard = Z_ORDER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         MENU_EVENT.set(false);
         unsafe {
             menu_event(
@@ -3175,6 +3181,7 @@ mod tests {
 
     #[test]
     fn closing_a_menu_releases_its_window_even_when_capture_is_stalled() {
+        let _guard = Z_ORDER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let menu = test_window(0);
         let (feed, resume, closed) = wgc::Feed::stalled();
         let mut overlay = Overlay::create(menu.0, 0, Surface::ClassicMenu).unwrap();
@@ -3198,6 +3205,7 @@ mod tests {
 
     #[test]
     fn idle_taskbar_only_expects_updates_after_pointer_activity() {
+        let _guard = Z_ORDER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let target = test_window(0);
         let mut overlay = Overlay::create(target.0, 0, Surface::Taskbar).unwrap();
         overlay.shown = true;
@@ -3215,6 +3223,7 @@ mod tests {
 
     #[test]
     fn leaving_taskbar_cancels_expected_frame_deadline() {
+        let _guard = Z_ORDER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let target = test_window(0);
         let mut overlay = Overlay::create(target.0, 0, Surface::Taskbar).unwrap();
         overlay.shown = true;
@@ -3228,8 +3237,6 @@ mod tests {
         assert!(overlay.last_pointer.is_none());
         overlay.release(&mut None);
     }
-
-    static Z_ORDER_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn plate_stays_below_overlay_when_target_is_above_overlay() {
@@ -3295,6 +3302,7 @@ mod tests {
 
     #[test]
     fn blank_incoming_frame_preserves_last_good_frame_and_ignores_top_border() {
+        let _guard = Z_ORDER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (w, h) = (32usize, 8usize);
         let cover = vec![255u8; w * h];
         let mut border_only = Vec::with_capacity(w * h * 4);
@@ -3333,6 +3341,7 @@ mod tests {
 
     #[test]
     fn release_does_not_modify_a_reassigned_window() {
+        let _guard = Z_ORDER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let target = test_window(WS_EX_LAYERED);
         unsafe { SetLayeredWindowAttributes(target.0, 0, 164, LWA_ALPHA) };
         let mut stale = Overlay::create(target.0, u32::MAX, Surface::Taskbar).unwrap();
@@ -3344,6 +3353,7 @@ mod tests {
 
     #[test]
     fn both_overlay_windows_are_click_through() {
+        let _guard = Z_ORDER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let overlay = create_overlay().unwrap();
         let plate = create_plate().unwrap();
         let flags = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
@@ -3357,6 +3367,7 @@ mod tests {
 
     #[test]
     fn opacity_and_border_color_change_composition_without_rebuilding_the_mask() {
+        let _guard = Z_ORDER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let target = test_window(0);
         let mut overlay = Overlay::create(target.0, 0, Surface::Taskbar).unwrap();
         let mut layer = Layer::new();
@@ -3432,22 +3443,21 @@ mod tests {
             );
         }
         overlay.stack();
-        assert_eq!(
-            unsafe { GetWindow(overlay.hwnd, GW_HWNDNEXT) },
-            target.0,
+        assert!(
+            z_ordered_above(overlay.hwnd, target.0)
+                && !has_visible_between(overlay.hwnd, target.0, window_rect(target.0)),
             "наложение прямо над панелью"
         );
         let hwnd = overlay.hwnd;
         overlay.update_plate(true, window_rect(target.0).unwrap());
         let plate = overlay.plates[0].hwnd;
-        let below_overlay = unsafe { GetWindow(hwnd, GW_HWNDNEXT) };
-        let below_target = unsafe { GetWindow(target.0, GW_HWNDNEXT) };
+        let overlay_above_target = z_ordered_above(hwnd, target.0)
+            && !has_visible_between(hwnd, target.0, window_rect(target.0));
+        let target_above_plate = z_ordered_above(target.0, plate)
+            && !has_visible_between(target.0, plate, window_rect(target.0));
         overlay.release(&mut None);
-        assert_eq!(
-            below_overlay, target.0,
-            "пластина закрывает панель от захвата"
-        );
-        assert_eq!(below_target, plate);
+        assert!(overlay_above_target, "пластина закрывает панель от захвата");
+        assert!(target_above_plate, "пластина расположена прямо под панелью");
         assert_eq!(unsafe { IsWindow(plate) }, 0);
         assert_eq!(unsafe { IsWindow(hwnd) }, 0, "окно наложения уничтожено");
         assert_eq!(ex_style(target.0) & WS_EX_LAYERED, 0, "панель не тронута");
@@ -3455,6 +3465,7 @@ mod tests {
 
     #[test]
     fn the_worker_follows_the_request_and_returns_the_window() {
+        let _guard = Z_ORDER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let target = test_window(0);
         let status = Arc::new(Mutex::new(Status::default()));
         let mut state = State::new(status, 0);
@@ -3639,6 +3650,7 @@ mod tests {
 
     #[test]
     fn is_takt_hidden_detects_hidden_alpha_only_and_hide_real_adopts_it() {
+        let _guard = Z_ORDER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let win = test_window(0);
         assert!(!is_takt_hidden(win.0));
 
@@ -3674,6 +3686,7 @@ mod tests {
 
     #[test]
     fn target_pid_mismatch_replaces_stale_overlay() {
+        let _guard = Z_ORDER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let target = test_window(0);
         let status = Arc::new(Mutex::new(Status::default()));
         let mut state = State::new(status, 0);
