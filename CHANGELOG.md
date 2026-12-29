@@ -2,11 +2,12 @@
 
 Все заметные изменения в **Такт** фиксируются в этом файле. Подробные отчёты о проверках и архитектуре см. в [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md).
 
-## [1.1.2] — 2026-12-29
+## [1.1.3] — 2026-12-29
 
-Патч-выпуск **Такт 1.1.2**: загрузка hCaptcha в Claude Desktop (`Split TUN`), стабильность SOCKS5/HTTP-прокси в `Full TUN` и исправление запуска MCP-расширений Claude Desktop.
+Патч-выпуск **Такт 1.1.3**: загрузка hCaptcha в Claude Desktop (`Split TUN`), стабильность SOCKS5/HTTP-прокси в `Full TUN`, исправление запуска MCP-расширений Claude Desktop и стабилизация тестов Z-порядка в CI.
 
 ### Исправлено
+- **CI (тесты Z-порядка)**: сериализованы параллельные тесты `glass::tests`, создающие окна `WS_EX_TOPMOST`, через `Z_ORDER_TEST_LOCK`, а проверка положения наложения и подложки приведена к инварианту `z_ordered_above` + `!has_visible_between` без ложных падений из-за невидимых системных/соседних окон.
 - **Загрузка hCaptcha в Claude Desktop (`Split TUN`) и стабильность SOCKS5/HTTP-прокси в `Full TUN`**:
   - для outbound-профилей `sing-box` задан `connect_timeout: "15s"` (вместо стандартных `5s`), чтобы высокозадерживающие SOCKS5/HTTP-прокси не обрывали параллельные запросы картинок hCaptcha и TLS-рукопожатия по таймауту;
   - в `Split TUN` при включённом `Claude` снова маршрутизируются выделенные IP/домены `*.hcaptcha.com` (`hcaptcha.com`, `imgs*.hcaptcha.com`, `api.hcaptcha.com` и др.) без добавления их в глобальную блокировку WFP для браузеров;
