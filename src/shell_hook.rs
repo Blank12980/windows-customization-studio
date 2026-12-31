@@ -281,6 +281,7 @@ enum WorkerCmd {
         taskbar_xaml_enabled: bool,
         explorers: Vec<(isize, u32, u32)>,
         taskbars: Vec<(isize, u32, u32)>,
+        needs_heal: bool,
     },
     ResetTargets,
     Deactivate,
@@ -297,6 +298,7 @@ struct WorkerState {
     winui3_attached_pids: HashSet<u32>,
     winui3_attempts: HashMap<u32, (u32, Instant)>,
     pending_hooks: Vec<PendingHook>,
+    last_heal_at: Option<Instant>,
     sync_msg: u32,
     error: Option<String>,
     shared: Arc<Mutex<WorkerShared>>,
@@ -314,6 +316,7 @@ impl WorkerState {
             winui3_attached_pids: HashSet::new(),
             winui3_attempts: HashMap::new(),
             pending_hooks: Vec::new(),
+            last_heal_at: None,
             sync_msg: unsafe { RegisterWindowMessageW(w!("TaktShellSync_v1")) },
             error: None,
             shared,
@@ -335,6 +338,7 @@ impl WorkerState {
         taskbar_xaml_enabled: bool,
         explorers: Vec<(isize, u32, u32)>,
         taskbars: Vec<(isize, u32, u32)>,
+        needs_heal: bool,
     ) {
         if self.staged_dll.is_none() {
             match stage_dll() {
@@ -349,6 +353,8 @@ impl WorkerState {
                 }
             }
         }
+        let prev_ex_count = self.attached_explorers.len();
+        let grew = explorers.len() > prev_ex_count;
         let live_explorers: HashSet<isize> = explorers.iter().map(|&(h, _, _)| h).collect();
         let live_ex_pids: HashSet<u32> = explorers.iter().map(|&(_, pid, _)| pid).collect();
         self.attached_explorers
@@ -363,14 +369,25 @@ impl WorkerState {
             .retain(|p| live_tb_pids.contains(p));
 
         if explorer_enabled {
+            let do_heal = needs_heal
+                && self
+                    .last_heal_at
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(3));
+            if do_heal {
+                self.last_heal_at = Some(Instant::now());
+            }
             for (handle, pid, tid) in explorers {
                 let hwnd = handle as HWND;
                 let is_new_win = self.attached_explorers.insert(handle);
-                let is_new_pid = self.attached_pids.insert(pid);
-                if is_new_pid {
+                self.attached_pids.insert(pid);
+                if is_new_win || do_heal {
                     self.inject_thread_hook(tid, hwnd);
-                } else if is_new_win && self.sync_msg != 0 {
-                    unsafe { PostMessageW(hwnd, self.sync_msg, 0, 0) };
+                }
+                if is_new_win && grew && self.winui3_attached_pids.contains(&pid) {
+                    self.winui3_attached_pids.remove(&pid);
+                    if let Some(attempt_entry) = self.winui3_attempts.get_mut(&pid) {
+                        attempt_entry.0 = 0;
+                    }
                 }
                 if !self.winui3_attached_pids.contains(&pid) {
                     let now = Instant::now();
@@ -392,6 +409,7 @@ impl WorkerState {
             self.attached_pids.clear();
             self.winui3_attached_pids.clear();
             self.winui3_attempts.clear();
+            self.last_heal_at = None;
         }
 
         if taskbar_xaml_enabled {
@@ -580,8 +598,9 @@ impl WorkerState {
             let data_w = crate::system::wide(&data_dir);
             let mut ok = false;
             let mut last_hr = 0i32;
-            let mut used_conn = String::new();
-            for idx in 0..=32 {
+            let mut used_conns = Vec::new();
+            let mut consecutive_not_found = 0u32;
+            for idx in 0..=16 {
                 let conn_name = if idx == 0 {
                     "WinUIVisualDiagConnection".to_string()
                 } else {
@@ -599,17 +618,22 @@ impl WorkerState {
                 last_hr = hr;
                 if hr >= 0 {
                     ok = true;
-                    used_conn = conn_name;
-                    break;
-                }
-                if hr != -2147023728 && hr != -2147024809 {
+                    consecutive_not_found = 0;
+                    used_conns.push(conn_name);
+                } else if hr == -2147023728 {
+                    consecutive_not_found += 1;
+                    if ok && consecutive_not_found >= 4 {
+                        break;
+                    }
+                } else if hr != -2147024809 {
                     break;
                 }
             }
             FreeLibrary(udk);
             if ok {
                 log_host_note(format!(
-                    "winui3 host pid={pid}: подключено через {used_conn}"
+                    "winui3 host pid={pid}: подключено через {}",
+                    used_conns.join(", ")
                 ));
             } else {
                 log_host_note(format!(
@@ -624,7 +648,7 @@ impl WorkerState {
         let now = Instant::now();
         let mut kept = Vec::new();
         for item in self.pending_hooks.drain(..) {
-            if force || now.duration_since(item.placed_at) >= Duration::from_millis(250) {
+            if force || now.duration_since(item.placed_at) >= Duration::from_millis(800) {
                 unsafe { UnhookWindowsHookEx(item.hook) };
             } else {
                 kept.push(item);
@@ -660,7 +684,14 @@ fn worker_loop(rx: Receiver<WorkerCmd>, shared: Arc<Mutex<WorkerShared>>, exited
                 taskbar_xaml_enabled,
                 explorers,
                 taskbars,
-            } => state.handle_sync(explorer_enabled, taskbar_xaml_enabled, explorers, taskbars),
+                needs_heal,
+            } => state.handle_sync(
+                explorer_enabled,
+                taskbar_xaml_enabled,
+                explorers,
+                taskbars,
+                needs_heal,
+            ),
             WorkerCmd::ResetTargets => state.reset_targets(),
             WorkerCmd::Deactivate => state.deactivate(),
             WorkerCmd::Shutdown => break,
@@ -803,6 +834,16 @@ impl Controller {
             Vec::new()
         };
 
+        let raw_status = self
+            .mem
+            .as_ref()
+            .map(SharedMem::read_status)
+            .unwrap_or_default();
+        let needs_heal = cfg.explorer_enabled != 0
+            && !ex_ids.is_empty()
+            && (raw_status.uxtheme_hooked == 0
+                || (raw_status.subclassed_explorers as usize) < ex_ids.len());
+
         let snapshot: SyncSnapshot = (
             cfg.explorer_enabled != 0,
             cfg.taskbar_xaml_enabled != 0,
@@ -827,6 +868,7 @@ impl Controller {
                 taskbar_xaml_enabled: cfg.taskbar_xaml_enabled != 0,
                 explorers: ex_ids,
                 taskbars: tb_ids,
+                needs_heal,
             });
         }
     }

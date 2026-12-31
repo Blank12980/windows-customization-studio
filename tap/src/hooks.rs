@@ -159,11 +159,25 @@ impl ThemeRegistry {
 }
 
 static THEME_MAP: RwLock<Option<ThemeRegistry>> = RwLock::new(None);
-static PATCHED_SLOTS: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());
-static PATCHED_MODULES: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+static PATCHED_SLOTS: Mutex<Option<HashMap<usize, (usize, usize)>>> = Mutex::new(None);
 static EXPLORER_ROOTS: RwLock<Option<HashSet<isize>>> = RwLock::new(None);
 static UXTHEME_ORDINALS: RwLock<Option<HashMap<u16, &'static str>>> = RwLock::new(None);
 static HOOK_OP_LOCK: Mutex<()> = Mutex::new(());
+
+pub fn clear_theme_cache() {
+    if let Ok(mut guard) = THEME_MAP.write() {
+        *guard = None;
+    }
+}
+
+fn record_patched_slot(
+    map: &mut HashMap<usize, (usize, usize)>,
+    module_base: usize,
+    slot_addr: usize,
+    orig_val: usize,
+) {
+    map.insert(slot_addr, (module_base, orig_val));
+}
 
 thread_local! {
     static IN_EXPLORER_PAINT: Cell<u32> = const { Cell::new(0) };
@@ -190,7 +204,8 @@ pub fn set_explorer_thread_root(root: HWND) {
 pub fn clear_explorer_thread_root(root: HWND) {
     EXPLORER_THREAD_ROOT.with(|c| {
         if c.get() == root as isize {
-            c.set(0);
+            let fallback = explorer_ui::find_thread_cabinet_except(root);
+            c.set(fallback as isize);
         }
     });
 }
@@ -341,14 +356,14 @@ fn explorer_root_of(wnd: HWND) -> Option<HWND> {
     if LAST_EXPLORER_ROOT.with(|c| c.get() == target_id) {
         return Some(target);
     }
-    if LAST_NON_EXPLORER_ROOT.with(|c| c.get() == target_id) {
-        return None;
-    }
     if let Ok(guard) = EXPLORER_ROOTS.read()
         && guard.as_ref().is_some_and(|set| set.contains(&target_id))
     {
         LAST_EXPLORER_ROOT.with(|c| c.set(target_id));
         return Some(target);
+    }
+    if LAST_NON_EXPLORER_ROOT.with(|c| c.get() == target_id) {
+        return None;
     }
     if is_cabinet_hwnd(target) {
         register_explorer_root(target);
@@ -363,18 +378,18 @@ fn is_explorer_hwnd_fast(wnd: HWND) -> bool {
 }
 
 fn is_explorer_dc(hdc: HDC) -> bool {
-    if IN_EXPLORER_PAINT.with(|c| c.get() > 0) {
-        return true;
-    }
     if hdc.is_null() {
         return false;
     }
-    let dc_val = hdc as usize;
-    if BP_EXPLORER_DCS.with(|list| list.borrow().iter().any(|&(_, d)| d == dc_val)) {
+    let wnd = unsafe { WindowFromDC(hdc) };
+    if !wnd.is_null() {
+        return is_explorer_hwnd_fast(wnd);
+    }
+    if IN_EXPLORER_PAINT.with(|c| c.get() > 0) {
         return true;
     }
-    let wnd = unsafe { WindowFromDC(hdc) };
-    is_explorer_hwnd_fast(wnd)
+    let dc_val = hdc as usize;
+    BP_EXPLORER_DCS.with(|list| list.borrow().iter().any(|&(_, d)| d == dc_val))
 }
 
 unsafe extern "system" fn hook_open_theme_data(hwnd: HWND, class_list: *const u16) -> Htheme {
@@ -614,12 +629,19 @@ fn try_custom_draw(kind: ThemeClass, hdc: HDC, part: i32, state: i32, rect: RECT
         if matches!(
             kind,
             ThemeClass::Header
+                | ThemeClass::TreeView
                 | ThemeClass::ItemsView
                 | ThemeClass::ListView
                 | ThemeClass::ScrollBar
         ) && unsafe { WindowFromDC(hdc) }.is_null()
         {
-            let root = EXPLORER_THREAD_ROOT.with(|c| c.get()) as HWND;
+            let mut root = EXPLORER_THREAD_ROOT.with(|c| c.get()) as HWND;
+            if root.is_null() || unsafe { IsWindow(root) } == 0 {
+                root = explorer_ui::find_thread_cabinet_except(std::ptr::null_mut());
+                if !root.is_null() {
+                    set_explorer_thread_root(root);
+                }
+            }
             if !root.is_null() && unsafe { IsWindow(root) } != 0 {
                 explorer_ui::schedule_lazy_rescan(root);
             }
@@ -957,10 +979,11 @@ unsafe fn patch_thunk_pairs(
     int_ptr: *const usize,
     iat_ptr: *mut usize,
     rva_mode: bool,
-) {
+) -> usize {
     if int_ptr.is_null() || iat_ptr.is_null() {
-        return;
+        return 0;
     }
+    let mut patched = 0usize;
     let mut index = 0usize;
     loop {
         let thunk = unsafe { *int_ptr.add(index) };
@@ -994,30 +1017,33 @@ unsafe fn patch_thunk_pairs(
                 let current = unsafe { std::ptr::read_volatile(slot) };
                 if current != hook_addr
                     && let Some(prev) = unsafe { patch_slot(slot, hook_addr) }
-                    && let Ok(mut list) = PATCHED_SLOTS.lock()
+                    && prev != hook_addr
+                    && let Ok(mut guard) = PATCHED_SLOTS.lock()
                 {
-                    list.push((base, slot as usize, prev));
+                    record_patched_slot(
+                        guard.get_or_insert_with(HashMap::new),
+                        base,
+                        slot as usize,
+                        prev,
+                    );
+                    patched += 1;
                 }
             }
         }
         index += 1;
     }
+    patched
 }
 
-fn patch_module(module: HMODULE) {
+fn patch_module(module: HMODULE) -> usize {
     if module.is_null() {
-        return;
+        return 0;
     }
     let base = module as usize;
-    if let Ok(mut seen) = PATCHED_MODULES.lock() {
-        let set = seen.get_or_insert_with(HashSet::new);
-        if !set.insert(base) {
-            return;
-        }
-    }
     let Some((dirs, num_rvas)) = (unsafe { pe_dirs(base) }) else {
-        return;
+        return 0;
     };
+    let mut patched = 0usize;
     // 1. Standard IAT (DataDirectory[1]).
     if num_rvas > 1 {
         let dir = unsafe { *dirs.add(1) };
@@ -1030,14 +1056,14 @@ fn patch_module(module: HMODULE) {
                 }
                 let dll_name = (base + entry.name as usize) as *const u8;
                 if unsafe { is_uxtheme_import_name(dll_name) } && entry.original_first_thunk != 0 {
-                    unsafe {
+                    patched += unsafe {
                         patch_thunk_pairs(
                             base,
                             (base + entry.original_first_thunk as usize) as *const usize,
                             (base + entry.first_thunk as usize) as *mut usize,
                             true,
-                        );
-                    }
+                        )
+                    };
                 }
                 desc = unsafe { desc.add(1) };
             }
@@ -1063,19 +1089,20 @@ fn patch_module(module: HMODULE) {
                 };
                 let dll_name = ptr_of(entry.rva_dll_name) as *const u8;
                 if unsafe { is_uxtheme_import_name(dll_name) } {
-                    unsafe {
+                    patched += unsafe {
                         patch_thunk_pairs(
                             base,
                             ptr_of(entry.rva_int) as *const usize,
                             ptr_of(entry.rva_iat) as *mut usize,
                             rva_mode,
-                        );
-                    }
+                        )
+                    };
                 }
                 desc = unsafe { desc.add(1) };
             }
         }
     }
+    patched
 }
 
 fn resolve_uxtheme_originals() -> bool {
@@ -1143,13 +1170,14 @@ fn is_target_explorer_module(mod_name_utf16: &[u16]) -> bool {
     )
 }
 
-pub fn install_hooks() -> bool {
+pub fn install_hooks() -> (bool, usize) {
     let Ok(_op_guard) = HOOK_OP_LOCK.lock() else {
-        return false;
+        return (false, 0);
     };
     if !resolve_uxtheme_originals() {
-        return false;
+        return (false, 0);
     }
+    let mut newly_patched = 0usize;
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, 0) };
     if !snap.is_null() && snap != INVALID_HANDLE_VALUE {
         let mut entry: MODULEENTRY32W = unsafe { std::mem::zeroed() };
@@ -1157,7 +1185,7 @@ pub fn install_hooks() -> bool {
         if unsafe { Module32FirstW(snap, &mut entry) } != 0 {
             loop {
                 if is_target_explorer_module(&entry.szModule) {
-                    patch_module(entry.hModule);
+                    newly_patched += patch_module(entry.hModule);
                 }
                 if unsafe { Module32NextW(snap, &mut entry) } == 0 {
                     break;
@@ -1175,14 +1203,16 @@ pub fn install_hooks() -> bool {
         ] {
             let module = unsafe { GetModuleHandleW(name) };
             if !module.is_null() {
-                patch_module(module);
+                newly_patched += patch_module(module);
             }
         }
     }
-    let hooked = PATCHED_SLOTS.lock().is_ok_and(|slots| !slots.is_empty());
+    let hooked = PATCHED_SLOTS
+        .lock()
+        .is_ok_and(|g| g.as_ref().is_some_and(|slots| !slots.is_empty()));
     HOOKS_INSTALLED.store(hooked, Ordering::Release);
     ipc::set_uxtheme_hooked(hooked);
-    hooked
+    (hooked, newly_patched)
 }
 
 fn is_module_still_loaded(base: usize) -> bool {
@@ -1202,19 +1232,16 @@ pub fn uninstall_hooks() {
         return;
     };
     HOOKS_INSTALLED.store(false, Ordering::Release);
-    if let Ok(mut slots) = PATCHED_SLOTS.lock() {
-        for (module_base, slot_addr, orig_val) in slots.drain(..).rev() {
+    if let Ok(mut guard) = PATCHED_SLOTS.lock()
+        && let Some(mut slots) = guard.take()
+    {
+        for (slot_addr, (module_base, orig_val)) in slots.drain() {
             if is_module_still_loaded(module_base) {
                 let _ = unsafe { patch_slot(slot_addr as *mut usize, orig_val) };
             }
         }
     }
-    if let Ok(mut mods) = PATCHED_MODULES.lock() {
-        *mods = None;
-    }
-    if let Ok(mut map) = THEME_MAP.write() {
-        *map = None;
-    }
+    clear_theme_cache();
     ipc::set_uxtheme_hooked(false);
 }
 
@@ -1308,6 +1335,28 @@ mod tests {
         reg.record_open(0x10002, ThemeClass::Header);
         reg.record_open(0x10002, ThemeClass::Other);
         assert_eq!(reg.lookup(0x10002), Some(ThemeClass::Other));
+    }
+
+    #[test]
+    fn patched_slots_deduplicate_reloaded_module_entries() {
+        let mut map = HashMap::new();
+        record_patched_slot(&mut map, 0x1000, 0x1200, 0xAAAA);
+        record_patched_slot(&mut map, 0x1000, 0x1200, 0xBBBB);
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.get(&0x1200), Some(&(0x1000, 0xBBBB)));
+        record_patched_slot(&mut map, 0x2000, 0x2200, 0xCCCC);
+        assert_eq!(map.len(), 2);
+    }
+
+    #[test]
+    fn clear_theme_cache_drops_stale_entries() {
+        let mut reg = ThemeRegistry::default();
+        reg.record_open(0x5555, ThemeClass::Header);
+        if let Ok(mut guard) = THEME_MAP.write() {
+            *guard = Some(reg);
+        }
+        clear_theme_cache();
+        assert!(THEME_MAP.read().unwrap().is_none());
     }
 
     #[test]

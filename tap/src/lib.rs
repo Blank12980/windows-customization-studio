@@ -75,6 +75,15 @@ const LOG_QUEUE_CAP: usize = 256;
 
 thread_local! {
     static LAST_SEEN_CABINET: Cell<(isize, u32)> = const { Cell::new((0, 0)) };
+    static LOGGED_ATTACHED_THREAD: Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn clear_last_seen_cabinet(hwnd: HWND) {
+    LAST_SEEN_CABINET.with(|c| {
+        if c.get().0 == hwnd as isize {
+            c.set((0, 0));
+        }
+    });
 }
 
 pub fn request_hooks_rescan() {
@@ -217,11 +226,14 @@ fn start(site: &IUnknown) -> Result<()> {
     let (detected_winui3, dispatcher) = xaml_styler::detect_winui3(&diagnostics);
     let is_winui3 = detected_winui3 || hint_winui3;
     if xaml_styler::has_active_tree(is_winui3, &dispatcher) {
-        log(format!(
-            "наблюдатель уже подключён для диспетчера на потоке {} (winui3={is_winui3})",
-            unsafe { GetCurrentThreadId() }
-        ));
+        if !LOGGED_ATTACHED_THREAD.with(|c| c.replace(true)) {
+            log(format!(
+                "наблюдатель уже подключён для диспетчера на потоке {} (winui3={is_winui3})",
+                unsafe { GetCurrentThreadId() }
+            ));
+        }
         ensure_runtime_started();
+        explorer_ui::attach_current_explorers();
         return Ok(());
     }
 
@@ -312,20 +324,31 @@ pub unsafe extern "system" fn TaktShellHookProc(
     lparam: LPARAM,
 ) -> isize {
     guard(0, || {
-        if !RUNTIME_STARTED.load(Ordering::Relaxed) {
+        if !RUNTIME_STARTED.load(Ordering::Acquire) {
             ensure_runtime_started();
         }
-        if code >= 0 && lparam != 0 && ipc::is_explorer_active_fast() {
+        if code >= 0 && lparam != 0 {
             let msg = unsafe { &*(lparam as *const MSG) };
-            let hwnd = msg.hwnd;
-            if !hwnd.is_null() {
-                let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
-                let candidate = if root.is_null() { hwnd } else { root };
-                let cand_key = (candidate as isize, explorer_ui::attach_epoch());
-                if LAST_SEEN_CABINET.with(|c| c.get() != cand_key) && is_cabinet_window(candidate) {
-                    LAST_SEEN_CABINET.with(|c| c.set(cand_key));
-                    if !explorer_ui::is_explorer_attached(candidate) {
-                        explorer_ui::attach_explorer_window(candidate);
+            let sync_msg = explorer_ui::msg_sync();
+            let is_sync = sync_msg != 0 && msg.message == sync_msg;
+            if !ipc::is_explorer_active_fast() && is_sync {
+                let _ = ipc::refresh_config();
+            }
+            if ipc::is_explorer_active_fast() {
+                let hwnd = msg.hwnd;
+                if !hwnd.is_null() {
+                    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+                    let candidate = if root.is_null() { hwnd } else { root };
+                    let cand_key = (candidate as isize, explorer_ui::attach_epoch());
+                    if (is_sync || LAST_SEEN_CABINET.with(|c| c.get() != cand_key))
+                        && is_cabinet_window(candidate)
+                    {
+                        if !explorer_ui::is_explorer_attached(candidate) {
+                            explorer_ui::attach_explorer_window(candidate);
+                        }
+                        if explorer_ui::is_explorer_attached(candidate) {
+                            LAST_SEEN_CABINET.with(|c| c.set(cand_key));
+                        }
                     }
                 }
             }
@@ -435,9 +458,10 @@ fn watchdog_loop() {
         let initial_cfg = ipc::refresh_config().unwrap_or_default();
         let mut previous = initial_cfg;
         let mut dark = ipc::is_dark();
+        let mut rescan_ticks = 0u32;
         xaml_styler::set_active_mode(initial_cfg.active != 0);
         if initial_cfg.active != 0 && initial_cfg.explorer_enabled != 0 {
-            hooks::install_hooks();
+            let _ = hooks::install_hooks();
             explorer_ui::refresh_themes();
             explorer_ui::refresh_all_explorers();
         }
@@ -447,18 +471,24 @@ fn watchdog_loop() {
         let event = ipc::open_config_event();
 
         loop {
-            let cfg = ipc::refresh_config().unwrap_or_default();
+            let cfg = ipc::refresh_config().unwrap_or(previous);
             if cfg.takt_pid != 0 && cfg.takt_pid != tracked_pid {
                 ipc::close_handle(takt_proc);
                 takt_proc = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, cfg.takt_pid) };
                 tracked_pid = cfg.takt_pid;
             }
 
+            rescan_ticks = rescan_ticks.wrapping_add(1);
+            let wanted_rescan = HOOKS_RESCAN_WANTED.swap(false, Ordering::AcqRel);
             if cfg.active != 0
                 && cfg.explorer_enabled != 0
-                && HOOKS_RESCAN_WANTED.swap(false, Ordering::AcqRel)
+                && (wanted_rescan || rescan_ticks.is_multiple_of(10))
             {
-                hooks::install_hooks();
+                let (_, newly_patched) = hooks::install_hooks();
+                if newly_patched > 0 {
+                    explorer_ui::refresh_themes();
+                    explorer_ui::refresh_all_explorers();
+                }
             }
 
             if cfg.generation != previous.generation {
@@ -473,7 +503,7 @@ fn watchdog_loop() {
                     if cfg.explorer_enabled != 0
                         && (previous.explorer_enabled == 0 || previous.active == 0)
                     {
-                        hooks::install_hooks();
+                        let _ = hooks::install_hooks();
                         explorer_ui::refresh_themes();
                     } else if cfg.explorer_enabled == 0 && previous.explorer_enabled != 0 {
                         if hooks::is_hooked() {

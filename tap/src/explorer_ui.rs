@@ -213,6 +213,7 @@ thread_local! {
 }
 
 const TIMER_RESCAN_CHILDREN: usize = 0x5441_4B10;
+const TIMER_RESCAN_FOLLOWUP: usize = 0x5441_4B11;
 
 pub fn is_tracked_child(hwnd: HWND) -> bool {
     let key = hwnd as isize;
@@ -384,6 +385,11 @@ unsafe extern "system" fn files_proc(
                 | WM_VSCROLL
                 | WM_MOUSEWHEEL
                 | WM_MOUSEHWHEEL
+                | WM_MOUSEMOVE
+                | WM_MOUSELEAVE
+                | WM_TIMER
+                | WM_SETFOCUS
+                | WM_KILLFOCUS
         ) && ipc::is_explorer_active_fast()
         {
             hooks::enter_explorer_paint();
@@ -508,6 +514,52 @@ fn schedule_navigation_rescan(cabinet: HWND) {
         if should_arm {
             unsafe { SetTimer(cabinet, TIMER_RESCAN_CHILDREN, 120, None) };
         }
+        unsafe { SetTimer(cabinet, TIMER_RESCAN_FOLLOWUP, 650, None) };
+    }
+}
+
+pub fn find_thread_cabinet_except(exclude: HWND) -> HWND {
+    struct Search {
+        exclude: HWND,
+        found: HWND,
+    }
+    unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let search = unsafe { &mut *(lparam as *mut Search) };
+        if hwnd != search.exclude && crate::is_cabinet_window(hwnd) {
+            search.found = hwnd;
+            return 0;
+        }
+        1
+    }
+    let mut search = Search {
+        exclude,
+        found: null_mut(),
+    };
+    unsafe {
+        EnumThreadWindows(
+            GetCurrentThreadId(),
+            Some(visit),
+            (&mut search as *mut Search) as LPARAM,
+        );
+    }
+    search.found
+}
+
+fn refresh_themes_for_root(root: HWND) {
+    for slot in [&FILE_VIEWS, &TREEVIEWS, &HEADERS] {
+        let targets = slot
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().cloned())
+            .unwrap_or_default();
+        for handle in targets {
+            let child = handle as HWND;
+            if unsafe { GetAncestor(child, GA_ROOT) } == root {
+                unsafe {
+                    PostMessageW(child, WM_THEMECHANGED, 0, 0);
+                }
+            }
+        }
     }
 }
 
@@ -597,6 +649,10 @@ pub fn attach_explorer_window(cabinet: HWND) {
             return;
         }
         crate::request_hooks_rescan();
+        unsafe {
+            SetTimer(cabinet, TIMER_RESCAN_CHILDREN, 150, None);
+            SetTimer(cabinet, TIMER_RESCAN_FOLLOWUP, 650, None);
+        }
     }
     let attached_any = scan_children(cabinet);
     if is_new || attached_any {
@@ -702,6 +758,7 @@ unsafe extern "system" fn cabinet_proc(
             }
             unsafe {
                 KillTimer(hwnd, TIMER_RESCAN_CHILDREN);
+                KillTimer(hwnd, TIMER_RESCAN_FOLLOWUP);
                 EnumChildWindows(hwnd, Some(unsub_child), 0);
                 (api.remove)(hwnd, cabinet_proc, subclass_id);
             }
@@ -717,7 +774,15 @@ unsafe extern "system" fn cabinet_proc(
             }
             return 0;
         }
-        if msg == WM_SETTEXT && ipc::is_explorer_active_fast() {
+        if msg == WM_THEMECHANGED {
+            hooks::clear_theme_cache();
+            if ipc::is_explorer_active_fast() {
+                schedule_navigation_rescan(hwnd);
+                refresh_themes_for_root(hwnd);
+            }
+        } else if msg == WM_ACTIVATE && (wparam & 0xFFFF) != 0 && ipc::is_explorer_active_fast() {
+            schedule_lazy_rescan(hwnd);
+        } else if msg == WM_SETTEXT && ipc::is_explorer_active_fast() {
             schedule_navigation_rescan(hwnd);
         } else if msg == WM_PARENTNOTIFY && (wparam & 0xFFFF) as u32 == WM_CREATE {
             // Сглаживаем всплески создания дочерних окон: одно сканирование через 150 мс.
@@ -728,6 +793,7 @@ unsafe extern "system" fn cabinet_proc(
             if should_arm {
                 unsafe { SetTimer(hwnd, TIMER_RESCAN_CHILDREN, 150, None) };
             }
+            unsafe { SetTimer(hwnd, TIMER_RESCAN_FOLLOWUP, 650, None) };
         } else if msg == WM_TIMER && wparam == TIMER_RESCAN_CHILDREN {
             unsafe { KillTimer(hwnd, TIMER_RESCAN_CHILDREN) };
             if let Ok(mut g) = RESCAN_PENDING.lock()
@@ -740,6 +806,23 @@ unsafe extern "system" fn cabinet_proc(
                 sync_status_counts();
             }
             return 0;
+        } else if msg == WM_TIMER && wparam == TIMER_RESCAN_FOLLOWUP {
+            unsafe { KillTimer(hwnd, TIMER_RESCAN_FOLLOWUP) };
+            if ipc::is_explorer_active_fast() {
+                let attached_any = scan_children(hwnd);
+                sync_status_counts();
+                if attached_any {
+                    unsafe {
+                        RedrawWindow(
+                            hwnd,
+                            null(),
+                            null_mut(),
+                            RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN,
+                        );
+                    }
+                }
+            }
+            return 0;
         } else if msg == WM_NCDESTROY {
             if let Ok(mut g) = SYNC_POSTED.lock()
                 && let Some(set) = g.as_mut()
@@ -748,8 +831,10 @@ unsafe extern "system" fn cabinet_proc(
             }
             unsafe {
                 KillTimer(hwnd, TIMER_RESCAN_CHILDREN);
+                KillTimer(hwnd, TIMER_RESCAN_FOLLOWUP);
                 (api.remove)(hwnd, cabinet_proc, subclass_id);
             }
+            crate::clear_last_seen_cabinet(hwnd);
             hooks::clear_explorer_thread_root(hwnd);
             remove_explorer(hwnd);
         }
@@ -1278,8 +1363,16 @@ unsafe extern "system" fn treeview_proc(
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         };
         if msg == WM_NCDESTROY {
+            let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
             unsafe { (api.remove)(hwnd, treeview_proc, subclass_id) };
             remove_from(&TREEVIEWS, hwnd);
+            if !root.is_null()
+                && root != hwnd
+                && ipc::is_explorer_active_fast()
+                && is_explorer_attached(root)
+            {
+                schedule_navigation_rescan(root);
+            }
             return unsafe { (api.def)(hwnd, msg, wparam, lparam) };
         }
         if msg == msg_unsubclass() {
@@ -1301,6 +1394,11 @@ unsafe extern "system" fn treeview_proc(
                 | WM_MOUSEWHEEL
                 | WM_SIZE
                 | WM_NCMOUSEMOVE
+                | WM_MOUSEMOVE
+                | WM_MOUSELEAVE
+                | WM_TIMER
+                | WM_SETFOCUS
+                | WM_KILLFOCUS
         );
         if !paint_or_scroll || !ipc::is_explorer_active_fast() {
             return unsafe { (api.def)(hwnd, msg, wparam, lparam) };

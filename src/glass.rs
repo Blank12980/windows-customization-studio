@@ -401,6 +401,345 @@ fn fast_div255(value: u32) -> u32 {
     (value + 1 + (value >> 8)) >> 8
 }
 
+/// Режим адаптации контрастности текста меню при несовпадении полярности фона.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MenuRemap {
+    None,
+    LightToDark,
+    DarkToLight,
+}
+
+#[inline(always)]
+fn pixel_luma(r: i32, g: i32, b: i32) -> i32 {
+    (77 * r + 150 * g + 29 * b) >> 8
+}
+
+/// Средняя яркость подложки (0..=255) внутри маски меню.
+pub(crate) fn estimate_bg_luma(background: &[u8], cover: &[u8]) -> Option<u8> {
+    if cover.is_empty() || background.len() < cover.len() * 4 {
+        return None;
+    }
+    let stride = if cover.len() >= 4096 { 4 } else { 1 };
+    let mut sum = 0u64;
+    let mut count = 0u64;
+    for (pixel, &c) in background
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(cover)
+        .step_by(stride)
+    {
+        if c >= 128 {
+            sum += pixel_luma(
+                i32::from(pixel[2]),
+                i32::from(pixel[1]),
+                i32::from(pixel[0]),
+            ) as u64;
+            count += 1;
+        }
+    }
+    (count > 0).then_some((sum / count) as u8)
+}
+
+/// Выбирает перекраску текста меню, если полярность заливки окна и своего фона не совпадает.
+pub(crate) fn menu_remap_mode(fill: Fill, bg_luma: u8) -> MenuRemap {
+    let fill_luma = pixel_luma(
+        i32::from(fill.color[0]),
+        i32::from(fill.color[1]),
+        i32::from(fill.color[2]),
+    );
+    if fill_luma >= 150 && bg_luma < 128 {
+        MenuRemap::LightToDark
+    } else if fill_luma <= 105 && bg_luma >= 140 {
+        MenuRemap::DarkToLight
+    } else {
+        MenuRemap::None
+    }
+}
+
+/// Ищет доминирующий цвет выделения (hover) в одной строке меню.
+fn detect_row_hover(
+    capture: &[u8],
+    cover: &[u8],
+    row_start: usize,
+    row_width: usize,
+    fill: [i32; 3],
+) -> Option<[i32; 3]> {
+    let mut total = 0usize;
+    let mut fill_matches = 0usize;
+    let mut cand = [0i32; 3];
+    let mut votes = 0i32;
+    for x in 0..row_width {
+        let idx = row_start + x;
+        let pixel = &capture[idx * 4..idx * 4 + 4];
+        if cover[idx] < 128 || pixel[3] < 128 {
+            continue;
+        }
+        total += 1;
+        let rgb = [
+            i32::from(pixel[2]),
+            i32::from(pixel[1]),
+            i32::from(pixel[0]),
+        ];
+        if (rgb[0] - fill[0])
+            .abs()
+            .max((rgb[1] - fill[1]).abs())
+            .max((rgb[2] - fill[2]).abs())
+            <= 8
+        {
+            fill_matches += 1;
+            continue;
+        }
+        if votes == 0 {
+            cand = rgb;
+            votes = 1;
+        } else if (rgb[0] - cand[0])
+            .abs()
+            .max((rgb[1] - cand[1]).abs())
+            .max((rgb[2] - cand[2]).abs())
+            <= 6
+        {
+            votes += 1;
+        } else {
+            votes -= 1;
+        }
+    }
+    if total < 24 || fill_matches * 2 >= total || votes == 0 {
+        return None;
+    }
+    let mut matches = 0usize;
+    for x in 0..row_width {
+        let idx = row_start + x;
+        let pixel = &capture[idx * 4..idx * 4 + 4];
+        if cover[idx] < 128 || pixel[3] < 128 {
+            continue;
+        }
+        let rgb = [
+            i32::from(pixel[2]),
+            i32::from(pixel[1]),
+            i32::from(pixel[0]),
+        ];
+        if (rgb[0] - cand[0])
+            .abs()
+            .max((rgb[1] - cand[1]).abs())
+            .max((rgb[2] - cand[2]).abs())
+            <= 8
+        {
+            matches += 1;
+        }
+    }
+    (matches * 100 >= total * 45).then_some(cand)
+}
+
+#[inline(always)]
+fn ink_from_raw(raw: u32, remap: MenuRemap) -> (u32, u32, u32, u32) {
+    let a = (raw + (raw * (255 - raw)) / 512).min(255);
+    let ink = match remap {
+        MenuRemap::LightToDark => 248,
+        MenuRemap::DarkToLight => 18,
+        MenuRemap::None => unreachable!(),
+    };
+    let c = fast_div255(ink * a);
+    (c, c, c, a)
+}
+
+#[inline(always)]
+fn unmix_vivid(b: i32, g: i32, r: i32, fb: i32, fg: i32, fr: i32) -> (u32, u32, u32, u32) {
+    let ch_a = |p: i32, f: i32| -> i32 {
+        if p < f {
+            (f - p) * 255 / f.max(64)
+        } else if p > f {
+            (p - f) * 255 / (255 - f).max(64)
+        } else {
+            0
+        }
+    };
+    let a = ch_a(r, fr).max(ch_a(g, fg)).max(ch_a(b, fb)).clamp(0, 255) as u32;
+    let keep = 255 - a as i32;
+    let content =
+        |value: i32, f: i32| -> u32 { ((value * 255 - f * keep).max(0) as u32 / 255).min(a) };
+    (content(b, fb), content(g, fg), content(r, fr), a)
+}
+
+/// Составляет кадр меню с адаптацией полярности текста, ClearType-сглаживания и построчным
+/// определением выделения (hover).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compose_menu_remapped(
+    capture: &[u8],
+    cover: &[u8],
+    background: &[u8],
+    background_alpha: u8,
+    fill: Fill,
+    remap: MenuRemap,
+    preserve_shadow: bool,
+    row_width: usize,
+    icon_x_range: (usize, usize),
+    out: &mut [u8],
+) {
+    if remap == MenuRemap::None {
+        compose_surface_ex(
+            capture,
+            cover,
+            background,
+            background_alpha,
+            fill,
+            out,
+            preserve_shadow,
+            0,
+            0,
+        );
+        return;
+    }
+    let count = cover.len();
+    if capture.len() < count * 4 || background.len() < count * 4 || out.len() < count * 4 {
+        return;
+    }
+    let [fill_r, fill_g, fill_b] = fill.color.map(i32::from);
+    let fill_luma = pixel_luma(fill_r, fill_g, fill_b);
+    let layer = u32::from(background_alpha);
+    let width = row_width.max(1);
+    let mut row_start = 0usize;
+    while row_start < count {
+        let len = (count - row_start).min(width);
+        let row_hover = (len >= 24)
+            .then(|| detect_row_hover(capture, cover, row_start, len, [fill_r, fill_g, fill_b]))
+            .flatten();
+        for x in 0..len {
+            let index = row_start + x;
+            let m = u32::from(cover[index]);
+            let target = &mut out[index * 4..index * 4 + 4];
+            let pixel = &capture[index * 4..index * 4 + 4];
+            if m == 0 {
+                if preserve_shadow && pixel[3] > 0 && pixel[3] < CARD_ALPHA_THRESHOLD {
+                    target.copy_from_slice(pixel);
+                } else {
+                    target.copy_from_slice(&[0, 0, 0, 0]);
+                }
+                continue;
+            }
+            let alpha = i32::from(pixel[3]);
+            let source = &background[index * 4..index * 4 + 4];
+            let back_alpha = fast_div255(layer * m);
+            if alpha == 0 {
+                target[0] = fast_div255(u32::from(source[0]) * back_alpha) as u8;
+                target[1] = fast_div255(u32::from(source[1]) * back_alpha) as u8;
+                target[2] = fast_div255(u32::from(source[2]) * back_alpha) as u8;
+                target[3] = back_alpha as u8;
+                continue;
+            }
+            let (b, g, r) = (
+                i32::from(pixel[0]),
+                i32::from(pixel[1]),
+                i32::from(pixel[2]),
+            );
+            let pix_luma = pixel_luma(r, g, b);
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            let chroma = max_c - min_c;
+            let in_gutter = x >= icon_x_range.0 && x < icon_x_range.1;
+            let is_vivid_icon = match remap {
+                MenuRemap::LightToDark => {
+                    in_gutter && chroma >= 75 && max_c >= 135 && !(r >= 235 && g >= 235)
+                }
+                MenuRemap::DarkToLight => in_gutter && chroma >= 75 && max_c >= 120,
+                MenuRemap::None => unreachable!(),
+            };
+
+            let (content_b, content_g, content_r, a) = if let Some([hr, hg, hb]) = row_hover {
+                let hover_luma = pixel_luma(hr, hg, hb);
+                if (r - hr).abs().max((g - hg).abs()).max((b - hb).abs()) <= 8 {
+                    if hb > hr + 15 {
+                        match remap {
+                            MenuRemap::LightToDark => {
+                                let a = 54u32;
+                                (
+                                    fast_div255(255 * a),
+                                    fast_div255(200 * a),
+                                    fast_div255(140 * a),
+                                    a,
+                                )
+                            }
+                            MenuRemap::DarkToLight => {
+                                let a = 42u32;
+                                (fast_div255(215 * a), fast_div255(120 * a), 0, a)
+                            }
+                            MenuRemap::None => unreachable!(),
+                        }
+                    } else {
+                        let a = (fill_luma - hover_luma).unsigned_abs().clamp(24, 52);
+                        let ink = if remap == MenuRemap::LightToDark {
+                            248
+                        } else {
+                            18
+                        };
+                        let c = fast_div255(ink * a);
+                        (c, c, c, a)
+                    }
+                } else if (r - fill_r)
+                    .abs()
+                    .max((g - fill_g).abs())
+                    .max((b - fill_b).abs())
+                    <= FILL_TOLERANCE
+                {
+                    (0, 0, 0, 0)
+                } else if is_vivid_icon {
+                    unmix_vivid(b, g, r, hb, hg, hr)
+                } else if hover_luma >= 128 {
+                    if pix_luma < hover_luma - FILL_TOLERANCE {
+                        let raw = ((hover_luma - pix_luma) * 255 / hover_luma.max(1)).clamp(0, 255)
+                            as u32;
+                        ink_from_raw(raw, remap)
+                    } else {
+                        (0, 0, 0, 0)
+                    }
+                } else if pix_luma > hover_luma + FILL_TOLERANCE {
+                    let span = (255 - hover_luma).max(1);
+                    let raw = ((pix_luma - hover_luma) * 255 / span).clamp(0, 255) as u32;
+                    ink_from_raw(raw, remap)
+                } else {
+                    (0, 0, 0, 0)
+                }
+            } else if is_vivid_icon {
+                unmix_vivid(b, g, r, fill_b, fill_g, fill_r)
+            } else {
+                match remap {
+                    MenuRemap::LightToDark => {
+                        if pix_luma < fill_luma - FILL_TOLERANCE {
+                            let raw = ((fill_luma - pix_luma) * 255 / fill_luma.max(1))
+                                .clamp(0, 255) as u32;
+                            ink_from_raw(raw, remap)
+                        } else {
+                            (0, 0, 0, 0)
+                        }
+                    }
+                    MenuRemap::DarkToLight => {
+                        if pix_luma > fill_luma + FILL_TOLERANCE {
+                            let span = (255 - fill_luma).max(1);
+                            let raw = ((pix_luma - fill_luma) * 255 / span).clamp(0, 255) as u32;
+                            ink_from_raw(raw, remap)
+                        } else {
+                            (0, 0, 0, 0)
+                        }
+                    }
+                    MenuRemap::None => unreachable!(),
+                }
+            };
+
+            let covered = fast_div255(a * m);
+            let rest = 255 - covered;
+            let blend = |content: u32, channel: u8| {
+                let back = fast_div255(u32::from(channel) * back_alpha);
+                (fast_div255(content * m) + fast_div255(back * rest)).min(255)
+            };
+            target[0] = blend(content_b, source[0]) as u8;
+            target[1] = blend(content_g, source[1]) as u8;
+            target[2] = blend(content_r, source[2]) as u8;
+            target[3] = (covered + fast_div255(back_alpha * rest)).min(255) as u8;
+        }
+        row_start += width;
+    }
+}
+
 /// То же, что [`compose`], но при `preserve_shadow = true` сохраняет родную мягкую тень
 /// современного меню WinUI вокруг карточки (`cover == 0`, альфа ниже порога карточки).
 #[cfg_attr(not(test), allow(dead_code))]
@@ -867,6 +1206,19 @@ fn target_in_higher_band(overlay: HWND, target: HWND) -> bool {
     matches!((window_band(overlay), window_band(target)), (Some(bo), Some(bt)) if bt > bo)
 }
 
+/// Верхняя граница обхода цепочки Z-порядка: на живой Windows 11 бывает > 600 окон.
+const Z_WALK_LIMIT: usize = 4096;
+
+fn is_invisible_layered(hwnd: HWND) -> bool {
+    if ex_style(hwnd) & WS_EX_LAYERED == 0 {
+        return false;
+    }
+    let (mut key, mut alpha, mut flags) = (0u32, 0u8, 0u32);
+    (unsafe { GetLayeredWindowAttributes(hwnd, &mut key, &mut alpha, &mut flags) } != 0)
+        && (flags & LWA_ALPHA) != 0
+        && alpha <= HIDDEN_ALPHA
+}
+
 fn z_ordered_above(upper: HWND, lower: HWND) -> bool {
     if upper.is_null() || lower.is_null() || upper == lower {
         return false;
@@ -877,7 +1229,7 @@ fn z_ordered_above(upper: HWND, lower: HWND) -> bool {
         return bu > bl;
     }
     let mut cur = unsafe { GetWindow(upper, GW_HWNDNEXT) };
-    for _ in 0..512 {
+    for _ in 0..Z_WALK_LIMIT {
         if cur.is_null() {
             break;
         }
@@ -894,7 +1246,7 @@ fn has_visible_between(upper: HWND, lower: HWND, area: Option<RECT>) -> bool {
         return true;
     }
     let mut cur = unsafe { GetWindow(upper, GW_HWNDNEXT) };
-    for _ in 0..512 {
+    for _ in 0..Z_WALK_LIMIT {
         if cur.is_null() {
             break;
         }
@@ -912,18 +1264,20 @@ fn has_visible_between(upper: HWND, lower: HWND, area: Option<RECT>) -> bool {
     true
 }
 
-fn has_visible_same_band_above(hwnd: HWND, area: RECT) -> bool {
+fn has_visible_same_band_above(hwnd: HWND, area: RECT, ignore: &[HWND]) -> bool {
     let my_band = window_band(hwnd);
     let mut cur = unsafe { GetWindow(hwnd, GW_HWNDPREV) };
-    for _ in 0..256 {
+    for _ in 0..Z_WALK_LIMIT {
         if cur.is_null() {
             break;
         }
         if my_band.is_some() && window_band(cur) != my_band {
             break;
         }
-        if unsafe { IsWindowVisible(cur) } != 0
+        if !ignore.contains(&cur)
+            && unsafe { IsWindowVisible(cur) } != 0
             && !is_cloaked(cur)
+            && !is_invisible_layered(cur)
             && window_rect(cur).is_some_and(|r| rects_intersect(r, area))
         {
             return true;
@@ -1415,11 +1769,16 @@ impl Overlay {
 
     /// Ставит наложение прямо над панелью в порядке окон, не создавая борьбы Z-порядка
     /// с невидимыми окнами оболочки или панелью, поднятой в более высокий Z-диапазон.
-    fn stack(&self) {
+    /// Возвращает `true`, если панель в более высоком Z-диапазоне, а наложение всё ещё
+    /// перекрыто окном в своём диапазоне (в этом случае панель нельзя скрывать).
+    fn stack(&self) -> bool {
         let area = self.rect.or_else(|| window_rect(self.target));
+        let plate_hwnds: Vec<HWND> = self.plates.iter().map(|p| p.hwnd).collect();
         unsafe {
             if target_in_higher_band(self.hwnd, self.target) {
-                if area.is_none_or(|a| has_visible_same_band_above(self.hwnd, a)) {
+                let need_raise = (ex_style(self.hwnd) & WS_EX_TOPMOST) == 0
+                    || area.is_none_or(|a| has_visible_same_band_above(self.hwnd, a, &plate_hwnds));
+                if need_raise {
                     SetWindowPos(
                         self.hwnd,
                         HWND_TOPMOST,
@@ -1430,19 +1789,21 @@ impl Overlay {
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
                     );
                 }
-                return;
+                return area
+                    .is_some_and(|a| has_visible_same_band_above(self.hwnd, a, &plate_hwnds));
             }
             if !has_visible_between(self.hwnd, self.target, area) {
-                return;
+                return false;
             }
             let my_band = window_band(self.hwnd);
             let mut after = HWND_TOPMOST;
             let mut above = GetWindow(self.target, GW_HWNDPREV);
-            for _ in 0..256 {
+            for _ in 0..Z_WALK_LIMIT {
                 if above.is_null() {
                     break;
                 }
                 if above != self.hwnd
+                    && !plate_hwnds.contains(&above)
                     && my_band.is_none_or(|b| window_band(above).is_none_or(|ab| ab <= b))
                     && IsWindowVisible(above) != 0
                     && !is_cloaked(above)
@@ -1472,6 +1833,7 @@ impl Overlay {
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
             }
+            false
         }
     }
 
@@ -1735,16 +2097,15 @@ impl Overlay {
             }
             self.dirty = false;
         }
-        if self.shown {
-            self.stack();
-        }
+        let occluded_higher_band = if self.shown { self.stack() } else { false };
         // Открытое меню «Пуск» поднимает окно панели в слой выше обычных окон, и наложение
-        // не может лечь над ним. Невидимая панель не мешает: наложение видно под ней.
+        // не может лечь над ним. Если наложение перекрыто полноэкранным окном в своём слое,
+        // настоящую панель временно показываем, чтобы она не осталась скрытой при нажатии Win.
         // Современное меню WinUI имеет прозрачную тень вокруг карточки, поэтому родное
         // окно также прячется при показанном наложении, иначе его заливка смешается с фоном.
         let always_hide = matches!(pass.surface, Surface::Taskbar | Surface::ModernMenu);
         self.hide_real(
-            (always_hide || pass.layer.see_through > 0) && self.shown,
+            (always_hide || pass.layer.see_through > 0) && self.shown && !occluded_higher_band,
             guard,
         );
         if !self.shown && !self.hidden && pass.surface == Surface::Taskbar && is_takt_hidden(target)
@@ -1820,17 +2181,57 @@ impl Overlay {
             return false;
         }
         let row_w = output.width.max(0) as usize;
-        compose_surface_ex(
-            &self.frame,
-            &self.cover,
-            &self.background,
-            alpha,
-            self.fill,
-            output.bytes_mut(),
-            preserve_shadow,
-            if strip_top_line { 2 } else { 0 },
-            row_w,
-        );
+        let menu_remap = if matches!(self.surface, Surface::ClassicMenu | Surface::ModernMenu) {
+            estimate_bg_luma(&self.background, &self.cover)
+                .map_or(MenuRemap::None, |l| menu_remap_mode(self.fill, l))
+        } else {
+            MenuRemap::None
+        };
+        if menu_remap != MenuRemap::None {
+            let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(self.target) }.max(96)
+                as usize;
+            let icon_x_range = match self.surface {
+                Surface::ClassicMenu => (0, (26 * dpi / 96).min(row_w / 3)),
+                Surface::ModernMenu => {
+                    let card_left = self
+                        .mask
+                        .islands
+                        .first()
+                        .map_or(0, |r| r.left.max(0) as usize);
+                    let card_w = self
+                        .mask
+                        .islands
+                        .first()
+                        .map_or(row_w, |r| r.width().max(0) as usize);
+                    (card_left, card_left + (32 * dpi / 96).min(card_w / 3))
+                }
+                _ => (0, 0),
+            };
+            compose_menu_remapped(
+                &self.frame,
+                &self.cover,
+                &self.background,
+                alpha,
+                self.fill,
+                menu_remap,
+                preserve_shadow,
+                row_w,
+                icon_x_range,
+                output.bytes_mut(),
+            );
+        } else {
+            compose_surface_ex(
+                &self.frame,
+                &self.cover,
+                &self.background,
+                alpha,
+                self.fill,
+                output.bytes_mut(),
+                preserve_shadow,
+                if strip_top_line { 2 } else { 0 },
+                row_w,
+            );
+        }
         if self.border.alpha > 0
             && self.border.width > 0
             && self.border_cover.len() * 4 == output.len()
@@ -2321,6 +2722,7 @@ struct State {
     guard: Option<Guard>,
     thread_id: u32,
     menu_hooks: Vec<HWINEVENTHOOK>,
+    fg_hook: Option<HWINEVENTHOOK>,
     menu_dirty: bool,
     menu_recheck_due: Instant,
     cached_menus: Vec<(HWND, MenuKind)>,
@@ -2337,6 +2739,7 @@ impl State {
             guard: None,
             thread_id,
             menu_hooks: Vec::new(),
+            fg_hook: None,
             menu_dirty: true,
             menu_recheck_due: Instant::now(),
             cached_menus: Vec::new(),
@@ -2348,8 +2751,32 @@ impl State {
         self.layers[Surface::Taskbar.layer_index()].set(taskbar);
         self.layers[Surface::ClassicMenu.layer_index()].set(spec.menu.clone());
         self.set_menu_hooks(spec.menu.is_some());
+        self.set_fg_hook(!spec.targets.is_empty() && spec.menu.is_none());
         self.menu_dirty |= self.spec.as_deref().is_none_or(|old| old.menu != spec.menu);
         self.spec = Some(Arc::new(spec));
+    }
+
+    /// Быстрое пробуждение при смене активного окна (Win / Пуск / полноэкранное приложение),
+    /// когда меню-хуки не активны.
+    fn set_fg_hook(&mut self, wanted: bool) {
+        if wanted && self.fg_hook.is_none() {
+            let hook = unsafe {
+                SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND,
+                    EVENT_SYSTEM_FOREGROUND,
+                    null_mut(),
+                    Some(menu_event),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                )
+            };
+            if !hook.is_null() {
+                self.fg_hook = Some(hook);
+            }
+        } else if !wanted && let Some(hook) = self.fg_hook.take() {
+            unsafe { UnhookWinEvent(hook) };
+        }
     }
 
     /// Появление и исчезновение меню будит поток сразу, не дожидаясь очередного такта.
@@ -2574,6 +3001,7 @@ impl State {
     /// Убирает наложения и возвращает панели прежний вид.
     fn clear(&mut self) {
         self.set_menu_hooks(false);
+        self.set_fg_hook(false);
         for (_, overlay) in self.overlays.drain() {
             overlay.release(&mut self.guard);
         }
@@ -3736,5 +4164,325 @@ mod tests {
             Some(202)
         );
         state.clear();
+    }
+
+    #[test]
+    fn light_classic_menu_on_dark_background_remaps_text_hover_and_preserves_icons() {
+        let light_fill = Fill {
+            color: [249, 249, 249],
+            alpha: 255,
+        };
+        let fill_px = [249u8, 249, 249, 255];
+        let dark_bg = [60u8, 60, 60, 255];
+        assert_eq!(menu_remap_mode(light_fill, 60), MenuRemap::LightToDark);
+        assert_eq!(
+            estimate_bg_luma(&dark_bg.repeat(4), &[255, 255, 255, 255]),
+            Some(60)
+        );
+
+        let w = 64usize;
+        let rows = 4usize;
+        let mut capture = vec![0u8; w * rows * 4];
+        let mut background = vec![0u8; w * rows * 4];
+        for i in 0..w * rows {
+            capture[i * 4..i * 4 + 4].copy_from_slice(&fill_px);
+            background[i * 4..i * 4 + 4].copy_from_slice(&dark_bg);
+        }
+        let set_px = |buf: &mut [u8], x: usize, y: usize, bgra: [u8; 4]| {
+            let off = (y * w + x) * 4;
+            buf[off..off + 4].copy_from_slice(&bgra);
+        };
+
+        // Row 0: unhovered row with gutter icons + checkmark + all real Device Manager ClearType RGBs.
+        set_px(&mut capture, 4, 0, [40, 190, 40, 255]); // green icon
+        set_px(&mut capture, 8, 0, [40, 40, 210, 255]); // red icon
+        set_px(&mut capture, 12, 0, [0, 0, 0, 255]); // black checkmark
+        let stems: &[[u8; 4]] = &[
+            [0, 0, 0, 255],     // RGB(0, 0, 0)
+            [56, 0, 100, 255],  // RGB(100, 0, 56)
+            [100, 0, 100, 255], // RGB(100, 0, 100)
+            [0, 0, 100, 255],   // RGB(100, 0, 0)
+            [140, 56, 0, 255],  // RGB(0, 56, 140)
+            [56, 0, 0, 255],    // RGB(0, 0, 56)
+            [0, 100, 177, 255], // RGB(177, 100, 0)
+        ];
+        for (i, &px) in stems.iter().enumerate() {
+            set_px(&mut capture, 24 + i, 0, px);
+        }
+        let fringes: &[[u8; 4]] = &[
+            [249, 214, 140, 255], // RGB(140, 214, 249)
+            [177, 249, 249, 255], // RGB(249, 249, 177)
+        ];
+        for (i, &px) in fringes.iter().enumerate() {
+            set_px(&mut capture, 35 + i, 0, px);
+        }
+
+        // Row 1: #91C9F7 hover + black text.
+        for x in 1..(w - 1) {
+            set_px(&mut capture, x, 1, [247, 201, 145, 255]);
+        }
+        set_px(&mut capture, 24, 1, [0, 0, 0, 255]);
+        // Row 2: #CCE8FF hover + black text.
+        for x in 1..(w - 1) {
+            set_px(&mut capture, x, 2, [255, 232, 204, 255]);
+        }
+        set_px(&mut capture, 24, 2, [0, 0, 0, 255]);
+        // Row 3: #0078D7 hover + white text.
+        for x in 1..(w - 1) {
+            set_px(&mut capture, x, 3, [215, 120, 0, 255]);
+        }
+        set_px(&mut capture, 24, 3, [255, 255, 255, 255]);
+
+        let cover = vec![255u8; w * rows];
+        let mut out = vec![0u8; w * rows * 4];
+        compose_menu_remapped(
+            &capture,
+            &cover,
+            &background,
+            255,
+            light_fill,
+            MenuRemap::LightToDark,
+            false,
+            w,
+            (0, 20),
+            &mut out,
+        );
+
+        // Background fill replaced cleanly.
+        assert_eq!(pixel_of(&out, 0), dark_bg);
+        // Gutter vivid icons keep dominant green/red channel; checkmark becomes crisp white.
+        let green = pixel_of(&out, 4);
+        let red = pixel_of(&out, 8);
+        let check = pixel_of(&out, 12);
+        assert!(green[1] > green[2] && green[1] > green[0], "{green:?}");
+        assert!(red[2] > red[1] && red[2] > red[0], "{red:?}");
+        assert!(
+            check[0] >= 220 && check[1] >= 220 && check[2] >= 220,
+            "{check:?}"
+        );
+
+        // Every real ClearType stem becomes crisp neutral white.
+        let mut min_stem_luma = 255;
+        for i in 0..stems.len() {
+            let p = pixel_of(&out, 24 + i);
+            assert!(p[0] >= 180 && p[1] >= 180 && p[2] >= 180, "stem {i}: {p:?}");
+            assert!(
+                (i32::from(p[2]) - i32::from(p[0])).abs() <= 2,
+                "stem {i} neutral: {p:?}"
+            );
+            let l = pixel_luma(p[2].into(), p[1].into(), p[0].into());
+            min_stem_luma = min_stem_luma.min(l);
+        }
+
+        // Fringes become neutral white, dimmer than stems and brighter than dark background.
+        for i in 0..fringes.len() {
+            let p = pixel_of(&out, 35 + i);
+            let l = pixel_luma(p[2].into(), p[1].into(), p[0].into());
+            assert!(
+                (i32::from(p[2]) - i32::from(p[0])).abs() <= 2,
+                "fringe {i} neutral: {p:?}"
+            );
+            assert!(
+                l > 60 && l < min_stem_luma,
+                "fringe {i} luma={l} min_stem={min_stem_luma}: {p:?}"
+            );
+        }
+
+        // All three blue hovers become subtle dark-friendly blue glass, with crisp white text.
+        for y in 1..=3 {
+            let bg_p = pixel_of(&out, y * w + 10);
+            let l = pixel_luma(bg_p[2].into(), bg_p[1].into(), bg_p[0].into());
+            assert!(l < 110 && bg_p[0] > bg_p[2], "hover row {y} bg: {bg_p:?}");
+            let txt_p = pixel_of(&out, y * w + 24);
+            assert!(
+                txt_p[0] >= 220 && txt_p[1] >= 220 && txt_p[2] >= 220,
+                "hover row {y} text: {txt_p:?}"
+            );
+        }
+
+        // Full 256-entry premultiplied invariant sweep.
+        let mut sweep_cap = Vec::with_capacity(256 * 4);
+        let mut sweep_bg = Vec::with_capacity(256 * 4);
+        for v in 0..=255u32 {
+            sweep_cap.extend_from_slice(&[v as u8, ((v * 3) % 256) as u8, (255 - v) as u8, 255]);
+            sweep_bg.extend_from_slice(&dark_bg);
+        }
+        let sweep_cov = vec![255u8; 256];
+        let mut sweep_out = vec![0u8; 256 * 4];
+        compose_menu_remapped(
+            &sweep_cap,
+            &sweep_cov,
+            &sweep_bg,
+            255,
+            light_fill,
+            MenuRemap::LightToDark,
+            false,
+            64,
+            (0, 20),
+            &mut sweep_out,
+        );
+        for p in sweep_out.as_chunks::<4>().0 {
+            assert!(p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3], "{p:?}");
+        }
+    }
+
+    #[test]
+    fn dark_menu_on_light_background_remaps_text_to_dark_ink() {
+        let dark_fill = Fill {
+            color: [0x2C, 0x2C, 0x2C],
+            alpha: 255,
+        };
+        let light_bg = [240u8, 240, 240, 255];
+        assert_eq!(menu_remap_mode(dark_fill, 240), MenuRemap::DarkToLight);
+        let capture = [0x2C, 0x2C, 0x2C, 255, 250, 250, 250, 255];
+        let background = [240, 240, 240, 255, 240, 240, 240, 255];
+        let mut out = [0u8; 8];
+        compose_menu_remapped(
+            &capture,
+            &[255, 255],
+            &background,
+            255,
+            dark_fill,
+            MenuRemap::DarkToLight,
+            false,
+            2,
+            (0, 0),
+            &mut out,
+        );
+        assert_eq!(pixel_of(&out, 0), light_bg);
+        let ink = pixel_of(&out, 1);
+        assert!(ink[0] <= 45 && ink[1] <= 45 && ink[2] <= 45, "{ink:?}");
+    }
+
+    #[test]
+    fn same_polarity_menus_keep_no_remap() {
+        let dark_fill = Fill {
+            color: [0x2C, 0x2C, 0x2C],
+            alpha: 255,
+        };
+        let light_fill = Fill {
+            color: [242, 242, 242],
+            alpha: 255,
+        };
+        assert_eq!(menu_remap_mode(dark_fill, 30), MenuRemap::None);
+        assert_eq!(menu_remap_mode(light_fill, 240), MenuRemap::None);
+    }
+
+    #[test]
+    fn overlay_stack_raises_above_covering_window_and_drops_when_target_drops() {
+        let _guard = Z_ORDER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cover = test_window(0);
+        let target = test_window(0);
+        let mut overlay = Overlay::create(target.0, 0, Surface::Taskbar).unwrap();
+        overlay.shown = true;
+        overlay.rect = window_rect(target.0);
+        unsafe {
+            // target above cover, overlay below cover.
+            SetWindowPos(
+                target.0,
+                HWND_TOPMOST,
+                -4000,
+                -4000,
+                80,
+                40,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            SetWindowPos(
+                cover.0,
+                target.0,
+                -4000,
+                -4000,
+                80,
+                40,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            SetWindowPos(
+                overlay.hwnd,
+                cover.0,
+                -4000,
+                -4000,
+                80,
+                40,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+        assert!(!overlay.stack());
+        let above_target = z_ordered_above(overlay.hwnd, target.0);
+        let above_cover = z_ordered_above(overlay.hwnd, cover.0);
+        // Now drop target below cover; overlay must follow behind cover and above target.
+        unsafe {
+            SetWindowPos(
+                target.0,
+                cover.0,
+                -4000,
+                -4000,
+                80,
+                40,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+        assert!(!overlay.stack());
+        let cover_above_overlay = z_ordered_above(cover.0, overlay.hwnd);
+        let still_above_target = z_ordered_above(overlay.hwnd, target.0);
+        overlay.release(&mut None);
+        assert!(above_target && above_cover, "overlay raised with target");
+        assert!(
+            cover_above_overlay && still_above_target,
+            "overlay dropped behind cover while staying above target"
+        );
+    }
+
+    #[test]
+    fn has_visible_same_band_above_ignores_plates_and_hidden_layered() {
+        let _guard = Z_ORDER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let overlay = test_window(0);
+        let plate = test_window(0);
+        let hidden_layered = test_window(WS_EX_LAYERED);
+        let cover = test_window(0);
+        let area = window_rect(overlay.0).unwrap();
+        unsafe {
+            SetLayeredWindowAttributes(hidden_layered.0, 0, HIDDEN_ALPHA, LWA_ALPHA);
+            SetWindowPos(
+                plate.0,
+                HWND_TOPMOST,
+                -4000,
+                -4000,
+                80,
+                40,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            SetWindowPos(
+                hidden_layered.0,
+                plate.0,
+                -4000,
+                -4000,
+                80,
+                40,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            SetWindowPos(
+                overlay.0,
+                hidden_layered.0,
+                -4000,
+                -4000,
+                80,
+                40,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            ShowWindow(cover.0, SW_HIDE);
+        }
+        assert!(!has_visible_same_band_above(overlay.0, area, &[plate.0]));
+        unsafe {
+            SetWindowPos(
+                cover.0,
+                HWND_TOPMOST,
+                -4000,
+                -4000,
+                80,
+                40,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+        assert!(has_visible_same_band_above(overlay.0, area, &[plate.0]));
     }
 }
