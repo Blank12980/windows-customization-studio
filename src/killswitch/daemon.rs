@@ -74,6 +74,8 @@ pub(crate) enum Command {
         strict_browser_udp_block: Option<bool>,
         #[serde(default)]
         block_cloudflare_cidrs: Option<bool>,
+        #[serde(default)]
+        reload_ai_services: Option<bool>,
     },
     VpnStart {
         singbox_exe: String,
@@ -307,10 +309,14 @@ pub(crate) fn ensure_daemon(owner: HWND, data_dir: &Path) -> io::Result<()> {
 pub(crate) fn local_idle_snapshot(cfg: &KillSwitchConfig) -> KillSwitchState {
     let route = net::check_route(net::ROUTE_PROBE_ADDRESS);
     let services: BTreeSet<String> = cfg.services.iter().cloned().collect();
+    let store = profiles::data_dir()
+        .map(|d| crate::ai_services::AiServicesStore::load_from(&d))
+        .unwrap_or_default();
     let all = procs::snapshot_processes();
-    let procs_list = procs::collect_protected_processes(
+    let procs_list = procs::collect_protected_processes_with_store(
         &all,
         Some(&services),
+        &store,
         None,
         &BTreeSet::new(),
         std::process::id(),
@@ -353,18 +359,17 @@ pub(crate) fn local_idle_snapshot(cfg: &KillSwitchConfig) -> KillSwitchState {
 pub(crate) fn run_full_self_test(data_dir: &Path, cfg: &KillSwitchConfig) -> SelfTestReport {
     let mut lines = Vec::new();
     let services: BTreeSet<String> = cfg.services.iter().cloned().collect();
+    let store = crate::ai_services::AiServicesStore::load_from(data_dir);
     let full_tun = net::has_full_tunnel_default_route();
-    let targets = domains::static_cidrs_with_cf(&services, cfg.block_cloudflare_cidrs && full_tun);
+    let mut targets =
+        domains::static_cidrs_with_cf(&services, cfg.block_cloudflare_cidrs && full_tun);
+    targets.extend(store.extra_cidrs_for_enabled(&services));
     let strict_apps = if cfg.strict_browser_udp_block && full_tun {
         wfp::detect_browser_and_claude_exes()
     } else {
         Vec::new()
     };
-    let strict_claude_apps = if services.iter().any(|s| s.eq_ignore_ascii_case("Claude")) {
-        wfp::detect_claude_exes()
-    } else {
-        Vec::new()
-    };
+    let strict_claude_apps = wfp::detect_app_lock_exes(&services, &store);
     let plan = wfp::plan_rules_ex(
         &targets,
         &BTreeSet::new(),
@@ -798,10 +803,11 @@ impl DaemonServer {
     fn apply_guard(&self) -> (bool, String) {
         let (
             services,
-            custom_domains,
+            mut custom_domains,
             block_webrtc_udp,
             strict_browser_udp_block,
             block_cloudflare_cidrs,
+            data_dir,
         ) = {
             let inner = self.inner.lock().unwrap();
             (
@@ -815,12 +821,16 @@ impl DaemonServer {
                 inner.config.block_webrtc_udp,
                 inner.config.strict_browser_udp_block,
                 inner.config.block_cloudflare_cidrs,
+                inner.data_dir.clone(),
             )
         };
+        let ai_store = crate::ai_services::AiServicesStore::load_from(&data_dir);
+        custom_domains.extend(ai_store.extra_domains_for_enabled(&services));
         let full_tun = self.is_full_tunnel_mode(None);
         let host_ips = domains::resolve_host_ips_with_custom(&services, &custom_domains);
         let mut targets =
             domains::static_cidrs_with_cf(&services, block_cloudflare_cidrs && full_tun);
+        targets.extend(ai_store.extra_cidrs_for_enabled(&services));
         targets.extend(host_ips.iter().cloned());
 
         let mut endpoints = net::vpn_endpoint_host_routes();
@@ -843,11 +853,7 @@ impl DaemonServer {
         } else {
             Vec::new()
         };
-        let strict_claude_apps = if services.iter().any(|s| s.eq_ignore_ascii_case("Claude")) {
-            wfp::detect_claude_exes()
-        } else {
-            Vec::new()
-        };
+        let strict_claude_apps = wfp::detect_app_lock_exes(&services, &ai_store);
 
         {
             let mut inner = self.inner.lock().unwrap();
@@ -922,14 +928,18 @@ impl DaemonServer {
 
     fn refresh_idle_snapshot(&self) {
         let route = net::check_route(net::ROUTE_PROBE_ADDRESS);
-        let services: BTreeSet<String> = {
+        let (services, data_dir): (BTreeSet<String>, PathBuf) = {
             let inner = self.inner.lock().unwrap();
-            inner.config.services.iter().cloned().collect()
+            (
+                inner.config.services.iter().cloned().collect(),
+                inner.data_dir.clone(),
+            )
         };
+        let ai_store = crate::ai_services::AiServicesStore::load_from(&data_dir);
         let (procs_list, frozen) = {
             let proc_ctl = self.procs.lock().unwrap();
             (
-                proc_ctl.scan_protected(Some(&services), None),
+                proc_ctl.scan_protected_with_store(Some(&services), &ai_store, None),
                 proc_ctl.frozen_pids(),
             )
         };
@@ -1059,15 +1069,19 @@ impl DaemonServer {
 
     fn monitor_tick(&self, tick: u64) {
         let route = net::check_route(net::ROUTE_PROBE_ADDRESS);
-        let services: BTreeSet<String> = {
+        let (services, data_dir): (BTreeSet<String>, PathBuf) = {
             let inner = self.inner.lock().unwrap();
-            inner.config.services.iter().cloned().collect()
+            (
+                inner.config.services.iter().cloned().collect(),
+                inner.data_dir.clone(),
+            )
         };
+        let ai_store = crate::ai_services::AiServicesStore::load_from(&data_dir);
 
         if tick % 4 == 1 {
             let procs_list = {
                 let proc_ctl = self.procs.lock().unwrap();
-                proc_ctl.scan_protected(Some(&services), None)
+                proc_ctl.scan_protected_with_store(Some(&services), &ai_store, None)
             };
             let mut inner = self.inner.lock().unwrap();
             inner.state.protected_processes = procs_list;
@@ -1134,14 +1148,16 @@ impl DaemonServer {
         match action {
             TickAction::Freeze => {
                 let all = procs::snapshot_processes();
-                let pids: Vec<u32> = procs::collect_protected_processes(
+                let pids: Vec<u32> = procs::collect_protected_processes_with_store(
                     &all,
                     Some(&services),
+                    &ai_store,
                     None,
                     &BTreeSet::new(),
                     std::process::id(),
                 )
                 .into_iter()
+                .filter(|p| ai_store.effective_auto_freeze(&p.category, true))
                 .map(|p| p.pid)
                 .collect();
                 {
@@ -1200,7 +1216,8 @@ impl DaemonServer {
 
         // Раз в 60 секунд догружаем сменившиеся CDN IP-адреса.
         if tick.is_multiple_of(120) {
-            let custom_domains = self.inner.lock().unwrap().config.custom_domains.clone();
+            let mut custom_domains = self.inner.lock().unwrap().config.custom_domains.clone();
+            custom_domains.extend(ai_store.extra_domains_for_enabled(&services));
             let fresh = domains::resolve_host_ips_with_custom(&services, &custom_domains);
             let _ = self.wfp.lock().unwrap().add_target_ips(&fresh);
         }
@@ -1367,14 +1384,19 @@ impl DaemonServer {
                 }
             }
             Command::Freeze { caller_pid } => {
-                let services: BTreeSet<String> = {
+                let (services, data_dir): (BTreeSet<String>, PathBuf) = {
                     let inner = self.inner.lock().unwrap();
-                    inner.config.services.iter().cloned().collect()
+                    (
+                        inner.config.services.iter().cloned().collect(),
+                        inner.data_dir.clone(),
+                    )
                 };
+                let ai_store = crate::ai_services::AiServicesStore::load_from(&data_dir);
                 let all = procs::snapshot_processes();
-                let pids: Vec<u32> = procs::collect_protected_processes(
+                let pids: Vec<u32> = procs::collect_protected_processes_with_store(
                     &all,
                     Some(&services),
+                    &ai_store,
                     (caller_pid > 4).then_some(caller_pid),
                     &BTreeSet::new(),
                     std::process::id(),
@@ -1415,6 +1437,7 @@ impl DaemonServer {
                 block_webrtc_udp,
                 strict_browser_udp_block,
                 block_cloudflare_cidrs,
+                reload_ai_services,
             } => {
                 let mut parsed_endpoint: Option<String> = None;
                 if let Some(raw) = custom_vpn_endpoint {
@@ -1442,8 +1465,8 @@ impl DaemonServer {
                     }
                 }
 
-                let mut needs_reload = false;
-                let (live_now, services_set) = {
+                let mut needs_reload = reload_ai_services == Some(true);
+                let (live_now, services_set, data_dir) = {
                     let mut inner = self.inner.lock().unwrap();
                     if let Some(svc) = services {
                         let valid = domains::normalize_service_keys(&svc);
@@ -1505,6 +1528,7 @@ impl DaemonServer {
                             .iter()
                             .cloned()
                             .collect::<BTreeSet<String>>(),
+                        dir,
                     )
                 };
 
@@ -1513,11 +1537,12 @@ impl DaemonServer {
                     self.inner.lock().unwrap().state.frozen_pids.clear();
                 }
 
-                let procs_list = self
-                    .procs
-                    .lock()
-                    .unwrap()
-                    .scan_protected(Some(&services_set), None);
+                let ai_store = crate::ai_services::AiServicesStore::load_from(&data_dir);
+                let procs_list = self.procs.lock().unwrap().scan_protected_with_store(
+                    Some(&services_set),
+                    &ai_store,
+                    None,
+                );
                 self.inner.lock().unwrap().state.protected_processes = procs_list;
 
                 let mut ok = true;
@@ -1607,10 +1632,11 @@ impl DaemonServer {
                     let endpoints_extra: BTreeSet<String> = server_ips.iter().cloned().collect();
                     let (
                         services,
-                        custom_domains,
+                        mut custom_domains,
                         block_webrtc_udp,
                         strict_browser_udp_block,
                         block_cloudflare_cidrs,
+                        data_dir,
                     ) = {
                         let inner = self.inner.lock().unwrap();
                         (
@@ -1624,8 +1650,11 @@ impl DaemonServer {
                             inner.config.block_webrtc_udp,
                             inner.config.strict_browser_udp_block,
                             inner.config.block_cloudflare_cidrs,
+                            inner.data_dir.clone(),
                         )
                     };
+                    let ai_store = crate::ai_services::AiServicesStore::load_from(&data_dir);
+                    custom_domains.extend(ai_store.extra_domains_for_enabled(&services));
                     let full_tun = self.is_full_tunnel_mode(Some(mode_label.as_str()));
                     let host_ips =
                         domains::resolve_host_ips_with_custom(&services, &custom_domains);
@@ -1633,6 +1662,7 @@ impl DaemonServer {
                         &services,
                         block_cloudflare_cidrs && full_tun,
                     );
+                    targets.extend(ai_store.extra_cidrs_for_enabled(&services));
                     targets.extend(host_ips.iter().cloned());
                     let mut endpoints = net::vpn_endpoint_host_routes();
                     endpoints.extend(self.resolve_custom_endpoint());
@@ -1649,12 +1679,7 @@ impl DaemonServer {
                     } else {
                         Vec::new()
                     };
-                    let strict_claude_apps =
-                        if services.iter().any(|s| s.eq_ignore_ascii_case("Claude")) {
-                            wfp::detect_claude_exes()
-                        } else {
-                            Vec::new()
-                        };
+                    let strict_claude_apps = wfp::detect_app_lock_exes(&services, &ai_store);
                     let _ = self.wfp.lock().unwrap().apply(
                         &targets,
                         &endpoints,
@@ -2146,6 +2171,7 @@ pub(crate) fn cli_mode() -> Option<i32> {
                             block_webrtc_udp: None,
                             strict_browser_udp_block: None,
                             block_cloudflare_cidrs: None,
+                            reload_ai_services: None,
                         },
                         Duration::from_secs(20),
                     ) {
@@ -2200,6 +2226,7 @@ pub(crate) fn cli_mode() -> Option<i32> {
                             block_webrtc_udp: None,
                             strict_browser_udp_block: None,
                             block_cloudflare_cidrs: None,
+                            reload_ai_services: None,
                         },
                         Duration::from_secs(20),
                     ) {
@@ -2271,6 +2298,7 @@ pub(crate) fn cli_mode() -> Option<i32> {
                             block_webrtc_udp: None,
                             strict_browser_udp_block: None,
                             block_cloudflare_cidrs: None,
+                            reload_ai_services: None,
                         },
                         Duration::from_secs(10),
                     ) {

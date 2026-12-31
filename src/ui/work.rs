@@ -68,10 +68,21 @@ pub(super) enum Field {
     MenuExt,
     MenuFilter,
     TrayFilter,
+    AiSvcDomains,
+    AiSvcCidrs,
+    AiSvcProcesses,
+    AiSvcLaunchExe,
+    AiSvcLaunchArgs,
+    AiNewName,
+    AiNewDomains,
+    AiNewCidrs,
+    AiNewProcesses,
+    AiNewLaunchExe,
+    AiNewLaunchArgs,
 }
 
 impl Field {
-    pub(super) const ALL: [Self; 31] = [
+    pub(super) const ALL: [Self; 42] = [
         Self::Url,
         Self::Sha,
         Self::Base,
@@ -103,6 +114,17 @@ impl Field {
         Self::MenuExt,
         Self::MenuFilter,
         Self::TrayFilter,
+        Self::AiSvcDomains,
+        Self::AiSvcCidrs,
+        Self::AiSvcProcesses,
+        Self::AiSvcLaunchExe,
+        Self::AiSvcLaunchArgs,
+        Self::AiNewName,
+        Self::AiNewDomains,
+        Self::AiNewCidrs,
+        Self::AiNewProcesses,
+        Self::AiNewLaunchExe,
+        Self::AiNewLaunchArgs,
     ];
 
     /// Поле со скрытым вводом.
@@ -144,6 +166,18 @@ impl Field {
             Self::MenuIcon => r"Необязательно: C:\путь\программа.exe,0 или файл .ico",
             Self::MenuFilter | Self::TrayFilter => "Часть названия или пути",
             Self::MenuExt => "Только для файлов: .txt; .md (пусто — все файлы)",
+            Self::AiSvcDomains | Self::AiNewDomains => {
+                "api.example.com, app.example.com (через запятую)"
+            }
+            Self::AiSvcCidrs | Self::AiNewCidrs => "203.0.113.0/24, 198.51.100.10 (необязательно)",
+            Self::AiSvcProcesses | Self::AiNewProcesses => "myapp.exe, helper.exe (необязательно)",
+            Self::AiSvcLaunchExe | Self::AiNewLaunchExe => {
+                r"C:\путь\к\программе.exe (необязательно)"
+            }
+            Self::AiSvcLaunchArgs | Self::AiNewLaunchArgs => {
+                "--proxy={proxy} (необязательно, без shell)"
+            }
+            Self::AiNewName => "Например: LM Studio, Kiro IDE, мой прокси-сервис",
         }
     }
 }
@@ -213,6 +247,14 @@ pub(super) enum VpnCmdWork {
     },
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum AiEnvTab {
+    #[default]
+    Services,
+    General,
+    Audit,
+}
+
 #[derive(Default)]
 pub(super) struct ClaudeEnvUi {
     pub desktop: claude_env::ClaudeDesktopInfo,
@@ -240,9 +282,17 @@ pub(super) struct ClaudeActionWork {
     pub refresh: bool,
 }
 
+struct FieldInputs([TextInput; Field::ALL.len()]);
+
+impl Default for FieldInputs {
+    fn default() -> Self {
+        Self(std::array::from_fn(|_| TextInput::default()))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Tools {
-    inputs: [TextInput; Field::ALL.len()],
+    inputs: FieldInputs,
     ai_initialized: bool,
     pub adapters: Vec<network::Adapter>,
     adapter_sample: Option<Instant>,
@@ -285,6 +335,14 @@ pub(super) struct Tools {
     pub ks: KillSwitchUi,
     pub vpn: VpnUi,
     pub claude: ClaudeEnvUi,
+    pub ai_services: crate::ai_services::AiServicesStore,
+    pub ai_env_tab: AiEnvTab,
+    pub ai_selected_service: String,
+    pub ai_adding_custom: bool,
+    pub svc_chromium_flags: bool,
+    pub new_svc_enable: bool,
+    pub new_svc_app_lock: bool,
+    pub new_svc_chromium_flags: bool,
     pub integrations: Option<integrations::IntegrationSnapshot>,
     pub integrations_checked_at: Option<Instant>,
     pub integrations_job: Option<Receiver<io::Result<integrations::IntegrationSnapshot>>>,
@@ -389,11 +447,57 @@ impl Tools {
             self.vpn.singbox_exe =
                 vpn::core_bin::locate_singbox(store.custom_singbox_path.as_deref());
             self.vpn.store = store;
+            self.ai_services = crate::ai_services::AiServicesStore::load_from(&dir);
         } else {
             self.set(Field::VpnPort, &vpn::DEFAULT_LOCAL_PROXY_PORT.to_string());
         }
+        if self.ai_selected_service.is_empty() {
+            self.ai_selected_service = "Claude".into();
+        }
+        self.new_svc_enable = true;
+        self.sync_selected_service_fields();
         let cc_path = claude_env::claude_code_settings_path();
         self.claude.code = claude_env::read_claude_code_status(&cc_path);
+    }
+
+    pub(super) fn set_ai_env_tab(&mut self, tab: u8) {
+        self.ai_env_tab = match tab {
+            1 => AiEnvTab::General,
+            2 => AiEnvTab::Audit,
+            _ => AiEnvTab::Services,
+        };
+    }
+
+    pub(super) fn select_ai_service(&mut self, key: String) {
+        self.ai_selected_service = key;
+        self.ai_adding_custom = false;
+        self.sync_selected_service_fields();
+    }
+
+    pub(super) fn sync_selected_service_fields(&mut self) {
+        let key = self.ai_selected_service.clone();
+        if let Some(c) = self.ai_services.find_custom(&key).cloned() {
+            self.set(Field::AiSvcDomains, &c.domains.join(", "));
+            self.set(Field::AiSvcCidrs, &c.cidrs.join(", "));
+            self.set(Field::AiSvcProcesses, &c.processes.join(", "));
+            self.set(Field::AiSvcLaunchExe, &c.launch_exe);
+            self.set(Field::AiSvcLaunchArgs, &c.launch_args);
+            self.svc_chromium_flags = c.chromium_proxy_flags;
+        } else if let Some(ov) = self.ai_services.overrides.get(&key).cloned() {
+            self.set(Field::AiSvcDomains, &ov.extra_domains.join(", "));
+            self.set(Field::AiSvcCidrs, &ov.extra_cidrs.join(", "));
+            self.set(Field::AiSvcProcesses, &ov.extra_processes.join(", "));
+            self.set(Field::AiSvcLaunchExe, &ov.launch_exe);
+            self.set(Field::AiSvcLaunchArgs, &ov.launch_args);
+            self.svc_chromium_flags = ov.chromium_proxy_flags;
+        } else {
+            self.set(Field::AiSvcDomains, "");
+            self.set(Field::AiSvcCidrs, "");
+            self.set(Field::AiSvcProcesses, "");
+            self.set(Field::AiSvcLaunchExe, "");
+            self.set(Field::AiSvcLaunchArgs, "");
+            self.svc_chromium_flags = false;
+        }
     }
 
     /// Поле изменено пользователем. `true`, если от этого устарел черновик или фильтр.
@@ -407,19 +511,19 @@ impl Tools {
     }
 
     pub(super) fn input(&self, field: Field) -> &TextInput {
-        &self.inputs[field as usize]
+        &self.inputs.0[field as usize]
     }
 
     pub(super) fn input_mut(&mut self, field: Field) -> &mut TextInput {
-        &mut self.inputs[field as usize]
+        &mut self.inputs.0[field as usize]
     }
 
     pub(super) fn get(&self, field: Field) -> String {
-        self.inputs[field as usize].text.trim().to_owned()
+        self.inputs.0[field as usize].text.trim().to_owned()
     }
 
     pub(super) fn set(&mut self, field: Field, value: &str) {
-        self.inputs[field as usize].set(value);
+        self.inputs.0[field as usize].set(value);
     }
 
     pub(super) fn channel_label(&self) -> String {
@@ -599,7 +703,7 @@ impl App {
                 let opts = labels
                     .iter()
                     .map(|(text, ch)| (text.as_str(), *ch == self.tools.channel_choice));
-                if let Some(idx) = select_popup(self.hwnd, self.button(action), opts) {
+                if let Some(idx) = self.popup_for(action, opts) {
                     self.tools.channel_choice = labels[idx].1;
                 }
             }
@@ -610,7 +714,7 @@ impl App {
                     .iter()
                     .zip(labels)
                     .map(|(&s, label)| (label, s == self.tools.speed_limit_mib));
-                if let Some(idx) = select_popup(self.hwnd, self.button(action), opts) {
+                if let Some(idx) = self.popup_for(action, opts) {
                     self.tools.speed_limit_mib = speeds[idx];
                     if let Some(job) = &self.tools.download {
                         job.control.set_limit_bps(speeds[idx] * 1024 * 1024);
@@ -655,7 +759,7 @@ impl App {
                     })
                     .collect();
                 let opts = choices.iter().map(|(label, _)| (label.as_str(), false));
-                if let Some(idx) = select_popup(self.hwnd, self.button(action), opts) {
+                if let Some(idx) = self.popup_for(action, opts) {
                     let adapter = &self.tools.adapters[idx];
                     let prev = self.tools.channel_store.get(adapter.id).cloned();
                     let next_wan = !prev.as_ref().is_some_and(|c| c.independent_wan);
@@ -702,7 +806,7 @@ impl App {
                         (diag::SqmProfile::Cake.label(), false),
                         (diag::SqmProfile::FqCodel.label(), false),
                     ];
-                    match select_popup(self.hwnd, self.button(action), opts.into_iter()) {
+                    match self.popup_for(action, opts.into_iter()) {
                         Some(0) => 1,
                         Some(1) => 2,
                         _ => return Ok(()),
@@ -833,7 +937,7 @@ impl App {
                     ));
                 }
                 let opts = choices.iter().map(|(label, _, _)| (label.as_str(), false));
-                if let Some(idx) = select_popup(self.hwnd, self.button(action), opts) {
+                if let Some(idx) = self.popup_for(action, opts) {
                     let (_, release, path) = &choices[idx];
                     self.tools.set(Field::Release, release);
                     self.tools.template = Some(ai::Template::read(path, release)?);
@@ -900,8 +1004,7 @@ impl App {
                         self.tools.strategy_target == ai::StrategyTarget::ZapretV1,
                     ),
                 ];
-                if let Some(idx) = select_popup(self.hwnd, self.button(action), options.into_iter())
-                {
+                if let Some(idx) = self.popup_for(action, options.into_iter()) {
                     self.tools.strategy_target = [
                         ai::StrategyTarget::Auto,
                         ai::StrategyTarget::ZapretV2,
@@ -977,7 +1080,7 @@ impl App {
                 let options = proxy::Browser::ALL
                     .iter()
                     .map(|&browser| (browser.label(), browser == self.tools.browser));
-                if let Some(index) = select_popup(self.hwnd, self.button(action), options) {
+                if let Some(index) = self.popup_for(action, options) {
                     self.tools.browser = proxy::Browser::ALL[index];
                 }
             }
@@ -1077,7 +1180,25 @@ impl App {
             | Action::ClaudeLaunchDesktop
             | Action::ClaudeRepairShortcuts
             | Action::ClaudeOpenConfigDir
-            | Action::ClaudeToggleMode => self.command_claude_env(action)?,
+            | Action::ClaudeToggleMode
+            | Action::ClaudeRefreshStatus
+            | Action::AiEnvQuickToggle
+            | Action::AiEnvPickVpnProfile
+            | Action::AiEnvPickService
+            | Action::AiSvcToggleEnabled
+            | Action::AiSvcToggleAppLock
+            | Action::AiSvcToggleAutoFreeze
+            | Action::AiSvcToggleChromiumFlags
+            | Action::AiSvcSaveConfig
+            | Action::AiSvcLaunchProxy
+            | Action::AiSvcExportJson
+            | Action::AiSvcResetOrDelete
+            | Action::AiNewToggleForm
+            | Action::AiNewToggleEnable
+            | Action::AiNewToggleAppLock
+            | Action::AiNewToggleChromiumFlags
+            | Action::AiNewCreate
+            | Action::AiNewImportJson => self.command_claude_env(action)?,
             Action::KsToggleGuard
             | Action::KsPause
             | Action::KsUnpause
@@ -1106,8 +1227,7 @@ impl App {
         unsafe {
             let active =
                 self.tools.ks.state.is_guard_active || self.tools.ks.state.vpn_managed_running;
-            let need =
-                matches!(self.page, Page::KillSwitch | Page::Vpn | Page::ClaudeEnv) || active;
+            let need = matches!(self.page, Page::KillSwitch | Page::Vpn | Page::AiEnv) || active;
             if need && self.visible() {
                 SetTimer(self.hwnd, KILLSWITCH_TIMER, 1000, None);
             } else if !active {
@@ -1241,16 +1361,7 @@ impl App {
         }
     }
 
-    pub(super) fn toggle_ks_service(&mut self, idx: usize) -> io::Result<()> {
-        let Some(svc) = killswitch::domains::SERVICES.get(idx) else {
-            return Ok(());
-        };
-        let mut active: Vec<String> = self.tools.ks.config.services.clone();
-        if let Some(pos) = active.iter().position(|k| k == svc.key) {
-            active.remove(pos);
-        } else {
-            active.push(svc.key.to_owned());
-        }
+    pub(super) fn apply_ks_services_list(&mut self, active: Vec<String>) -> io::Result<()> {
         let normalized = killswitch::domains::normalize_service_keys(&active);
         self.tools.ks.config.services = normalized.clone();
         self.tools.ks.state.enabled_services = normalized.clone();
@@ -1269,6 +1380,7 @@ impl App {
                         block_webrtc_udp: None,
                         strict_browser_udp_block: None,
                         block_cloudflare_cidrs: None,
+                        reload_ai_services: Some(true),
                     },
                     Duration::from_secs(20),
                 )?;
@@ -1281,6 +1393,48 @@ impl App {
             })?);
         }
         Ok(())
+    }
+
+    pub(super) fn notify_daemon_ai_services_changed(&mut self) -> io::Result<()> {
+        let data_dir = profiles::data_dir()?;
+        if killswitch::is_daemon_alive(&data_dir) && self.tools.ks.cmd_job.is_none() {
+            self.tools.ks.cmd_job = Some(spawn(self.hwnd, 8, move || {
+                let resp = killswitch::send_command(
+                    &data_dir,
+                    killswitch::Command::Configure {
+                        services: None,
+                        auto_freeze: None,
+                        custom_vpn_endpoint: None,
+                        custom_domains: None,
+                        block_webrtc_udp: None,
+                        strict_browser_udp_block: None,
+                        block_cloudflare_cidrs: None,
+                        reload_ai_services: Some(true),
+                    },
+                    Duration::from_secs(20),
+                )?;
+                Ok(KsCmdWork {
+                    message: resp.message,
+                    error: !resp.success,
+                    state: resp.state,
+                    sync_vpn_field: false,
+                })
+            })?);
+        }
+        Ok(())
+    }
+
+    pub(super) fn toggle_ks_service(&mut self, idx: usize) -> io::Result<()> {
+        let Some(svc) = killswitch::domains::SERVICES.get(idx) else {
+            return Ok(());
+        };
+        let mut active: Vec<String> = self.tools.ks.config.services.clone();
+        if let Some(pos) = active.iter().position(|k| k == svc.key) {
+            active.remove(pos);
+        } else {
+            active.push(svc.key.to_owned());
+        }
+        self.apply_ks_services_list(active)
     }
 
     pub(super) fn disable_ks_sync(&mut self) -> io::Result<()> {
@@ -1360,7 +1514,7 @@ impl App {
                     ("1 час", 3600),
                 ];
                 let labels = opts.iter().map(|(l, _)| (*l, false));
-                let Some(idx) = select_popup(self.hwnd, self.button(action), labels) else {
+                let Some(idx) = self.popup_for(action, labels) else {
                     return Ok(());
                 };
                 let seconds = opts[idx].1;
@@ -1433,6 +1587,7 @@ impl App {
                                 block_webrtc_udp: None,
                                 strict_browser_udp_block: None,
                                 block_cloudflare_cidrs: None,
+                                reload_ai_services: None,
                             },
                             Duration::from_secs(20),
                         )?;
@@ -1509,6 +1664,7 @@ impl App {
                                 block_webrtc_udp: Some(next),
                                 strict_browser_udp_block: None,
                                 block_cloudflare_cidrs: None,
+                                reload_ai_services: None,
                             },
                             Duration::from_secs(20),
                         )?;
@@ -1538,6 +1694,7 @@ impl App {
                                 block_webrtc_udp: None,
                                 strict_browser_udp_block: Some(next),
                                 block_cloudflare_cidrs: None,
+                                reload_ai_services: None,
                             },
                             Duration::from_secs(20),
                         )?;
@@ -1567,6 +1724,7 @@ impl App {
                                 block_webrtc_udp: None,
                                 strict_browser_udp_block: None,
                                 block_cloudflare_cidrs: Some(next),
+                                reload_ai_services: None,
                             },
                             Duration::from_secs(20),
                         )?;
@@ -1596,6 +1754,7 @@ impl App {
                                 block_webrtc_udp: None,
                                 strict_browser_udp_block: None,
                                 block_cloudflare_cidrs: None,
+                                reload_ai_services: None,
                             },
                             Duration::from_secs(10),
                         )?;
@@ -3123,11 +3282,9 @@ impl App {
                     .iter()
                     .map(|f| (format!("Конвертировать в .{f}"), false))
                     .collect();
-                let Some(idx) = select_popup(
-                    self.hwnd,
-                    self.button(action),
-                    labels.iter().map(|(l, b)| (l.as_str(), *b)),
-                ) else {
+                let Some(idx) =
+                    self.popup_for(action, labels.iter().map(|(l, b)| (l.as_str(), *b)))
+                else {
                     return Ok(());
                 };
                 let target_ext = formats[idx].clone();
@@ -3160,11 +3317,9 @@ impl App {
                         )
                     })
                     .collect();
-                let Some(idx) = select_popup(
-                    self.hwnd,
-                    self.button(action),
-                    labels.iter().map(|(l, b)| (l.as_str(), *b)),
-                ) else {
+                let Some(idx) =
+                    self.popup_for(action, labels.iter().map(|(l, b)| (l.as_str(), *b)))
+                else {
                     return Ok(());
                 };
                 integrations::filee::install_context_menu_preset(
@@ -3282,6 +3437,7 @@ impl App {
                         block_webrtc_udp: None,
                         strict_browser_udp_block: None,
                         block_cloudflare_cidrs: None,
+                        reload_ai_services: None,
                     },
                     Duration::from_secs(20),
                 )?;
@@ -3440,10 +3596,9 @@ impl App {
 
     fn flush_routed_dns_cache(&self) {
         let services: BTreeSet<String> = self.tools.ks.config.services.iter().cloned().collect();
-        let all_domains = killswitch::domains::all_routed_domains(
-            &services,
-            &self.tools.ks.config.custom_domains,
-        );
+        let mut custom = self.tools.ks.config.custom_domains.clone();
+        custom.extend(self.tools.ai_services.extra_domains_for_enabled(&services));
+        let all_domains = killswitch::domains::all_routed_domains(&services, &custom);
         let _ = killswitch::net::flush_dns_cache_for_domains(&all_domains);
     }
 
@@ -3495,6 +3650,14 @@ impl App {
         }
         let server_ips: Vec<String> = server_ip_set.into_iter().collect();
         let services: BTreeSet<String> = self.tools.ks.config.services.iter().cloned().collect();
+        let mut merged_custom_domains = self.tools.ks.config.custom_domains.clone();
+        merged_custom_domains.extend(self.tools.ai_services.extra_domains_for_enabled(&services));
+        let extra_cidrs: Vec<String> = self
+            .tools
+            .ai_services
+            .extra_cidrs_for_enabled(&services)
+            .into_iter()
+            .collect();
         let mode = self.tools.vpn.store.routing_mode;
         let routed_ipv4_addrs: Vec<String> = if mode == vpn::TunnelRoutingMode::SplitTun {
             let mut host_set = BTreeSet::<String>::new();
@@ -3504,7 +3667,7 @@ impl App {
             for h in killswitch::domains::split_tun_extra_hosts(&services) {
                 host_set.insert(h.to_owned());
             }
-            for dom in &self.tools.ks.config.custom_domains {
+            for dom in &merged_custom_domains {
                 host_set.insert(dom.clone());
             }
             let names: Vec<String> = host_set.into_iter().collect();
@@ -3520,7 +3683,8 @@ impl App {
             mode,
             local_port: port,
             services: &services,
-            custom_domains: &self.tools.ks.config.custom_domains,
+            custom_domains: &merged_custom_domains,
+            extra_cidrs: &extra_cidrs,
             server_ips: &server_ips,
             routed_ipv4_addrs: &routed_ipv4_addrs,
             physical_dns_ipv4: killswitch::net::primary_physical_dns_ipv4(),
@@ -3657,7 +3821,7 @@ impl App {
                 let opts = vpn::TunnelRoutingMode::ALL
                     .iter()
                     .map(|m| (m.label(), *m == self.tools.vpn.store.routing_mode));
-                if let Some(idx) = select_popup(self.hwnd, self.button(action), opts) {
+                if let Some(idx) = self.popup_for(action, opts) {
                     self.tools.vpn.store.routing_mode = vpn::TunnelRoutingMode::ALL[idx];
                     self.tools.vpn.store.save_to(&data_dir)?;
                 }
@@ -4014,6 +4178,359 @@ impl App {
                     })
                 })?);
                 self.feedback = Some((false, "Проверяем ярлыки Claude Desktop…".into()));
+            }
+            Action::ClaudeRefreshStatus => {
+                let cc_path = claude_env::claude_code_settings_path();
+                self.tools.claude.code = claude_env::read_claude_code_status(&cc_path);
+                self.tools.ks.last_ip_key.clear();
+                self.tools.ks.last_ip_fetch = None;
+                self.refresh_killswitch(true);
+                self.refresh_claude_env(false);
+                let target_proxy = self.tools.vpn.store.local_proxy_url();
+                let st_label = match self.tools.claude.code.proxy_bind_state(&target_proxy) {
+                    claude_env::ProxyBindState::MatchedCurrent => {
+                        format!("Прокси Такта ({target_proxy}) уже привязан в settings.json.")
+                    }
+                    claude_env::ProxyBindState::MatchedLegacy => format!(
+                        "Прокси {target_proxy} найден, но запись устарела (ALL_PROXY или нет no_proxy)."
+                    ),
+                    claude_env::ProxyBindState::Different => format!(
+                        "В settings.json указан другой прокси: {}.",
+                        self.tools
+                            .claude
+                            .code
+                            .proxy_url
+                            .as_deref()
+                            .unwrap_or("неизвестно")
+                    ),
+                    claude_env::ProxyBindState::Unset => {
+                        "Прокси в settings.json сейчас не задан.".into()
+                    }
+                };
+                self.feedback = Some((false, format!("Статус обновлён. {st_label}")));
+            }
+            Action::AiEnvQuickToggle => {
+                let vpn_on = self.vpn_is_connected_any();
+                let ks_on = self.tools.ks.state.is_guard_active;
+                if vpn_on && ks_on {
+                    self.disconnect_vpn_sync()?;
+                    self.disable_ks_sync()?;
+                    self.feedback = Some((
+                        false,
+                        "Среда ИИ выключена: VPN отключён, правила Kill Switch сняты.".into(),
+                    ));
+                } else if !vpn_on {
+                    if self.tools.vpn.singbox_exe.is_none() {
+                        return Err(io::Error::other(
+                            "Сначала скачайте sing-box в разделе «VPN и туннель» или вкладке «Общие настройки».",
+                        ));
+                    }
+                    if self.tools.vpn.store.active_profile().is_none() {
+                        return Err(io::Error::other(
+                            "Сначала добавьте профиль VPN в разделе «VPN и туннель».",
+                        ));
+                    }
+                    if !self.tools.vpn.store.auto_killswitch {
+                        self.tools.vpn.store.auto_killswitch = true;
+                        let data_dir = profiles::data_dir()?;
+                        self.tools.vpn.store.save_to(&data_dir)?;
+                    }
+                    self.start_active_vpn_connection()?;
+                } else {
+                    self.command_killswitch(Action::KsToggleGuard)?;
+                }
+            }
+            Action::AiEnvPickVpnProfile => {
+                if self.tools.vpn.store.profiles.is_empty() {
+                    return Ok(());
+                }
+                let labels: Vec<(String, bool)> = self
+                    .tools
+                    .vpn
+                    .store
+                    .profiles
+                    .iter()
+                    .map(|p| {
+                        let ping = p
+                            .last_ping_ms
+                            .map_or_else(|| "—".into(), |ms| format!("{ms} мс"));
+                        let selected = self.tools.vpn.store.active_profile_id.as_deref()
+                            == Some(p.id.as_str());
+                        (
+                            format!("{} [{}] · {ping}", p.name, p.protocol.label()),
+                            selected,
+                        )
+                    })
+                    .collect();
+                if let Some(idx) =
+                    self.popup_for(action, labels.iter().map(|(l, b)| (l.as_str(), *b)))
+                {
+                    let id = self.tools.vpn.store.profiles[idx].id.clone();
+                    let name = self.tools.vpn.store.profiles[idx].name.clone();
+                    self.tools.vpn.store.active_profile_id = Some(id);
+                    let data_dir = profiles::data_dir()?;
+                    self.tools.vpn.store.save_to(&data_dir)?;
+                    self.feedback = Some((false, format!("Выбран профиль VPN: {name}.")));
+                }
+            }
+            Action::AiEnvPickService => {
+                let keys = self.tools.ai_services.all_service_keys();
+                let labels: Vec<(String, bool)> = keys
+                    .iter()
+                    .map(|k| {
+                        let on = self.tools.ks.config.services.iter().any(|s| s == k);
+                        let mark = if on { "● " } else { "○ " };
+                        (
+                            format!("{mark}{}", self.tools.ai_services.service_title(k)),
+                            *k == self.tools.ai_selected_service,
+                        )
+                    })
+                    .collect();
+                if let Some(idx) =
+                    self.popup_for(action, labels.iter().map(|(l, b)| (l.as_str(), *b)))
+                {
+                    self.tools.select_ai_service(keys[idx].clone());
+                }
+            }
+            Action::AiSvcToggleEnabled => {
+                let key = self.tools.ai_selected_service.clone();
+                let mut active = self.tools.ks.config.services.clone();
+                if let Some(pos) = active.iter().position(|k| k == &key) {
+                    active.remove(pos);
+                } else {
+                    active.push(key.clone());
+                }
+                self.apply_ks_services_list(active)?;
+            }
+            Action::AiSvcToggleAppLock => {
+                let key = self.tools.ai_selected_service.clone();
+                let next = !self.tools.ai_services.effective_app_lock(&key);
+                if let Some(c) = self.tools.ai_services.find_custom_mut(&key) {
+                    c.app_lock = next;
+                } else {
+                    self.tools.ai_services.override_mut(&key).app_lock = Some(next);
+                    self.tools.ai_services.prune_empty_override(&key);
+                }
+                let data_dir = profiles::data_dir()?;
+                self.tools.ai_services.save_to(&data_dir)?;
+                self.notify_daemon_ai_services_changed()?;
+                self.feedback = Some((
+                    false,
+                    format!(
+                        "WFP App-Lock для «{}» {}.",
+                        self.tools.ai_services.service_title(&key),
+                        if next {
+                            "включён"
+                        } else {
+                            "выключен"
+                        }
+                    ),
+                ));
+            }
+            Action::AiSvcToggleAutoFreeze => {
+                let key = self.tools.ai_selected_service.clone();
+                let next = !self.tools.ai_services.effective_auto_freeze(&key, true);
+                if let Some(c) = self.tools.ai_services.find_custom_mut(&key) {
+                    c.auto_freeze = next;
+                } else {
+                    self.tools.ai_services.override_mut(&key).auto_freeze = Some(next);
+                    self.tools.ai_services.prune_empty_override(&key);
+                }
+                let data_dir = profiles::data_dir()?;
+                self.tools.ai_services.save_to(&data_dir)?;
+                self.feedback = Some((
+                    false,
+                    format!(
+                        "Авто-заморозка для «{}» {}.",
+                        self.tools.ai_services.service_title(&key),
+                        if next {
+                            "включена"
+                        } else {
+                            "выключена"
+                        }
+                    ),
+                ));
+            }
+            Action::AiSvcToggleChromiumFlags => {
+                self.tools.svc_chromium_flags = !self.tools.svc_chromium_flags;
+            }
+            Action::AiSvcSaveConfig => {
+                let key = self.tools.ai_selected_service.clone();
+                let domains_list = killswitch::domains::normalize_custom_domains(&[self
+                    .tools
+                    .get(Field::AiSvcDomains)]);
+                let cidrs_list =
+                    crate::ai_services::normalize_cidrs(&self.tools.get(Field::AiSvcCidrs));
+                let procs_list = crate::ai_services::normalize_process_names(
+                    &self.tools.get(Field::AiSvcProcesses),
+                );
+                let launch_exe = self
+                    .tools
+                    .get(Field::AiSvcLaunchExe)
+                    .trim()
+                    .trim_matches('"')
+                    .to_owned();
+                let launch_args = self.tools.get(Field::AiSvcLaunchArgs).trim().to_owned();
+                let chromium_flags = self.tools.svc_chromium_flags;
+
+                if let Some(c) = self.tools.ai_services.find_custom_mut(&key) {
+                    c.domains = domains_list;
+                    c.cidrs = cidrs_list;
+                    c.processes = procs_list;
+                    c.launch_exe = launch_exe;
+                    c.launch_args = launch_args;
+                    c.chromium_proxy_flags = chromium_flags;
+                } else {
+                    let ov = self.tools.ai_services.override_mut(&key);
+                    ov.extra_domains = domains_list;
+                    ov.extra_cidrs = cidrs_list;
+                    ov.extra_processes = procs_list;
+                    ov.launch_exe = launch_exe;
+                    ov.launch_args = launch_args;
+                    ov.chromium_proxy_flags = chromium_flags;
+                    self.tools.ai_services.prune_empty_override(&key);
+                }
+                let data_dir = profiles::data_dir()?;
+                self.tools.ai_services.save_to(&data_dir)?;
+                self.tools.sync_selected_service_fields();
+                self.notify_daemon_ai_services_changed()?;
+                self.feedback = Some((
+                    false,
+                    format!(
+                        "Конфигурация сервиса «{}» сохранена.",
+                        self.tools.ai_services.service_title(&key)
+                    ),
+                ));
+            }
+            Action::AiSvcLaunchProxy => {
+                let key = self.tools.ai_selected_service.clone();
+                let (exe, args, chromium_flags) = self.tools.ai_services.launch_spec(&key);
+                let proxy = self.tools.vpn.store.local_proxy_url();
+                crate::ai_services::launch_service_via_proxy(exe, args, chromium_flags, &proxy)?;
+                self.feedback = Some((
+                    false,
+                    format!(
+                        "Запущен «{}» через прокси {proxy}.",
+                        self.tools.ai_services.service_title(&key)
+                    ),
+                ));
+            }
+            Action::AiSvcExportJson => {
+                let key = self.tools.ai_selected_service.clone();
+                let json = self.tools.ai_services.export_service_json(&key)?;
+                chrome::set_clipboard(&json);
+                self.feedback = Some((
+                    false,
+                    format!(
+                        "JSON-конфиг сервиса «{}» скопирован в буфер обмена.",
+                        self.tools.ai_services.service_title(&key)
+                    ),
+                ));
+            }
+            Action::AiSvcResetOrDelete => {
+                let key = self.tools.ai_selected_service.clone();
+                let data_dir = profiles::data_dir()?;
+                if self.tools.ai_services.is_custom(&key) {
+                    let title = self.tools.ai_services.service_title(&key);
+                    self.tools.ai_services.custom.retain(|c| c.key != key);
+                    self.tools.ai_services.save_to(&data_dir)?;
+                    let mut active = self.tools.ks.config.services.clone();
+                    active.retain(|k| k != &key);
+                    self.apply_ks_services_list(active)?;
+                    self.tools.select_ai_service("Claude".into());
+                    self.feedback = Some((false, format!("Сервис «{title}» удалён.")));
+                } else {
+                    self.tools.ai_services.overrides.remove(&key);
+                    self.tools.ai_services.save_to(&data_dir)?;
+                    self.tools.sync_selected_service_fields();
+                    self.notify_daemon_ai_services_changed()?;
+                    self.feedback = Some((
+                        false,
+                        format!(
+                            "Дополнительные настройки «{}» сброшены.",
+                            self.tools.ai_services.service_title(&key)
+                        ),
+                    ));
+                }
+            }
+            Action::AiNewToggleForm => {
+                self.tools.ai_adding_custom = !self.tools.ai_adding_custom;
+            }
+            Action::AiNewToggleEnable => {
+                self.tools.new_svc_enable = !self.tools.new_svc_enable;
+            }
+            Action::AiNewToggleAppLock => {
+                self.tools.new_svc_app_lock = !self.tools.new_svc_app_lock;
+            }
+            Action::AiNewToggleChromiumFlags => {
+                self.tools.new_svc_chromium_flags = !self.tools.new_svc_chromium_flags;
+            }
+            Action::AiNewCreate => {
+                let title = self.tools.get(Field::AiNewName).trim().to_owned();
+                if title.is_empty() {
+                    return Err(io::Error::other("Укажите название нового сервиса ИИ."));
+                }
+                let key =
+                    crate::ai_services::make_custom_key(&title, &self.tools.ai_services.custom);
+                let svc = crate::ai_services::CustomAiService {
+                    key: key.clone(),
+                    badge: crate::ai_services::make_badge(&title),
+                    title: title.clone(),
+                    domains: killswitch::domains::normalize_custom_domains(&[self
+                        .tools
+                        .get(Field::AiNewDomains)]),
+                    cidrs: crate::ai_services::normalize_cidrs(&self.tools.get(Field::AiNewCidrs)),
+                    processes: crate::ai_services::normalize_process_names(
+                        &self.tools.get(Field::AiNewProcesses),
+                    ),
+                    app_lock: self.tools.new_svc_app_lock,
+                    auto_freeze: true,
+                    launch_exe: self
+                        .tools
+                        .get(Field::AiNewLaunchExe)
+                        .trim()
+                        .trim_matches('"')
+                        .to_owned(),
+                    launch_args: self.tools.get(Field::AiNewLaunchArgs).trim().to_owned(),
+                    chromium_proxy_flags: self.tools.new_svc_chromium_flags,
+                };
+                self.tools.ai_services.custom.push(svc);
+                let data_dir = profiles::data_dir()?;
+                self.tools.ai_services.save_to(&data_dir)?;
+                if self.tools.new_svc_enable {
+                    let mut active = self.tools.ks.config.services.clone();
+                    active.push(key.clone());
+                    self.apply_ks_services_list(active)?;
+                } else {
+                    self.notify_daemon_ai_services_changed()?;
+                }
+                for f in [
+                    Field::AiNewName,
+                    Field::AiNewDomains,
+                    Field::AiNewCidrs,
+                    Field::AiNewProcesses,
+                    Field::AiNewLaunchExe,
+                    Field::AiNewLaunchArgs,
+                ] {
+                    self.tools.set(f, "");
+                }
+                self.tools.new_svc_app_lock = false;
+                self.tools.new_svc_chromium_flags = false;
+                self.tools.select_ai_service(key);
+                self.feedback = Some((false, format!("Добавлен сервис ИИ: «{title}».")));
+            }
+            Action::AiNewImportJson => {
+                let raw = chrome::clipboard().ok_or_else(|| {
+                    io::Error::other("Буфер обмена пуст. Скопируйте JSON конфига сервиса.")
+                })?;
+                let svc = self.tools.ai_services.import_custom_service_json(&raw)?;
+                let data_dir = profiles::data_dir()?;
+                self.tools.ai_services.save_to(&data_dir)?;
+                let mut active = self.tools.ks.config.services.clone();
+                active.push(svc.key.clone());
+                self.apply_ks_services_list(active)?;
+                self.tools.select_ai_service(svc.key);
+                self.feedback = Some((false, format!("Импортирован сервис ИИ: «{}».", svc.title)));
             }
             Action::ClaudeToggleMode => {
                 let running = !self.tools.claude.desktop.running_pids.is_empty();

@@ -352,11 +352,19 @@ pub(crate) fn default_enabled_services() -> Vec<String> {
 }
 
 pub(crate) fn normalize_service_keys(keys: &[String]) -> Vec<String> {
-    SERVICES
+    let mut out: Vec<String> = SERVICES
         .iter()
         .filter(|s| keys.iter().any(|k| k.eq_ignore_ascii_case(s.key)))
         .map(|s| s.key.to_owned())
-        .collect()
+        .collect();
+    let mut custom_seen = BTreeSet::new();
+    for raw in keys {
+        let lower = raw.trim().to_ascii_lowercase();
+        if crate::ai_services::is_valid_custom_key(&lower) && custom_seen.insert(lower.clone()) {
+            out.push(lower);
+        }
+    }
+    out
 }
 
 fn selected_services(keys: &BTreeSet<String>) -> Vec<&'static AiService> {
@@ -777,6 +785,15 @@ mod tests {
 
         let gemini = static_cidrs(&BTreeSet::from(["Gemini".to_owned()]));
         assert!(gemini.contains("142.250.0.0/15"));
+
+        let normalized = normalize_service_keys(&[
+            "claude".into(),
+            "custom:my-tool".into(),
+            "CUSTOM:my-tool".into(),
+            "custom:../bad".into(),
+            "unknown".into(),
+        ]);
+        assert_eq!(normalized, vec!["Claude", "custom:my-tool"]);
         assert!(gemini.contains("2001:4860::/32"));
         assert!(!gemini.contains("104.16.0.0/13"));
 

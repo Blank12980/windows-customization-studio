@@ -27,6 +27,7 @@ pub(crate) struct GenOptions<'a> {
     pub local_port: u16,
     pub services: &'a BTreeSet<String>,
     pub custom_domains: &'a [String],
+    pub extra_cidrs: &'a [String],
     pub server_ips: &'a [String],
     pub routed_ipv4_addrs: &'a [String],
     pub physical_dns_ipv4: Option<Ipv4Addr>,
@@ -97,6 +98,14 @@ pub(crate) fn generate_singbox_config(opts: &GenOptions<'_>) -> Value {
             && public_dns_cidr.as_deref() != Some(c.as_str())
         {
             split_v4_set.insert(c);
+        }
+    }
+    for c in opts.extra_cidrs {
+        if is_ipv4_cidr(c)
+            && !server_v4_cidrs.contains(c)
+            && public_dns_cidr.as_deref() != Some(c.as_str())
+        {
+            split_v4_set.insert(c.clone());
         }
     }
     for ip in opts.routed_ipv4_addrs {
@@ -317,6 +326,7 @@ mod tests {
             local_port: 10809,
             services: &services,
             custom_domains: &custom,
+            extra_cidrs: &["198.51.100.0/24".to_owned()],
             server_ips: &["203.0.113.7".to_owned()],
             routed_ipv4_addrs: &routed_v4,
             physical_dns_ipv4: Some(Ipv4Addr::new(192, 168, 0, 1)),
@@ -340,6 +350,7 @@ mod tests {
         assert!(!route_addr.contains(&json!("104.16.0.0/13")));
         assert!(!route_addr.contains(&json!("172.64.0.0/13")));
         assert!(route_addr.contains(&json!("198.51.100.42/32")));
+        assert!(route_addr.contains(&json!("198.51.100.0/24")));
         assert!(!route_addr.contains(&json!("203.0.113.7/32")));
         assert!(
             !route_addr
@@ -407,6 +418,7 @@ mod tests {
             local_port: 10809,
             services: &BTreeSet::from(["Claude".to_owned()]),
             custom_domains: &[],
+            extra_cidrs: &[],
             server_ips: &["198.51.100.9".to_owned()],
             routed_ipv4_addrs: &[],
             physical_dns_ipv4: Some(Ipv4Addr::new(192, 168, 0, 1)),
@@ -429,6 +441,7 @@ mod tests {
             local_port: 10809,
             services: &BTreeSet::new(),
             custom_domains: &[],
+            extra_cidrs: &[],
             server_ips: &[],
             routed_ipv4_addrs: &[],
             physical_dns_ipv4: None,
@@ -446,6 +459,7 @@ mod tests {
             local_port: 10809,
             services: &BTreeSet::from(["Claude".to_owned()]),
             custom_domains: &[],
+            extra_cidrs: &[],
             server_ips: &["198.51.100.9".to_owned()],
             routed_ipv4_addrs: &[],
             physical_dns_ipv4: None,

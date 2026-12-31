@@ -2499,10 +2499,11 @@ impl App {
             }
             Event::Activate => {
                 let (x, y) = self.anchor(Target::Row(row));
-                select_popup_at(
-                    self.hwnd,
+                let min_w = self.scene.rect_of(Target::Row(row)).map_or(168.0, |r| r.w);
+                self.popup_at(
                     x,
                     y,
+                    min_w,
                     labels
                         .iter()
                         .enumerate()
@@ -3138,10 +3139,10 @@ impl App {
                     )
                 })
                 .collect();
-            let choice = select_popup_at(
-                self.hwnd,
+            let choice = self.popup_at(
                 x,
                 y,
+                220.0,
                 labels
                     .iter()
                     .map(|(label, present)| (label.as_str(), *present)),
@@ -3228,11 +3229,8 @@ impl App {
                     ("Средняя: 80% / 65%", 80, 65),
                     ("Сильная: 60% / 40%", 60, 40),
                 ];
-                let choice = select_popup(
-                    self.hwnd,
-                    self.button(action),
-                    presets.iter().map(|(label, ..)| (*label, false)),
-                );
+                let choice =
+                    self.popup_for(action, presets.iter().map(|(label, ..)| (*label, false)));
                 if let Some(index) = choice {
                     let fx = &mut self.effects.explorer;
                     (fx.enabled, fx.active, fx.inactive) =
@@ -3263,11 +3261,7 @@ impl App {
                     "Компактный стиль + XAML-индикаторы",
                     "Сбросить все эффекты",
                 ];
-                let choice = select_popup(
-                    self.hwnd,
-                    self.button(action),
-                    presets.iter().map(|l| (*l, false)),
-                );
+                let choice = self.popup_for(action, presets.iter().map(|l| (*l, false)));
                 if let Some(idx) = choice {
                     let tb = &mut self.effects.taskbar;
                     match idx {
@@ -3502,9 +3496,8 @@ impl App {
                     return Ok(());
                 };
                 let current = draft.command.scope;
-                let choice = select_popup(
-                    self.hwnd,
-                    self.button(action),
+                let choice = self.popup_for(
+                    action,
                     menu::Scope::ALL
                         .iter()
                         .map(|scope| (scope.label(), *scope == current)),
@@ -3520,9 +3513,8 @@ impl App {
                     return Ok(());
                 };
                 let current = draft.command.position;
-                let choice = select_popup(
-                    self.hwnd,
-                    self.button(action),
+                let choice = self.popup_for(
+                    action,
                     menu::Position::ALL
                         .iter()
                         .map(|position| (position.label(), *position == current)),

@@ -233,6 +233,62 @@ pub(crate) fn detect_claude_exes() -> Vec<PathBuf> {
     found
 }
 
+/// Возвращает все исполняемые файлы для `WFP App-Lock` согласно включённым сервисам и их настройкам.
+pub(crate) fn detect_app_lock_exes(
+    enabled: &BTreeSet<String>,
+    store: &crate::ai_services::AiServicesStore,
+) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut push_if_file = |p: PathBuf| {
+        if p.is_file() {
+            let key = p.to_string_lossy().to_ascii_lowercase();
+            if seen.insert(key) {
+                found.push(p);
+            }
+        }
+    };
+
+    if enabled.iter().any(|s| s.eq_ignore_ascii_case("Claude"))
+        && store.effective_app_lock("Claude")
+    {
+        for p in detect_claude_exes() {
+            push_if_file(p);
+        }
+    }
+
+    let locked_keys: BTreeSet<String> = enabled
+        .iter()
+        .filter(|k| store.effective_app_lock(k))
+        .cloned()
+        .collect();
+    if locked_keys.is_empty() {
+        return found;
+    }
+
+    for key in &locked_keys {
+        let (exe, _, _) = store.launch_spec(key);
+        let trimmed = exe.trim();
+        if !trimmed.is_empty() {
+            push_if_file(PathBuf::from(trimmed));
+        }
+    }
+
+    let procs = super::procs::snapshot_processes();
+    for info in procs.values() {
+        if let Some(cat) = super::procs::category_for_executable_path_with_store(&info.path, store)
+            && locked_keys.contains(&cat)
+        {
+            let p = PathBuf::from(&info.path);
+            if p.is_absolute() {
+                push_if_file(p);
+            }
+        }
+    }
+
+    found
+}
+
 use std::os::windows::process::CommandExt;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

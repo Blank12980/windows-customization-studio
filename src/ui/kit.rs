@@ -127,6 +127,8 @@ pub(super) enum Target {
     VpnPing(u16),
     ClaudeSwitch(u8),
     RestartService(u8),
+    AiEnvTab(u8),
+    AiServicePick(u16),
     /// Флажок параметра команды в редакторе меню.
     MenuOpt(u8),
     Thumb,

@@ -245,10 +245,21 @@ fn write_json_doc(path: &Path, doc: &JsonFileDoc) -> io::Result<()> {
     profiles::write_atomic(path, &bytes)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProxyBindState {
+    Unset,
+    MatchedCurrent,
+    MatchedLegacy,
+    Different,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ClaudeCodeStatus {
     pub switches: [bool; 7],
     pub proxy_url: Option<String>,
+    pub has_all_proxy: bool,
+    pub has_no_proxy_upper: bool,
+    pub has_no_proxy_lower: bool,
     pub has_custom_base_url: bool,
     pub error: Option<String>,
 }
@@ -260,6 +271,31 @@ impl ClaudeCodeStatus {
             .position(|&s| s == sw)
             .unwrap_or(0);
         self.switches[idx]
+    }
+
+    pub fn proxy_bind_state(&self, target_proxy: &str) -> ProxyBindState {
+        let Some(current) = self
+            .proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return ProxyBindState::Unset;
+        };
+        let norm = |s: &str| {
+            let trimmed = s.trim().trim_end_matches('/');
+            url::Url::parse(trimmed)
+                .map(|u| u.as_str().trim_end_matches('/').to_ascii_lowercase())
+                .unwrap_or_else(|_| trimmed.to_ascii_lowercase())
+        };
+        if norm(current) != norm(target_proxy) {
+            return ProxyBindState::Different;
+        }
+        if self.has_all_proxy || !self.has_no_proxy_upper || !self.has_no_proxy_lower {
+            ProxyBindState::MatchedLegacy
+        } else {
+            ProxyBindState::MatchedCurrent
+        }
     }
 }
 
@@ -292,6 +328,15 @@ pub(crate) fn read_claude_code_status(path: &Path) -> ClaudeCodeStatus {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    st.has_all_proxy = env_map.contains_key("ALL_PROXY") || env_map.contains_key("all_proxy");
+    st.has_no_proxy_upper = env_map
+        .get("NO_PROXY")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    st.has_no_proxy_lower = env_map
+        .get("no_proxy")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
     st.has_custom_base_url = env_map
         .get("ANTHROPIC_BASE_URL")
         .and_then(Value::as_str)
@@ -2165,8 +2210,57 @@ mod tests {
         assert!(!bound_env.contains_key("ALL_PROXY"));
         assert!(!bound_env.contains_key("all_proxy"));
 
+        assert_eq!(
+            read_claude_code_status(&file).proxy_bind_state("http://127.0.0.1:10809/"),
+            ProxyBindState::MatchedCurrent
+        );
+        assert_eq!(
+            read_claude_code_status(&file).proxy_bind_state("http://127.0.0.1:10810"),
+            ProxyBindState::Different
+        );
+        let mut legacy = read_json_doc(&file).unwrap();
+        let mut legacy_env = legacy
+            .root
+            .get("env")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap();
+        legacy_env.insert(
+            "ALL_PROXY".into(),
+            Value::String("http://127.0.0.1:10809".into()),
+        );
+        legacy.root.insert("env".into(), Value::Object(legacy_env));
+        write_json_doc(&file, &legacy).unwrap();
+        assert_eq!(
+            read_claude_code_status(&file).proxy_bind_state("http://127.0.0.1:10809"),
+            ProxyBindState::MatchedLegacy
+        );
+
+        let mut no_lower = read_json_doc(&file).unwrap();
+        let mut no_lower_env = no_lower
+            .root
+            .get("env")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap();
+        no_lower_env.remove("ALL_PROXY");
+        no_lower_env.remove("no_proxy");
+        no_lower
+            .root
+            .insert("env".into(), Value::Object(no_lower_env));
+        write_json_doc(&file, &no_lower).unwrap();
+        assert_eq!(
+            read_claude_code_status(&file).proxy_bind_state("http://127.0.0.1:10809"),
+            ProxyBindState::MatchedLegacy
+        );
+
         set_claude_code_proxy(&file, None).unwrap();
-        assert!(read_claude_code_status(&file).proxy_url.is_none());
+        let cleared_st = read_claude_code_status(&file);
+        assert!(cleared_st.proxy_url.is_none());
+        assert_eq!(
+            cleared_st.proxy_bind_state("http://127.0.0.1:10809"),
+            ProxyBindState::Unset
+        );
         let cleared_env = read_json_doc(&file)
             .unwrap()
             .root

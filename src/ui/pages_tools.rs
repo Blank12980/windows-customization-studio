@@ -2324,7 +2324,7 @@ impl App {
                     Target::Act(Action::ClaudeRestartAllUnproxied),
                 ))
             } else {
-                Some(("Открыть", Target::Go(Page::ClaudeEnv)))
+                Some(("Открыть", Target::Go(Page::AiEnv)))
             };
             ui.info_bar(
                 Severity::Warning,
@@ -2683,47 +2683,189 @@ impl App {
         }
     }
 
-    // ---- Среда Claude -------------------------------------------------------
+    // ---- Среда ИИ -----------------------------------------------------------
 
-    pub(super) fn page_claude_env(&self, ui: &mut Ui) {
+    pub(super) fn page_ai_env(&self, ui: &mut Ui) {
         let t = ui.t;
         let ce = &self.tools.claude;
         let desk = &ce.desktop;
+        let vpn_store = &self.tools.vpn.store;
+        let ks = &self.tools.ks;
+        let ks_st = &ks.state;
+        let vpn_on = self.vpn_is_connected_any();
+        let ks_on = ks_st.is_guard_active;
+        let ks_live = ks_st.is_firewall_live();
+        let all_keys = self.tools.ai_services.all_service_keys();
+        let enabled_count = ks.config.services.len();
+        let total_count = all_keys.len();
+        let sel_key = self.tools.ai_selected_service.as_str();
+        let sel_title = self.tools.ai_services.service_title(sel_key);
+        let sel_enabled = ks.config.services.iter().any(|k| k == sel_key);
+        let sel_is_custom = self.tools.ai_services.is_custom(sel_key);
+        let sel_is_claude = sel_key.eq_ignore_ascii_case("Claude");
+        let proxy_url = vpn_store.local_proxy_url();
 
-        let desk_summary = if desk.installed {
+        // 1. Hero-карточка готовности среды ИИ (1 клик)
+        let card = ui.card_begin();
+        let x = ui.x + 16.0;
+        let w = ui.w - 32.0;
+        let col = w / 3.0;
+        let y = ui.y + 16.0;
+
+        let vpn_val = if vpn_on {
+            "Подключён"
+        } else if vpn_store.profiles.is_empty() {
+            "Нет профиля"
+        } else {
+            "Отключён"
+        };
+        let vpn_note = vpn_store
+            .active_profile()
+            .map(|p| {
+                format!(
+                    "{} · {} · :{}",
+                    p.name,
+                    vpn_store.routing_mode.short_label(),
+                    vpn_store.local_proxy_port
+                )
+            })
+            .unwrap_or_else(|| "Добавьте конфиг во вкладке «Общие»".into());
+
+        let ks_val = if ks_st.is_paused {
+            "Пауза"
+        } else if ks_live {
+            "Активен"
+        } else if ks_on {
+            "Сбой WFP"
+        } else {
+            "Выключен"
+        };
+        let ks_note = if ks_live {
             format!(
-                "{} {} · процессов: {} · CLI: {}",
-                desk.install_kind.label(),
-                desk.version.as_deref().unwrap_or(""),
-                desk.running_pids.len(),
-                if desk.cli_path.is_some() {
-                    "найден"
-                } else {
-                    "не найден"
-                }
+                "{} правил WFP · {}",
+                ks_st.rule_count, ks_st.current_interface
             )
         } else {
-            format!(
-                "Claude Desktop не обнаружен · CLI: {}",
-                if desk.cli_path.is_some() {
-                    "найден"
-                } else {
-                    "не найден"
-                }
-            )
+            format!("Интерфейс: {}", ks_st.current_interface)
         };
-        ui.info_bar(
-            if desk.installed || desk.cli_path.is_some() {
-                Severity::Info
-            } else {
-                Severity::Warning
-            },
-            "Окружение Claude.",
-            &format!("{desk_summary}. Такт не модифицирует claude.exe и app.asar."),
-            None,
-            None,
-        );
 
+        let svc_val = format!("{enabled_count} из {total_count}");
+        let custom_cnt = self.tools.ai_services.custom.len();
+        let svc_note = if custom_cnt > 0 {
+            format!("Вкл. сервисов · своих: {custom_cnt}")
+        } else {
+            format!("Выбран: {sel_title}")
+        };
+
+        let mut max_h = 18.0f32;
+        for (i, (label, value, note)) in [
+            ("VPN-туннель", vpn_val.to_owned(), vpn_note),
+            ("Защита ИИ (WFP)", ks_val.to_owned(), ks_note),
+            ("Сервисы ИИ", svc_val, svc_note),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let cx = x + col * i as f32;
+            ui.text(
+                Rect::new(cx, y, col - 12.0, 16.0),
+                label,
+                Font::CAPTION,
+                t.text2,
+                Align::Left,
+            );
+            ui.text(
+                Rect::new(cx, y + 18.0, col - 12.0, 32.0),
+                value,
+                Font::SUBTITLE,
+                t.text,
+                Align::Left,
+            );
+            let h = ui.para(cx, y + 52.0, col - 12.0, note, Font::CAPTION, t.text2);
+            if h > max_h {
+                max_h = h;
+            }
+        }
+        ui.y = y + 52.0 + max_h + 12.0;
+        ui.hline(x, ui.y, w, t.divider);
+        ui.y += 12.0;
+
+        let saved_x = ui.x;
+        let saved_w = ui.w;
+        ui.x = x;
+        ui.w = w;
+        let quick_label = if vpn_on && ks_on {
+            "Отключить среду ИИ"
+        } else if vpn_on {
+            "Включить Kill Switch"
+        } else {
+            "Включить среду ИИ"
+        };
+        let profile_label = vpn_store
+            .active_profile()
+            .map(|p| format!("VPN: {} ▾", p.name))
+            .unwrap_or_else(|| "Нет профилей VPN".into());
+        let mode_label = format!("Режим: {} ▾", vpn_store.routing_mode.short_label());
+        self.form_buttons(
+            ui,
+            &[
+                (
+                    quick_label.into(),
+                    Some(if vpn_on && ks_on {
+                        icon::POWER
+                    } else {
+                        icon::SHIELD
+                    }),
+                    Target::Act(Action::AiEnvQuickToggle),
+                    if self.tools.ai_env_tab == crate::ui::work::AiEnvTab::Audit {
+                        Btn::Standard
+                    } else {
+                        Btn::Accent
+                    },
+                    self.enabled(Action::AiEnvQuickToggle),
+                ),
+                (
+                    profile_label,
+                    Some(icon::GLOBE),
+                    Target::Act(Action::AiEnvPickVpnProfile),
+                    Btn::Standard,
+                    self.enabled(Action::AiEnvPickVpnProfile),
+                ),
+                (
+                    mode_label,
+                    None,
+                    Target::Act(Action::VpnMode),
+                    Btn::Standard,
+                    true,
+                ),
+                (
+                    "Обновить статус".into(),
+                    Some(icon::REFRESH),
+                    Target::Act(Action::ClaudeRefreshStatus),
+                    Btn::Standard,
+                    self.enabled(Action::ClaudeRefreshStatus),
+                ),
+            ],
+        );
+        if self.tools.vpn.cmd_job.is_some() || ks.cmd_job.is_some() || ce.action_job.is_some() {
+            ui.progress(ui.x, ui.y + 2.0, ui.w, None);
+            ui.y += 12.0;
+        }
+        ui.x = saved_x;
+        ui.w = saved_w;
+        ui.card_end(card, t.card);
+        ui.y += t.card_gap();
+
+        // 2. Контекстные подсказки (показываются только когда есть действие)
+        if vpn_store.profiles.is_empty() {
+            ui.info_bar(
+                Severity::Info,
+                "Профили VPN ещё не добавлены.",
+                "Добавьте ссылку VLESS, WireGuard, Trojan, SOCKS5 или HTTP в разделе «VPN и туннель», чтобы включать среду ИИ одной кнопкой.",
+                Some(("Открыть VPN", Target::Go(Page::Vpn))),
+                None,
+            );
+        }
         if !ce.unproxied.is_empty() {
             let names: Vec<&str> = ce.unproxied.iter().map(|s| s.category.as_str()).collect();
             let any_auto = ce.unproxied.iter().any(|s| s.can_auto_restart);
@@ -2741,6 +2883,758 @@ impl App {
                 btn,
                 None,
             );
+        }
+        if desk.running_with_proxy_flag == Some(false)
+            && ks_live
+            && ks_st.vpn_managed_mode.as_deref() != Some("Full TUN")
+        {
+            ui.info_bar(
+                Severity::Warning,
+                "Claude Desktop запущен без --proxy-server.",
+                "В Split TUN WFP App-Lock блокирует загрузку MCP-расширений (uv/GitHub) и сторонних хостов из Claude.exe (ERR_NETWORK_ACCESS_DENIED).",
+                Some((
+                    "Через прокси Такта",
+                    Target::Act(Action::ClaudeRestartViaProxy),
+                )),
+                None,
+            );
+        }
+
+        // 3. Переключатель вкладок
+        ui.space(8.0);
+        let active_tab = self.tools.ai_env_tab;
+        self.segmented_card(
+            ui,
+            icon::TUNE,
+            "Разделы среды ИИ",
+            "Настраивайте каждый сервис отдельно, управляйте общими параметрами VPN/Kill Switch или проверяйте утечки.",
+            vec![
+                (
+                    "Сервисы ИИ".into(),
+                    Target::AiEnvTab(0),
+                    active_tab == crate::ui::work::AiEnvTab::Services,
+                ),
+                (
+                    "Общие настройки".into(),
+                    Target::AiEnvTab(1),
+                    active_tab == crate::ui::work::AiEnvTab::General,
+                ),
+                (
+                    "Аудит и система".into(),
+                    Target::AiEnvTab(2),
+                    active_tab == crate::ui::work::AiEnvTab::Audit,
+                ),
+            ],
+        );
+        ui.y += t.card_gap();
+
+        match active_tab {
+            crate::ui::work::AiEnvTab::Services => {
+                self.ai_env_tab_services(
+                    ui,
+                    &all_keys,
+                    sel_key,
+                    &sel_title,
+                    sel_enabled,
+                    sel_is_custom,
+                    sel_is_claude,
+                    &proxy_url,
+                );
+            }
+            crate::ui::work::AiEnvTab::General => {
+                self.ai_env_tab_general(ui);
+            }
+            crate::ui::work::AiEnvTab::Audit => {
+                self.ai_env_tab_audit(ui);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ai_env_tab_services(
+        &self,
+        ui: &mut Ui,
+        all_keys: &[String],
+        sel_key: &str,
+        sel_title: &str,
+        sel_enabled: bool,
+        sel_is_custom: bool,
+        sel_is_claude: bool,
+        proxy_url: &str,
+    ) {
+        let t = ui.t;
+        let ce = &self.tools.claude;
+        let desk = &ce.desktop;
+        let ks = &self.tools.ks;
+
+        // Выбор сервиса и добавление своего
+        ui.group("Сервис ИИ");
+        let pform = self.form_begin(ui);
+        let mark = if sel_enabled { "● " } else { "○ " };
+        let picker_buttons = vec![
+            (
+                format!("{mark}{sel_title} ▾"),
+                Some(icon::LIST),
+                Target::Act(Action::AiEnvPickService),
+                Btn::Standard,
+                true,
+            ),
+            (
+                if self.tools.ai_adding_custom {
+                    "Скрыть форму".into()
+                } else {
+                    "+ Добавить сервис".into()
+                },
+                Some(icon::ADD),
+                Target::Act(Action::AiNewToggleForm),
+                Btn::Standard,
+                true,
+            ),
+            (
+                "Импорт JSON".into(),
+                Some(icon::COPY),
+                Target::Act(Action::AiNewImportJson),
+                Btn::Standard,
+                true,
+            ),
+        ];
+        self.form_buttons(ui, &picker_buttons);
+
+        let chips: Vec<(String, Option<char>, Target, Btn, bool)> = all_keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| {
+                let on = ks.config.services.iter().any(|s| s == k);
+                let active = k == sel_key;
+                let badge = self.tools.ai_services.service_badge(k);
+                let short = if self.tools.ai_services.is_custom(k) {
+                    self.tools.ai_services.service_title(k)
+                } else {
+                    k.clone()
+                };
+                let label = format!("{} {} {}", if on { "●" } else { "○" }, badge, short);
+                (
+                    label,
+                    None,
+                    Target::AiServicePick(i as u16),
+                    if active { Btn::Standard } else { Btn::Subtle },
+                    true,
+                )
+            })
+            .collect();
+        self.form_buttons(ui, &chips);
+        self.caption_line(
+            ui,
+            "● — включён в VPN Split TUN и WFP Kill Switch. Выберите любой сервис ниже или добавьте свой конфиг.",
+        );
+        self.form_end(ui, pform);
+
+        // Форма создания своего сервиса
+        if self.tools.ai_adding_custom {
+            ui.group("Новый пользовательский сервис ИИ");
+            let nform = self.form_begin(ui);
+            self.form_field(ui, "Название сервиса", Field::AiNewName);
+            self.form_field(
+                ui,
+                "Домены (через запятую или пробел, без https://)",
+                Field::AiNewDomains,
+            );
+            self.form_field(ui, "IP / подсети CIDR (необязательно)", Field::AiNewCidrs);
+            self.form_field(
+                ui,
+                "Имена процессов .exe (необязательно, напр. kiro.exe)",
+                Field::AiNewProcesses,
+            );
+            self.form_field(
+                ui,
+                "Путь к .exe для запуска через прокси (необязательно)",
+                Field::AiNewLaunchExe,
+            );
+            self.form_field(
+                ui,
+                "Аргументы запуска (необязательно, поддерживается {proxy})",
+                Field::AiNewLaunchArgs,
+            );
+            self.form_buttons(
+                ui,
+                &[
+                    (
+                        format!(
+                            "Включить сразу: {}",
+                            if self.tools.new_svc_enable {
+                                "да"
+                            } else {
+                                "нет"
+                            }
+                        ),
+                        None,
+                        Target::Act(Action::AiNewToggleEnable),
+                        Btn::Standard,
+                        true,
+                    ),
+                    (
+                        format!(
+                            "WFP App-Lock: {}",
+                            if self.tools.new_svc_app_lock {
+                                "да"
+                            } else {
+                                "нет"
+                            }
+                        ),
+                        None,
+                        Target::Act(Action::AiNewToggleAppLock),
+                        Btn::Standard,
+                        true,
+                    ),
+                    (
+                        format!(
+                            "Флаги Chromium: {}",
+                            if self.tools.new_svc_chromium_flags {
+                                "да"
+                            } else {
+                                "нет"
+                            }
+                        ),
+                        None,
+                        Target::Act(Action::AiNewToggleChromiumFlags),
+                        Btn::Standard,
+                        true,
+                    ),
+                ],
+            );
+            self.form_buttons(
+                ui,
+                &[
+                    (
+                        "Создать сервис".into(),
+                        Some(icon::ADD),
+                        Target::Act(Action::AiNewCreate),
+                        Btn::Standard,
+                        true,
+                    ),
+                    (
+                        "Импорт JSON из буфера".into(),
+                        Some(icon::COPY),
+                        Target::Act(Action::AiNewImportJson),
+                        Btn::Standard,
+                        true,
+                    ),
+                    (
+                        "Отмена".into(),
+                        None,
+                        Target::Act(Action::AiNewToggleForm),
+                        Btn::Subtle,
+                        true,
+                    ),
+                ],
+            );
+            self.form_end(ui, nform);
+        }
+
+        // Карточка основных переключателей выбранного сервиса
+        ui.group(&format!("Параметры сервиса: {sel_title}"));
+        let app_lock_on = self.tools.ai_services.effective_app_lock(sel_key);
+        let auto_freeze_on = self.tools.ai_services.effective_auto_freeze(sel_key, true);
+        let start = ui.card_begin();
+        ui.setting_in(
+            Setting::new(
+                "Включён в туннель и Kill Switch",
+                "Домены и подсети сервиса идут через Split TUN и блокируются WFP вне VPN.",
+                Ctl::Toggle(sel_enabled, Target::Act(Action::AiSvcToggleEnabled)),
+            )
+            .icon(icon::SHIELD),
+            0.0,
+            false,
+        );
+        ui.setting_in(
+            Setting::new(
+                "Изоляция WFP App-Lock",
+                "Блокирует весь прямой TCP/UDP трафик процессов этого сервиса вне туннеля (для Claude Desktop нужен запуск через прокси Такта).",
+                Ctl::Toggle(app_lock_on, Target::Act(Action::AiSvcToggleAppLock)),
+            )
+            .icon(icon::LOCK),
+            0.0,
+            true,
+        );
+        ui.setting_in(
+            Setting::new(
+                "Авто-заморозка при обрыве VPN",
+                "Ставит GUI-процессы сервиса на паузу при падении туннеля (терминальные CLI не затрагиваются).",
+                Ctl::Toggle(auto_freeze_on, Target::Act(Action::AiSvcToggleAutoFreeze)),
+            )
+            .icon(icon::PAUSE),
+            0.0,
+            true,
+        );
+        ui.card_end(start, t.card);
+        ui.y += t.card_gap();
+
+        // Специальные карточки для Claude
+        if sel_is_claude {
+            ui.group("Claude Desktop");
+            let desk_summary = if desk.installed {
+                let mode_text = match desk.deployment.mode {
+                    Some(m) => m.label().to_owned(),
+                    None => "не определён".into(),
+                };
+                format!(
+                    "{} {} · режим: {mode_text}{} · процессов: {}. Такт не модифицирует claude.exe и app.asar.",
+                    desk.install_kind.label(),
+                    desk.version.as_deref().unwrap_or(""),
+                    if desk.deployment.configured_3p {
+                        ""
+                    } else {
+                        " (профиль 3p не настроен)"
+                    },
+                    desk.running_pids.len(),
+                )
+            } else {
+                "Claude Desktop не обнаружен на этом ПК.".into()
+            };
+            ui.setting(
+                Setting::new(
+                    "Управление Claude Desktop",
+                    format!(
+                        "{desk_summary} Перезапуск через Такт передаёт --proxy-server={proxy_url}."
+                    ),
+                    Ctl::Buttons(vec![
+                        (
+                            "Через прокси Такта".into(),
+                            Target::Act(Action::ClaudeRestartViaProxy),
+                            Btn::Standard,
+                            self.enabled(Action::ClaudeRestartViaProxy),
+                        ),
+                        (
+                            "Запустить".into(),
+                            Target::Act(Action::ClaudeLaunchDesktop),
+                            Btn::Standard,
+                            desk.installed,
+                        ),
+                        (
+                            "Починить ярлыки".into(),
+                            Target::Act(Action::ClaudeRepairShortcuts),
+                            Btn::Standard,
+                            desk.install_kind == claude_env::DesktopInstallKind::Msix,
+                        ),
+                        (
+                            "Переключить 1p / 3p".into(),
+                            Target::Act(Action::ClaudeToggleMode),
+                            Btn::Standard,
+                            desk.deployment.configured_3p && desk.running_pids.is_empty(),
+                        ),
+                    ]),
+                )
+                .icon(icon::APPS),
+            );
+
+            ui.group("Claude Code (~/.claude/settings.json)");
+            if let Some(err) = &ce.code.error {
+                ui.info_bar(Severity::Error, "Ошибка settings.json.", err, None, None);
+            }
+            let bind_state = ce.code.proxy_bind_state(proxy_url);
+            let (proxy_desc, bind_btn_label, bind_btn_enabled) = match bind_state {
+                claude_env::ProxyBindState::MatchedCurrent => (
+                    format!(
+                        "Статус: уже привязан ✓ ({proxy_url}). Записаны HTTP_PROXY, HTTPS_PROXY, NO_PROXY и no_proxy (без ALL_PROXY)."
+                    ),
+                    "Уже привязан ✓",
+                    false,
+                ),
+                claude_env::ProxyBindState::MatchedLegacy => (
+                    format!(
+                        "Статус: найден {proxy_url}, но запись устарела (остался ALL_PROXY или нет строчной no_proxy). Нажмите «Обновить запись»."
+                    ),
+                    "Обновить запись",
+                    ce.code.error.is_none(),
+                ),
+                claude_env::ProxyBindState::Different => (
+                    format!(
+                        "Статус: указан другой прокси ({}). Целевой прокси Такта: {proxy_url}.",
+                        ce.code.proxy_url.as_deref().unwrap_or("—")
+                    ),
+                    "Заменить на Такт",
+                    ce.code.error.is_none(),
+                ),
+                claude_env::ProxyBindState::Unset => (
+                    format!(
+                        "Статус: не задан. Привязка записывает HTTP_PROXY, HTTPS_PROXY, NO_PROXY и no_proxy ({proxy_url})."
+                    ),
+                    "Привязать прокси Такта",
+                    ce.code.error.is_none(),
+                ),
+            };
+            let mut proxy_desc = proxy_desc;
+            if let Some(cli) = &desk.cli_path {
+                proxy_desc.push_str(&format!(" CLI: {}.", cli.display()));
+            } else {
+                proxy_desc.push_str(" CLI: claude не найден в PATH.");
+            }
+            ui.setting(
+                Setting::new(
+                    "Прокси для Claude Code",
+                    proxy_desc,
+                    Ctl::Buttons(vec![
+                        (
+                            bind_btn_label.into(),
+                            Target::Act(Action::ClaudeBindProxy),
+                            Btn::Standard,
+                            bind_btn_enabled,
+                        ),
+                        (
+                            "Обновить статус".into(),
+                            Target::Act(Action::ClaudeRefreshStatus),
+                            Btn::Standard,
+                            self.enabled(Action::ClaudeRefreshStatus),
+                        ),
+                        (
+                            "Отвязать".into(),
+                            Target::Act(Action::ClaudeUnbindProxy),
+                            Btn::Standard,
+                            ce.code.error.is_none() && ce.code.proxy_url.is_some(),
+                        ),
+                        (
+                            "Открыть .claude".into(),
+                            Target::Act(Action::ClaudeOpenConfigDir),
+                            Btn::Standard,
+                            true,
+                        ),
+                    ]),
+                )
+                .icon(icon::LINK),
+            );
+
+            ui.group("Приватность Claude Code");
+            let pstart = ui.card_begin();
+            for (i, &sw) in claude_env::ClaudeCodeSwitch::ALL.iter().enumerate() {
+                let on = ce.code.switch_on(sw);
+                let s = Setting::new(
+                    sw.label(),
+                    sw.description(),
+                    Ctl::Toggle(on, Target::ClaudeSwitch(i as u8)),
+                )
+                .icon(icon::SHIELD)
+                .enabled(ce.code.error.is_none());
+                ui.setting_in(s, 0.0, i > 0);
+            }
+            ui.card_end(pstart, t.card);
+            ui.y += t.card_gap();
+            let pf = self.form_begin(ui);
+            self.form_buttons(
+                ui,
+                &[self.act(
+                    Action::ClaudeApplyPrivacy,
+                    Some(icon::SHIELD),
+                    Btn::Standard,
+                )],
+            );
+            self.form_end(ui, pf);
+        }
+
+        // Гибкая настройка доменов, процессов и запуска для любого сервиса
+        ui.group(&format!("Гибкая настройка: {sel_title}"));
+        let eform = self.form_begin(ui);
+        if !sel_is_custom
+            && let Some(builtin) = killswitch::domains::SERVICES
+                .iter()
+                .find(|s| s.key.eq_ignore_ascii_case(sel_key))
+        {
+            self.caption_line(
+                ui,
+                &format!(
+                    "Встроено: {} доменов, {} подсетей CIDR{}. Ниже можно добавить свои правила поверх встроенных.",
+                    builtin.hosts.len(),
+                    builtin.cidrs.len(),
+                    if builtin.uses_cloudflare {
+                        " · использует Cloudflare"
+                    } else {
+                        ""
+                    }
+                ),
+            );
+        }
+        self.form_field(
+            ui,
+            if sel_is_custom {
+                "Домены сервиса (через запятую или пробел)"
+            } else {
+                "Дополнительные домены (поверх встроенных)"
+            },
+            Field::AiSvcDomains,
+        );
+        self.form_field(
+            ui,
+            if sel_is_custom {
+                "IP / подсети CIDR (через запятую)"
+            } else {
+                "Дополнительные IP / подсети CIDR"
+            },
+            Field::AiSvcCidrs,
+        );
+        self.form_field(
+            ui,
+            if sel_is_custom {
+                "Имена процессов .exe (для защиты, App-Lock и заморозки)"
+            } else {
+                "Дополнительные имена процессов .exe"
+            },
+            Field::AiSvcProcesses,
+        );
+        self.form_field(
+            ui,
+            "Путь к исполняемому файлу для запуска через прокси",
+            Field::AiSvcLaunchExe,
+        );
+        self.form_field(
+            ui,
+            "Аргументы запуска (поддерживается {proxy}, без shell)",
+            Field::AiSvcLaunchArgs,
+        );
+        self.form_buttons(
+            ui,
+            &[
+                (
+                    format!(
+                        "Флаги Chromium / анти-WebRTC: {}",
+                        if self.tools.svc_chromium_flags {
+                            "вкл"
+                        } else {
+                            "выкл"
+                        }
+                    ),
+                    None,
+                    Target::Act(Action::AiSvcToggleChromiumFlags),
+                    Btn::Standard,
+                    true,
+                ),
+                (
+                    "Сохранить конфиг".into(),
+                    Some(icon::SAVE),
+                    Target::Act(Action::AiSvcSaveConfig),
+                    Btn::Standard,
+                    true,
+                ),
+                (
+                    "Запустить через прокси".into(),
+                    Some(icon::PLAY),
+                    Target::Act(Action::AiSvcLaunchProxy),
+                    Btn::Standard,
+                    self.enabled(Action::AiSvcLaunchProxy),
+                ),
+                (
+                    "Экспорт JSON".into(),
+                    Some(icon::COPY),
+                    Target::Act(Action::AiSvcExportJson),
+                    Btn::Standard,
+                    true,
+                ),
+                (
+                    if sel_is_custom {
+                        "Удалить сервис".into()
+                    } else {
+                        "Сбросить доп. настройки".into()
+                    },
+                    Some(icon::DELETE),
+                    Target::Act(Action::AiSvcResetOrDelete),
+                    Btn::Standard,
+                    true,
+                ),
+            ],
+        );
+        self.form_end(ui, eform);
+    }
+
+    fn ai_env_tab_general(&self, ui: &mut Ui) {
+        let t = ui.t;
+        let v = &self.tools.vpn;
+        let ks = &self.tools.ks;
+
+        ui.group("VPN и маршрутизация");
+        let start = ui.card_begin();
+        ui.setting_in(
+            Setting::new(
+                "Активный профиль VPN",
+                v.store
+                    .active_profile()
+                    .map(|p| format!("{}:{} ({})", p.server, p.port, p.protocol.label()))
+                    .unwrap_or_else(|| {
+                        "Профиль не выбран — добавьте в разделе «VPN и туннель».".into()
+                    }),
+                Ctl::Button(
+                    v.store
+                        .active_profile()
+                        .map(|p| format!("{} ▾", p.name))
+                        .unwrap_or_else(|| "Нет профилей".into()),
+                    Target::Act(Action::AiEnvPickVpnProfile),
+                    Btn::Standard,
+                ),
+            )
+            .icon(icon::GLOBE)
+            .enabled(self.enabled(Action::AiEnvPickVpnProfile)),
+            0.0,
+            false,
+        );
+        ui.setting_in(
+            Setting::new(
+                "Режим маршрутизации",
+                "Split TUN направляет через VPN только выбранные ИИ-сервисы и их домены; Full TUN — весь трафик системы.",
+                Ctl::Button(
+                    format!("{} ▾", v.store.routing_mode.short_label()),
+                    Target::Act(Action::VpnMode),
+                    Btn::Standard,
+                ),
+            )
+            .icon(icon::NETWORK),
+            0.0,
+            true,
+        );
+        ui.setting_in(
+            Setting::new(
+                "Авто-включение Kill Switch при запуске VPN",
+                "Автоматически активирует WFP-защиту ИИ при старте туннеля.",
+                Ctl::Toggle(
+                    v.store.auto_killswitch,
+                    Target::Act(Action::VpnToggleAutoKs),
+                ),
+            )
+            .icon(icon::SHIELD),
+            0.0,
+            true,
+        );
+        ui.setting_in(
+            Setting::new(
+                "Блокировать STUN/UDP в sing-box",
+                "Отклоняет прямые WebRTC STUN-запросы внутри туннеля.",
+                Ctl::Toggle(
+                    v.store.block_stun_udp,
+                    Target::Act(Action::VpnToggleBlockStun),
+                ),
+            )
+            .icon(icon::LOCK),
+            0.0,
+            true,
+        );
+        ui.card_end(start, t.card);
+        ui.y += t.card_gap();
+
+        let pform = self.form_begin(ui);
+        self.form_field(ui, "Локальный порт прокси VPN (не 7890)", Field::VpnPort);
+        self.form_buttons(
+            ui,
+            &[
+                self.act(Action::VpnSavePort, Some(icon::SAVE), Btn::Standard),
+                self.act(Action::VpnAutoPickPort, Some(icon::TUNE), Btn::Standard),
+            ],
+        );
+        self.form_end(ui, pform);
+        ui.link_card(
+            icon::GLOBE,
+            "Все профили VPN и добавление конфигов",
+            "Импорт VLESS, WireGuard, Trojan, SS, VMess, Hysteria2, SOCKS5, HTTP и проверка пинга.",
+            Target::Go(Page::Vpn),
+        );
+
+        ui.group("Защита ИИ (Kill Switch)");
+        let kstart = ui.card_begin();
+        ui.setting_in(
+            Setting::new(
+                "Фаервол WFP Kill Switch",
+                if ks.state.is_firewall_live() {
+                    format!("Активен: {} правил WFP.", ks.state.rule_count)
+                } else {
+                    "Выключен. Включите для блокировки прямого трафика ИИ мимо VPN.".into()
+                },
+                Ctl::Toggle(ks.state.is_guard_active, Target::Act(Action::KsToggleGuard)),
+            )
+            .icon(icon::SHIELD),
+            0.0,
+            false,
+        );
+        ui.setting_in(
+            Setting::new(
+                "Блокировать STUN/WebRTC UDP",
+                "Режет прямой UDP на портах 3478, 3479, 5349 и 19302–19309 вне туннеля.",
+                Ctl::Toggle(
+                    ks.config.block_webrtc_udp,
+                    Target::Act(Action::KsToggleWebRtcUdp),
+                ),
+            )
+            .icon(icon::SHIELD),
+            0.0,
+            true,
+        );
+        ui.setting_in(
+            Setting::new(
+                "Авто-заморозка процессов ИИ при обрыве VPN",
+                "Общая настройка паузы GUI-процессов (можно переопределить для каждого сервиса).",
+                Ctl::Toggle(ks.config.auto_freeze, Target::Act(Action::KsAutoFreeze)),
+            )
+            .icon(icon::PAUSE),
+            0.0,
+            true,
+        );
+        ui.setting_in(
+            Setting::new(
+                "Строгая блокировка UDP для браузеров (только Full TUN)",
+                "В Split TUN и без Full TUN не затрагивает браузеры и браузерные VPN.",
+                Ctl::Toggle(
+                    ks.config.strict_browser_udp_block,
+                    Target::Act(Action::KsToggleStrictUdp),
+                ),
+            )
+            .icon(icon::LOCK),
+            0.0,
+            true,
+        );
+        ui.setting_in(
+            Setting::new(
+                "Общие подсети Cloudflare в WFP (только Full TUN)",
+                "По умолчанию выключено, чтобы не затрагивать сторонние сайты и DoH.",
+                Ctl::Toggle(
+                    ks.config.block_cloudflare_cidrs,
+                    Target::Act(Action::KsToggleCloudflareCidrs),
+                ),
+            )
+            .icon(icon::GLOBE),
+            0.0,
+            true,
+        );
+        ui.setting_in(
+            Setting::new(
+                "Звуковые уведомления об обрыве VPN",
+                "Сигнал при падении туннеля во время активной защиты.",
+                Ctl::Toggle(ks.config.sound_alerts, Target::Act(Action::KsSoundAlerts)),
+            )
+            .icon(icon::INFO),
+            0.0,
+            true,
+        );
+        ui.card_end(kstart, t.card);
+        ui.y += t.card_gap();
+
+        let dform = self.form_begin(ui);
+        self.form_field(
+            ui,
+            "Общие пользовательские домены (действуют для всех режимов)",
+            Field::CustomDomains,
+        );
+        self.form_buttons(
+            ui,
+            &[self.act(Action::KsSaveCustomDomains, Some(icon::SAVE), Btn::Standard)],
+        );
+        self.form_end(ui, dform);
+        ui.link_card(
+            icon::SHIELD,
+            "Подробно о Kill Switch, белый список и самопроверка",
+            "Журнал процессов ИИ, белый список IP VPN-сервера, ручная заморозка и диагностика WFP.",
+            Target::Go(Page::KillSwitch),
+        );
+    }
+
+    fn ai_env_tab_audit(&self, ui: &mut Ui) {
+        let t = ui.t;
+        let ce = &self.tools.claude;
+
+        if !ce.unproxied.is_empty() {
             ui.group("Сервисы, требующие перезапуска");
             let rstart = ui.card_begin();
             for (i, svc) in ce.unproxied.iter().enumerate() {
@@ -2962,115 +3856,5 @@ impl App {
                 t.text2,
             );
         }
-
-        ui.group("Приватность Claude Code (~/.claude/settings.json)");
-        if let Some(err) = &ce.code.error {
-            ui.info_bar(Severity::Error, "Ошибка settings.json.", err, None, None);
-        }
-        let start = ui.card_begin();
-        for (i, &sw) in claude_env::ClaudeCodeSwitch::ALL.iter().enumerate() {
-            let on = ce.code.switch_on(sw);
-            let s = Setting::new(
-                sw.label(),
-                sw.description(),
-                Ctl::Toggle(on, Target::ClaudeSwitch(i as u8)),
-            )
-            .icon(icon::SHIELD)
-            .enabled(ce.code.error.is_none());
-            ui.setting_in(s, 0.0, i > 0);
-        }
-        ui.card_end(start, t.card);
-        ui.y += t.card_gap();
-
-        ui.setting(
-            Setting::new(
-                "Прокси для Claude Code",
-                format!(
-                    "Сейчас: {}. Привязка записывает HTTP_PROXY, HTTPS_PROXY, NO_PROXY и no_proxy в settings.json.",
-                    ce.code.proxy_url.as_deref().unwrap_or("не задан")
-                ),
-                Ctl::Buttons(vec![
-                    (
-                        "Привязать прокси Такта".into(),
-                        Target::Act(Action::ClaudeBindProxy),
-                        Btn::Standard,
-                        ce.code.error.is_none(),
-                    ),
-                    (
-                        "Отвязать".into(),
-                        Target::Act(Action::ClaudeUnbindProxy),
-                        Btn::Standard,
-                        ce.code.error.is_none() && ce.code.proxy_url.is_some(),
-                    ),
-                    (
-                        "Открыть .claude".into(),
-                        Target::Act(Action::ClaudeOpenConfigDir),
-                        Btn::Standard,
-                        true,
-                    ),
-                ]),
-            )
-            .icon(icon::LINK),
-        );
-
-        ui.group("Claude Desktop");
-        if desk.running_with_proxy_flag == Some(false)
-            && self.tools.ks.state.is_firewall_live()
-            && self.tools.ks.state.vpn_managed_mode.as_deref() != Some("Full TUN")
-        {
-            ui.info_bar(
-                Severity::Warning,
-                "Claude Desktop запущен без --proxy-server.",
-                "В режиме Split TUN WFP App-Lock блокирует загрузку MCP-расширений (uv/GitHub) и сторонних хостов из Claude.exe (ERR_NETWORK_ACCESS_DENIED). Нажмите «Через прокси Такта» ниже.",
-                None,
-                None,
-            );
-        }
-        let mode_text = match desk.deployment.mode {
-            Some(m) => m.label().to_owned(),
-            None => "не определён".into(),
-        };
-        ui.setting(
-            Setting::new(
-                "Управление Claude Desktop",
-                format!(
-                    "Тип: {} · режим: {mode_text}{}. Запуск и перезапуск через Такт передают --proxy-server=http://127.0.0.1:{}, чтобы весь трафик Claude Desktop шёл через VPN.",
-                    desk.install_kind.label(),
-                    if desk.deployment.configured_3p {
-                        ""
-                    } else {
-                        " · профиль 3p не настроен"
-                    },
-                    self.tools.vpn.store.local_proxy_port
-                ),
-                Ctl::Buttons(vec![
-                    (
-                        "Запустить".into(),
-                        Target::Act(Action::ClaudeLaunchDesktop),
-                        Btn::Standard,
-                        desk.installed,
-                    ),
-                    (
-                        "Через прокси Такта".into(),
-                        Target::Act(Action::ClaudeRestartViaProxy),
-                        Btn::Standard,
-                        self.enabled(Action::ClaudeRestartViaProxy),
-                    ),
-                    (
-                        "Починить ярлыки".into(),
-                        Target::Act(Action::ClaudeRepairShortcuts),
-                        Btn::Standard,
-                        desk.install_kind == claude_env::DesktopInstallKind::Msix,
-                    ),
-                    (
-                        "Переключить 1p / 3p".into(),
-                        Target::Act(Action::ClaudeToggleMode),
-                        Btn::Standard,
-                        desk.deployment.configured_3p && desk.running_pids.is_empty(),
-                    ),
-                ]),
-            )
-            .icon(icon::APPS),
-        );
     }
 }

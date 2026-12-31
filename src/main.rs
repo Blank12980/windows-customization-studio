@@ -1,6 +1,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod ai;
+mod ai_services;
 mod backdrop;
 mod background;
 mod catalogue;

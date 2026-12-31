@@ -235,6 +235,50 @@ pub(crate) fn exe_basename(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or(path)
 }
 
+/// Определяет категорию ИИ по полному пути к исполняемому файлу с учётом пользовательских правил.
+pub(crate) fn category_for_executable_path_with_store(
+    path: &str,
+    store: &crate::ai_services::AiServicesStore,
+) -> Option<String> {
+    if let Some(cat) = category_for_executable_path(path) {
+        return Some(cat.to_owned());
+    }
+    let lower = path.trim().to_ascii_lowercase();
+    if lower.is_empty()
+        || lower.contains(r"\windows\system32\")
+        || lower.contains(r"\windows\syswow64\")
+    {
+        return None;
+    }
+    let base = exe_basename(&lower);
+    if OWN_EXECUTABLES.contains(&base) || SHELL_AND_TERMINAL_EXECUTABLES.contains(&base) {
+        return None;
+    }
+    for (cat, ov) in &store.overrides {
+        if ov
+            .extra_processes
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(base))
+        {
+            return Some(cat.clone());
+        }
+        let exe_trimmed = ov.launch_exe.trim();
+        if !exe_trimmed.is_empty() && lower == exe_trimmed.to_ascii_lowercase() {
+            return Some(cat.clone());
+        }
+    }
+    for svc in &store.custom {
+        if svc.processes.iter().any(|p| p.eq_ignore_ascii_case(base)) {
+            return Some(svc.key.clone());
+        }
+        let exe_trimmed = svc.launch_exe.trim();
+        if !exe_trimmed.is_empty() && lower == exe_trimmed.to_ascii_lowercase() {
+            return Some(svc.key.clone());
+        }
+    }
+    None
+}
+
 /// Собирает целевые процессы ИИ и их не-оболочечных потомков.
 pub(crate) fn collect_protected_processes(
     all: &HashMap<u32, RawProc>,
@@ -243,15 +287,37 @@ pub(crate) fn collect_protected_processes(
     frozen_pids: &BTreeSet<u32>,
     current_pid: u32,
 ) -> Vec<ProcessInfoItem> {
-    let mut collected: HashMap<u32, &'static str> = HashMap::new();
+    let empty = crate::ai_services::AiServicesStore::default();
+    collect_protected_processes_with_store(
+        all,
+        categories,
+        &empty,
+        sparing,
+        frozen_pids,
+        current_pid,
+    )
+}
+
+pub(crate) fn collect_protected_processes_with_store(
+    all: &HashMap<u32, RawProc>,
+    categories: Option<&BTreeSet<String>>,
+    store: &crate::ai_services::AiServicesStore,
+    sparing: Option<u32>,
+    frozen_pids: &BTreeSet<u32>,
+    current_pid: u32,
+) -> Vec<ProcessInfoItem> {
+    let mut collected: HashMap<u32, String> = HashMap::new();
     let mut queue: VecDeque<u32> = VecDeque::new();
 
     for (&pid, info) in all {
-        let Some(cat) = category_for_executable_path(&info.path) else {
+        if pid <= 4 || pid == current_pid {
+            continue;
+        }
+        let Some(cat) = category_for_executable_path_with_store(&info.path, store) else {
             continue;
         };
         if let Some(allowed) = categories
-            && !allowed.contains(cat)
+            && !allowed.contains(&cat)
         {
             continue;
         }
@@ -265,7 +331,7 @@ pub(crate) fn collect_protected_processes(
     }
 
     while let Some(current) = queue.pop_front() {
-        let Some(cat) = collected.get(&current).copied() else {
+        let Some(cat) = collected.get(&current).cloned() else {
             continue;
         };
         if let Some(list) = children.get(&current) {
@@ -280,7 +346,7 @@ pub(crate) fn collect_protected_processes(
                 if is_non_propagated_exe(&child_base) {
                     continue;
                 }
-                collected.insert(child, cat);
+                collected.insert(child, cat.clone());
                 queue.push_back(child);
             }
         }
@@ -323,7 +389,7 @@ pub(crate) fn collect_protected_processes(
                 ppid: info.ppid,
                 name: base.to_owned(),
                 is_frozen: frozen_pids.contains(&pid),
-                category: cat.to_owned(),
+                category: cat,
             })
         })
         .collect();
@@ -508,14 +574,22 @@ impl ProcessController {
         }
     }
 
-    pub fn scan_protected(
+    pub fn scan_protected_with_store(
         &self,
         categories: Option<&BTreeSet<String>>,
+        store: &crate::ai_services::AiServicesStore,
         sparing: Option<u32>,
     ) -> Vec<ProcessInfoItem> {
         let all = snapshot_processes();
         let frozen_set: BTreeSet<u32> = self.frozen.keys().copied().collect();
-        collect_protected_processes(&all, categories, sparing, &frozen_set, std::process::id())
+        collect_protected_processes_with_store(
+            &all,
+            categories,
+            store,
+            sparing,
+            &frozen_set,
+            std::process::id(),
+        )
     }
 
     /// Приостанавливает процессы (`NtSuspendProcess`), пропуская терминальные CLI и уже замороженные.

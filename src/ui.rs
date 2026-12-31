@@ -6,6 +6,7 @@ mod kit;
 mod ledger;
 mod pages;
 mod pages_tools;
+mod popup_menu;
 mod preview;
 mod rows;
 mod theme;
@@ -95,7 +96,7 @@ enum Page {
     Proxy,
     Vpn,
     KillSwitch,
-    ClaudeEnv,
+    AiEnv,
     Ai,
     Strategy,
     ExplorerFx,
@@ -128,7 +129,7 @@ impl Page {
         Self::Proxy,
         Self::Vpn,
         Self::KillSwitch,
-        Self::ClaudeEnv,
+        Self::AiEnv,
         Self::Ai,
         Self::Strategy,
         Self::ExplorerFx,
@@ -297,6 +298,24 @@ enum Action {
     ClaudeRepairShortcuts,
     ClaudeOpenConfigDir,
     ClaudeToggleMode,
+    ClaudeRefreshStatus,
+    AiEnvQuickToggle,
+    AiEnvPickVpnProfile,
+    AiEnvPickService,
+    AiSvcToggleEnabled,
+    AiSvcToggleAppLock,
+    AiSvcToggleAutoFreeze,
+    AiSvcToggleChromiumFlags,
+    AiSvcSaveConfig,
+    AiSvcLaunchProxy,
+    AiSvcExportJson,
+    AiSvcResetOrDelete,
+    AiNewToggleForm,
+    AiNewToggleEnable,
+    AiNewToggleAppLock,
+    AiNewToggleChromiumFlags,
+    AiNewCreate,
+    AiNewImportJson,
     AiSave,
     AiCheck,
     AiVaultToggle,
@@ -497,6 +516,24 @@ impl Action {
             ClaudeRepairShortcuts => "Починить ярлыки",
             ClaudeOpenConfigDir => "Открыть .claude",
             ClaudeToggleMode => "Переключить 1p / 3p",
+            ClaudeRefreshStatus => "Обновить статус",
+            AiEnvQuickToggle => "Включить среду ИИ",
+            AiEnvPickVpnProfile => "Профиль VPN ▾",
+            AiEnvPickService => "Сервис ▾",
+            AiSvcToggleEnabled => "Включён в туннель",
+            AiSvcToggleAppLock => "WFP App-Lock",
+            AiSvcToggleAutoFreeze => "Авто-заморозка",
+            AiSvcToggleChromiumFlags => "Флаги Chromium",
+            AiSvcSaveConfig => "Сохранить",
+            AiSvcLaunchProxy => "Запустить через прокси",
+            AiSvcExportJson => "Экспорт JSON",
+            AiSvcResetOrDelete => "Сбросить настройки",
+            AiNewToggleForm => "+ Добавить сервис",
+            AiNewToggleEnable => "Включить сразу",
+            AiNewToggleAppLock => "WFP App-Lock",
+            AiNewToggleChromiumFlags => "Флаги Chromium",
+            AiNewCreate => "Создать сервис",
+            AiNewImportJson => "Импорт JSON",
             AiSave => "Сохранить",
             AiCheck => "Проверить модель",
             AiVaultToggle => "Ключ в Windows",
@@ -915,9 +952,50 @@ impl App {
         }
     }
 
-    /// Точка под кнопкой действия для всплывающего меню, в экранных координатах.
-    fn button(&self, action: Action) -> (i32, i32) {
-        self.anchor(kit::Target::Act(action))
+    fn popup_for<'a>(
+        &self,
+        action: Action,
+        items: impl Iterator<Item = (&'a str, bool)>,
+    ) -> Option<usize> {
+        self.popup_for_target(kit::Target::Act(action), items)
+    }
+
+    fn popup_for_target<'a>(
+        &self,
+        target: kit::Target,
+        items: impl Iterator<Item = (&'a str, bool)>,
+    ) -> Option<usize> {
+        let r = self.scene.rect_of(target).unwrap_or_default();
+        let at = self.anchor(target);
+        popup_menu::show(
+            self.hwnd,
+            at,
+            r.w,
+            r.h,
+            self.dpi,
+            &self.style,
+            &self.tokens,
+            items,
+        )
+    }
+
+    fn popup_at<'a>(
+        &self,
+        x: i32,
+        y: i32,
+        min_width_dip: f32,
+        items: impl Iterator<Item = (&'a str, bool)>,
+    ) -> Option<usize> {
+        popup_menu::show(
+            self.hwnd,
+            (x, y),
+            min_width_dip,
+            self.tokens.control_h(),
+            self.dpi,
+            &self.style,
+            &self.tokens,
+            items,
+        )
     }
 
     fn enabled(&self, action: Action) -> bool {
@@ -1226,7 +1304,31 @@ impl App {
             | ClaudeUnbindProxy
             | ClaudeLaunchDesktop
             | ClaudeRepairShortcuts
-            | ClaudeToggleMode => self.tools.claude.action_job.is_none(),
+            | ClaudeToggleMode
+            | ClaudeRefreshStatus => self.tools.claude.action_job.is_none(),
+            AiEnvQuickToggle => self.tools.vpn.cmd_job.is_none() && self.tools.ks.cmd_job.is_none(),
+            AiEnvPickVpnProfile => !self.tools.vpn.store.profiles.is_empty(),
+            AiEnvPickService
+            | AiSvcToggleEnabled
+            | AiSvcToggleAppLock
+            | AiSvcToggleAutoFreeze
+            | AiSvcToggleChromiumFlags
+            | AiSvcSaveConfig
+            | AiSvcExportJson
+            | AiSvcResetOrDelete
+            | AiNewToggleForm
+            | AiNewToggleEnable
+            | AiNewToggleAppLock
+            | AiNewToggleChromiumFlags
+            | AiNewCreate
+            | AiNewImportJson => true,
+            AiSvcLaunchProxy => {
+                let (exe, _, _) = self
+                    .tools
+                    .ai_services
+                    .launch_spec(&self.tools.ai_selected_service);
+                !exe.trim().is_empty()
+            }
             TbApply => self.shell_draft.is_some() && self.shell_draft != self.shell_current,
             TbUndo => self.shell_undo,
             OptApply => self
@@ -1572,7 +1674,7 @@ impl App {
                 self.refresh_killswitch(true);
                 self.refresh_integrations(manual, false);
             }
-            Page::ClaudeEnv => {
+            Page::AiEnv => {
                 if manual {
                     self.tools.ks.last_ip_key.clear();
                     self.tools.ks.last_ip_fetch = None;
@@ -1718,7 +1820,7 @@ impl App {
                 .iter()
                 .enumerate()
                 .map(|(index, (label, _))| (*label, index == self.catalogue_group));
-            if let Some(index) = select_popup(self.hwnd, self.button(action), options)
+            if let Some(index) = self.popup_for(action, options)
                 && index != self.catalogue_group
             {
                 self.catalogue_group = index;
@@ -1730,7 +1832,7 @@ impl App {
                 .iter()
                 .enumerate()
                 .map(|(index, entry)| (entry.name, index == self.catalogue_index));
-            if let Some(index) = select_popup(self.hwnd, self.button(action), options) {
+            if let Some(index) = self.popup_for(action, options) {
                 self.catalogue_index = index;
             }
         }
@@ -1876,7 +1978,7 @@ impl App {
             }
         }
         let opts = items.iter().map(|(label, _)| (label.as_str(), false));
-        let Some(chosen) = select_popup(self.hwnd, self.button(Action::PostInstall), opts) else {
+        let Some(chosen) = self.popup_for(Action::PostInstall, opts) else {
             return Ok(());
         };
         let code = items[chosen].1;
@@ -1934,8 +2036,7 @@ impl App {
             ("Обновить выбранные через WinGet", false),
             ("Очистить выбор пакета", false),
         ];
-        let Some(choice) = select_popup(self.hwnd, self.button(Action::BatchRun), opts.into_iter())
-        else {
+        let Some(choice) = self.popup_for(Action::BatchRun, opts.into_iter()) else {
             return Ok(());
         };
         if choice == 2 {
@@ -2043,7 +2144,7 @@ impl App {
             .plans
             .iter()
             .map(|plan| (plan.name.as_str(), plan.id == draft.power));
-        if let Some(selected) = select_popup(self.hwnd, self.button(Action::PowerPlan), choices) {
+        if let Some(selected) = self.popup_for(Action::PowerPlan, choices) {
             self.draft = Some(Tuning {
                 power: self.plans[selected].id,
                 ..draft
@@ -2186,7 +2287,7 @@ impl App {
                             .map(|m| (format!("{} ({}×{})", m.name, m.width, m.height), m.primary))
                             .collect();
                         let iter = opts.iter().map(|(l, b)| (l.as_str(), *b));
-                        if let Some(idx) = select_popup(self.hwnd, self.button(action), iter) {
+                        if let Some(idx) = self.popup_for(action, iter) {
                             self.monitor_store.remap(from_path, &self.monitors[idx]);
                             let res = self.monitor_store.save();
                             self.report(res, "Импортированный профиль сопоставлен с монитором.");
@@ -2202,7 +2303,7 @@ impl App {
                     let opts = choices
                         .iter()
                         .map(|&(label, val)| (label, val == self.game_limit_kib));
-                    if let Some(idx) = select_popup(self.hwnd, self.button(action), opts) {
+                    if let Some(idx) = self.popup_for(action, opts) {
                         self.game_limit_kib = choices[idx].1;
                         if let Some(job) = &self.tools.download {
                             job.control.set_game_limit_bps(self.game_limit_kib * 1024);
@@ -2359,7 +2460,25 @@ impl App {
                 | ClaudeLaunchDesktop
                 | ClaudeRepairShortcuts
                 | ClaudeOpenConfigDir
-                | ClaudeToggleMode => {
+                | ClaudeToggleMode
+                | ClaudeRefreshStatus
+                | AiEnvQuickToggle
+                | AiEnvPickVpnProfile
+                | AiEnvPickService
+                | AiSvcToggleEnabled
+                | AiSvcToggleAppLock
+                | AiSvcToggleAutoFreeze
+                | AiSvcToggleChromiumFlags
+                | AiSvcSaveConfig
+                | AiSvcLaunchProxy
+                | AiSvcExportJson
+                | AiSvcResetOrDelete
+                | AiNewToggleForm
+                | AiNewToggleEnable
+                | AiNewToggleAppLock
+                | AiNewToggleChromiumFlags
+                | AiNewCreate
+                | AiNewImportJson => {
                     if let Err(error) = self.command_tools(action) {
                         self.report(Err(error), "");
                     }
@@ -2506,42 +2625,6 @@ unsafe extern "system" fn foreground_event(
     let hwnd = FOREGROUND_NOTIFY.load(Ordering::Relaxed) as HWND;
     if !hwnd.is_null() {
         unsafe { PostMessageW(hwnd, FOREGROUND_CHANGED, 0, 0) };
-    }
-}
-
-fn select_popup<'a>(
-    owner: HWND,
-    at: (i32, i32),
-    items: impl Iterator<Item = (&'a str, bool)>,
-) -> Option<usize> {
-    select_popup_at(owner, at.0, at.1, items)
-}
-
-/// Всплывающее меню выбора в экранных координатах. Возвращает индекс варианта.
-fn select_popup_at<'a>(
-    owner: HWND,
-    x: i32,
-    y: i32,
-    items: impl Iterator<Item = (&'a str, bool)>,
-) -> Option<usize> {
-    unsafe {
-        let menu = CreatePopupMenu();
-        if menu.is_null() {
-            return None;
-        }
-        let mut count = 0;
-        for (index, (label, checked)) in items.enumerate() {
-            let title = wide(label.replace('&', "&&"));
-            let flags = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
-            if AppendMenuW(menu, flags, index + 1, title.as_ptr()) == 0 {
-                DestroyMenu(menu);
-                return None;
-            }
-            count += 1;
-        }
-        let index = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, x, y, 0, owner, null());
-        DestroyMenu(menu);
-        (1..=count).contains(&index).then(|| index as usize - 1)
     }
 }
 

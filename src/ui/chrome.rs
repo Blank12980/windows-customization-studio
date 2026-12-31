@@ -193,9 +193,9 @@ pub(super) fn info(page: Page) -> PageInfo {
             icon::SHIELD,
             Some(SecNet),
         ),
-        ClaudeEnv => p(
-            "Среда Claude",
-            "Приватность Claude Code, управление Claude Desktop (MSIX/Squirrel), режим 1p/3p и аудит утечек.",
+        AiEnv => p(
+            "Среда ИИ",
+            "Единый центр для работы с ИИ: VPN, Kill Switch, гибкие профили сервисов (Claude, Cursor, ChatGPT, Gemini и свои), прокси-запуск и аудит утечек.",
             icon::SHIELD,
             Some(SecAi),
         ),
@@ -229,7 +229,7 @@ pub(super) fn section(page: Page) -> Page {
         SecShell | ExplorerFx | TaskbarFx | TaskbarOptions | TrayIcons | ContextMenu
         | MenuEditor | WindowStyle | InputStyle | Appearance => SecShell,
         SecNet | Network | NetDiag | Dns | Proxy | Vpn | KillSwitch => SecNet,
-        SecAi | ClaudeEnv | Ai | Strategy => SecAi,
+        SecAi | AiEnv | Ai | Strategy => SecAi,
         Catalogue => Catalogue,
         Personalize => Personalize,
     }
@@ -318,10 +318,12 @@ const INDEX: &[(&str, Page)] = &[
     ("Пользовательские защищаемые домены", Page::KillSwitch),
     ("Заморозка процессов ИИ", Page::KillSwitch),
     ("Белый список VPN-сервера", Page::KillSwitch),
-    ("Среда Claude: приватность и аудит", Page::ClaudeEnv),
-    ("Отключить телеметрию Claude Code", Page::ClaudeEnv),
-    ("Починить ярлыки Claude Desktop", Page::ClaudeEnv),
-    ("Режим Claude Desktop 1p / 3p", Page::ClaudeEnv),
+    ("Среда ИИ: сервисы, VPN, Kill Switch и аудит", Page::AiEnv),
+    ("Среда Claude: приватность и аудит", Page::AiEnv),
+    ("Добавить свой сервис ИИ", Page::AiEnv),
+    ("Отключить телеметрию Claude Code", Page::AiEnv),
+    ("Починить ярлыки Claude Desktop", Page::AiEnv),
+    ("Режим Claude Desktop 1p / 3p", Page::AiEnv),
     ("Ключ API", Page::Ai),
     ("Проверить модель ИИ", Page::Ai),
     ("Шаблон zapret", Page::Strategy),
@@ -1405,6 +1407,15 @@ impl App {
             Target::RestartService(i) => {
                 if let Err(error) = self.claude_restart_service(usize::from(i)) {
                     self.report(Err(error), "");
+                }
+            }
+            Target::AiEnvTab(tab) => {
+                self.tools.set_ai_env_tab(tab);
+            }
+            Target::AiServicePick(idx) => {
+                let keys = self.tools.ai_services.all_service_keys();
+                if let Some(key) = keys.get(usize::from(idx)).cloned() {
+                    self.tools.select_ai_service(key);
                 }
             }
         }

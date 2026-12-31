@@ -114,7 +114,7 @@ impl App {
             Page::Proxy => self.page_proxy(ui),
             Page::Vpn => self.page_vpn(ui),
             Page::KillSwitch => self.page_killswitch(ui),
-            Page::ClaudeEnv => self.page_claude_env(ui),
+            Page::AiEnv => self.page_ai_env(ui),
             Page::Ai => self.page_ai(ui),
             Page::Strategy => self.page_strategy(ui),
             Page::Catalogue => self.page_catalogue(ui),
@@ -149,7 +149,8 @@ impl App {
             | Page::Network
             | Page::NetDiag
             | Page::Dns
-            | Page::KillSwitch => {
+            | Page::KillSwitch
+            | Page::AiEnv => {
                 vec![(
                     "Обновить".into(),
                     Some(icon::REFRESH),
@@ -844,8 +845,8 @@ impl App {
             ],
             _ => &[
                 (
-                    Page::ClaudeEnv,
-                    "Приватность Claude Code, Claude Desktop (1p/3p, ярлыки) и аудит утечек.",
+                    Page::AiEnv,
+                    "Единый центр: VPN, Kill Switch, профили сервисов ИИ (вкл. свои конфиги), Claude Desktop/Code и аудит утечек.",
                 ),
                 (Page::Ai, "Адрес провайдера, модель и ключ API."),
                 (
@@ -2183,7 +2184,7 @@ impl App {
     }
 
     /// Карточка с переключателем вариантов справа (или под текстом на узком окне).
-    fn segmented_card(
+    pub(super) fn segmented_card(
         &self,
         ui: &mut Ui,
         glyph: char,
