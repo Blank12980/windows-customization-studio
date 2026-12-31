@@ -493,7 +493,8 @@ fn watchdog_loop() {
 
             if cfg.generation != previous.generation {
                 let current_dark = ipc::is_dark();
-                let changed = style_changes(&previous, &cfg, current_dark != dark);
+                let theme_changed = current_dark != dark;
+                let changed = style_changes(&previous, &cfg, theme_changed);
                 if cfg.active == 0 {
                     xaml_styler::detach_all();
                     explorer_ui::unsubclass_all_explorers();
@@ -515,7 +516,11 @@ fn watchdog_loop() {
                     if cfg.taskbar_xaml_enabled == 0 && previous.taskbar_xaml_enabled != 0 {
                         xaml_styler::detach_kind(false);
                     }
-                    xaml_styler::reapply(changed.explorer, changed.taskbar);
+                    if theme_changed {
+                        xaml_styler::reapply_forced(changed.explorer, changed.taskbar);
+                    } else {
+                        xaml_styler::reapply(changed.explorer, changed.taskbar);
+                    }
                     if changed.controls {
                         explorer_ui::refresh_all_explorers();
                     }

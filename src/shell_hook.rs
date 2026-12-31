@@ -353,8 +353,6 @@ impl WorkerState {
                 }
             }
         }
-        let prev_ex_count = self.attached_explorers.len();
-        let grew = explorers.len() > prev_ex_count;
         let live_explorers: HashSet<isize> = explorers.iter().map(|&(h, _, _)| h).collect();
         let live_ex_pids: HashSet<u32> = explorers.iter().map(|&(_, pid, _)| pid).collect();
         self.attached_explorers
@@ -383,7 +381,7 @@ impl WorkerState {
                 if is_new_win || do_heal {
                     self.inject_thread_hook(tid, hwnd);
                 }
-                if is_new_win && grew && self.winui3_attached_pids.contains(&pid) {
+                if is_new_win && self.winui3_attached_pids.contains(&pid) {
                     self.winui3_attached_pids.remove(&pid);
                     if let Some(attempt_entry) = self.winui3_attempts.get_mut(&pid) {
                         attempt_entry.0 = 0;
@@ -600,7 +598,7 @@ impl WorkerState {
             let mut last_hr = 0i32;
             let mut used_conns = Vec::new();
             let mut consecutive_not_found = 0u32;
-            for idx in 0..=16 {
+            for idx in 0..=64 {
                 let conn_name = if idx == 0 {
                     "WinUIVisualDiagConnection".to_string()
                 } else {
@@ -622,7 +620,7 @@ impl WorkerState {
                     used_conns.push(conn_name);
                 } else if hr == -2147023728 {
                     consecutive_not_found += 1;
-                    if ok && consecutive_not_found >= 4 {
+                    if ok && consecutive_not_found >= 6 {
                         break;
                     }
                 } else if hr != -2147024809 {

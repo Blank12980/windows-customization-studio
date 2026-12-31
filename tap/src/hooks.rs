@@ -50,6 +50,17 @@ type FnDrawThemeBackgroundEx =
 type FnBeginBufferedPaint =
     unsafe extern "system" fn(HDC, *const RECT, i32, *const c_void, *mut HDC) -> Hpaintbuffer;
 type FnEndBufferedPaint = unsafe extern "system" fn(Hpaintbuffer, BOOL) -> HRESULT;
+type FnBeginBufferedAnimation = unsafe extern "system" fn(
+    HWND,
+    HDC,
+    *const RECT,
+    i32,
+    *const c_void,
+    *const c_void,
+    *mut HDC,
+    *mut HDC,
+) -> Hpaintbuffer;
+type FnEndBufferedAnimation = unsafe extern "system" fn(Hpaintbuffer, BOOL) -> HRESULT;
 type FnGetThemeClass = unsafe extern "system" fn(Htheme, *mut u16, i32) -> HRESULT;
 
 static HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -62,6 +73,8 @@ static ORIG_DRAW_BG: AtomicUsize = AtomicUsize::new(0);
 static ORIG_DRAW_BG_EX: AtomicUsize = AtomicUsize::new(0);
 static ORIG_BEGIN_BP: AtomicUsize = AtomicUsize::new(0);
 static ORIG_END_BP: AtomicUsize = AtomicUsize::new(0);
+static ORIG_BEGIN_BA: AtomicUsize = AtomicUsize::new(0);
+static ORIG_END_BA: AtomicUsize = AtomicUsize::new(0);
 static ORIG_GET_THEME_CLASS: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -392,6 +405,26 @@ fn is_explorer_dc(hdc: HDC) -> bool {
     BP_EXPLORER_DCS.with(|list| list.borrow().iter().any(|&(_, d)| d == dc_val))
 }
 
+fn live_explorer_thread_root() -> Option<HWND> {
+    let mut root = EXPLORER_THREAD_ROOT.with(|c| c.get()) as HWND;
+    if root.is_null() || unsafe { IsWindow(root) } == 0 {
+        root = explorer_ui::find_thread_cabinet_except(std::ptr::null_mut());
+        if !root.is_null() {
+            set_explorer_thread_root(root);
+        }
+    }
+    (!root.is_null() && unsafe { IsWindow(root) } != 0).then_some(root)
+}
+
+fn is_explorer_dc_for(hdc: HDC, kind: ThemeClass) -> bool {
+    if is_explorer_dc(hdc) {
+        return true;
+    }
+    kind == ThemeClass::ItemsView
+        && unsafe { WindowFromDC(hdc) }.is_null()
+        && live_explorer_thread_root().is_some()
+}
+
 unsafe extern "system" fn hook_open_theme_data(hwnd: HWND, class_list: *const u16) -> Htheme {
     crate::guard(0, || {
         let orig = ORIG_OPEN_THEME.load(Ordering::Acquire);
@@ -489,7 +522,7 @@ unsafe extern "system" fn hook_begin_buffered_paint(
             if !dc.is_null() {
                 BP_EXPLORER_DCS.with(|list| {
                     let mut list = list.borrow_mut();
-                    if list.len() >= 32 {
+                    if list.len() >= 64 {
                         list.clear();
                     }
                     list.push((buf, dc as usize));
@@ -517,6 +550,75 @@ unsafe extern "system" fn hook_end_buffered_paint(
         }
         let f: FnEndBufferedPaint = unsafe { std::mem::transmute(orig) };
         unsafe { f(h_buffered_paint, update_target) }
+    })
+}
+
+// Сигнатура UxTheme BeginBufferedAnimation фиксирована ABI (8 параметров).
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn hook_begin_buffered_animation(
+    hwnd: HWND,
+    hdc_target: HDC,
+    prc_target: *const RECT,
+    dw_format: i32,
+    p_paint_params: *const c_void,
+    p_animation_params: *const c_void,
+    phdc_from: *mut HDC,
+    phdc_to: *mut HDC,
+) -> Hpaintbuffer {
+    crate::guard(0, || {
+        let orig = ORIG_BEGIN_BA.load(Ordering::Acquire);
+        if orig == 0 {
+            return 0;
+        }
+        let f: FnBeginBufferedAnimation = unsafe { std::mem::transmute(orig) };
+        let explorer = ipc::is_explorer_active_fast()
+            && (is_explorer_hwnd_fast(hwnd) || is_explorer_dc(hdc_target));
+        let anim = unsafe {
+            f(
+                hwnd,
+                hdc_target,
+                prc_target,
+                dw_format,
+                p_paint_params,
+                p_animation_params,
+                phdc_from,
+                phdc_to,
+            )
+        };
+        if anim != 0 && explorer {
+            BP_EXPLORER_DCS.with(|list| {
+                let mut list = list.borrow_mut();
+                if list.len() >= 64 {
+                    list.clear();
+                }
+                for out_ptr in [phdc_from, phdc_to] {
+                    if !out_ptr.is_null() {
+                        let dc = unsafe { *out_ptr };
+                        if !dc.is_null() {
+                            list.push((anim, dc as usize));
+                        }
+                    }
+                }
+            });
+        }
+        anim
+    })
+}
+
+unsafe extern "system" fn hook_end_buffered_animation(
+    h_bp_animation: Hpaintbuffer,
+    update_target: BOOL,
+) -> HRESULT {
+    crate::guard(S_OK, || {
+        BP_EXPLORER_DCS.with(|list| {
+            list.borrow_mut().retain(|&(b, _)| b != h_bp_animation);
+        });
+        let orig = ORIG_END_BA.load(Ordering::Acquire);
+        if orig == 0 {
+            return S_OK;
+        }
+        let f: FnEndBufferedAnimation = unsafe { std::mem::transmute(orig) };
+        unsafe { f(h_bp_animation, update_target) }
     })
 }
 
@@ -625,7 +727,7 @@ fn try_custom_draw(kind: ThemeClass, hdc: HDC, part: i32, state: i32, rect: RECT
     if cfg.active == 0 || cfg.explorer_enabled == 0 {
         return false;
     }
-    if !is_explorer_dc(hdc) {
+    if !is_explorer_dc_for(hdc, kind) {
         if matches!(
             kind,
             ThemeClass::Header
@@ -634,17 +736,9 @@ fn try_custom_draw(kind: ThemeClass, hdc: HDC, part: i32, state: i32, rect: RECT
                 | ThemeClass::ListView
                 | ThemeClass::ScrollBar
         ) && unsafe { WindowFromDC(hdc) }.is_null()
+            && let Some(root) = live_explorer_thread_root()
         {
-            let mut root = EXPLORER_THREAD_ROOT.with(|c| c.get()) as HWND;
-            if root.is_null() || unsafe { IsWindow(root) } == 0 {
-                root = explorer_ui::find_thread_cabinet_except(std::ptr::null_mut());
-                if !root.is_null() {
-                    set_explorer_thread_root(root);
-                }
-            }
-            if !root.is_null() && unsafe { IsWindow(root) } != 0 {
-                explorer_ui::schedule_lazy_rescan(root);
-            }
+            explorer_ui::schedule_lazy_rescan(root);
         }
         return false;
     }
@@ -886,6 +980,14 @@ fn hook_target_for_name(name: &str) -> Option<(usize, &AtomicUsize)> {
             &ORIG_BEGIN_BP,
         )),
         "EndBufferedPaint" => Some((hook_end_buffered_paint as *const () as usize, &ORIG_END_BP)),
+        "BeginBufferedAnimation" => Some((
+            hook_begin_buffered_animation as *const () as usize,
+            &ORIG_BEGIN_BA,
+        )),
+        "EndBufferedAnimation" => Some((
+            hook_end_buffered_animation as *const () as usize,
+            &ORIG_END_BA,
+        )),
         _ => None,
     }
 }
@@ -900,6 +1002,8 @@ fn canonical_hooked_name(name: &str) -> Option<&'static str> {
         "DrawThemeBackgroundEx" => Some("DrawThemeBackgroundEx"),
         "BeginBufferedPaint" => Some("BeginBufferedPaint"),
         "EndBufferedPaint" => Some("EndBufferedPaint"),
+        "BeginBufferedAnimation" => Some("BeginBufferedAnimation"),
+        "EndBufferedAnimation" => Some("EndBufferedAnimation"),
         _ => None,
     }
 }
@@ -1126,6 +1230,8 @@ fn resolve_uxtheme_originals() -> bool {
     resolve(c"DrawThemeBackgroundEx", &ORIG_DRAW_BG_EX);
     resolve(c"BeginBufferedPaint", &ORIG_BEGIN_BP);
     resolve(c"EndBufferedPaint", &ORIG_END_BP);
+    resolve(c"BeginBufferedAnimation", &ORIG_BEGIN_BA);
+    resolve(c"EndBufferedAnimation", &ORIG_END_BA);
     if ORIG_GET_THEME_CLASS.load(Ordering::Acquire) == 0 {
         let open_addr = ORIG_OPEN_THEME.load(Ordering::Acquire);
         let close_addr = ORIG_CLOSE_THEME.load(Ordering::Acquire);
@@ -1309,6 +1415,10 @@ mod tests {
         assert!(resolve_uxtheme_originals());
         assert_ne!(ORIG_OPEN_THEME.load(Ordering::Acquire), 0);
         assert_ne!(ORIG_DRAW_BG_EX.load(Ordering::Acquire), 0);
+        assert_ne!(ORIG_BEGIN_BA.load(Ordering::Acquire), 0);
+        assert_ne!(ORIG_END_BA.load(Ordering::Acquire), 0);
+        assert!(hook_target_for_name("BeginBufferedAnimation").is_some());
+        assert!(hook_target_for_name("EndBufferedAnimation").is_some());
         assert!(
             hook_target_for_ordinal(47).is_some(),
             "UxTheme ordinal #47 (DrawThemeBackgroundEx) must resolve"

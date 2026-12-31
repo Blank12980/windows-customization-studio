@@ -43,8 +43,15 @@ struct TreeEntry {
     lookup_failed: Arc<AtomicBool>,
     controls_ready: Arc<AtomicBool>,
     detached: Arc<AtomicBool>,
+    replaced: Arc<AtomicBool>,
     modified_count: Arc<AtomicU32>,
     inner: Arc<Mutex<TreeState>>,
+}
+
+impl TreeEntry {
+    fn is_detached(&self) -> bool {
+        self.detached.load(Ordering::Acquire) || self.replaced.load(Ordering::Acquire)
+    }
 }
 
 // `IVisualTreeService`, `IVisualTreeServiceCallback` и `IInspectable` безопасны для
@@ -54,6 +61,7 @@ unsafe impl Sync for TreeEntry {}
 
 struct TreeState {
     nodes: HashMap<InstanceHandle, NodeInfo>,
+    children: HashMap<InstanceHandle, Vec<InstanceHandle>>,
     /// Отложенная очередь дескрипторов для пакетной стилизации на диспетчере XAML.
     pending_apply: VecDeque<InstanceHandle>,
     pending_set: HashSet<InstanceHandle>,
@@ -62,14 +70,16 @@ struct TreeState {
     modified: BTreeMap<(InstanceHandle, &'static str), (u32, String)>,
     // Локальная кисть панели команд, которую ClearProperty сам не возвращает.
     command_brushes: HashMap<InstanceHandle, InstanceHandle>,
-    /// Кэш `(type_name, prop_name) -> Some(prop_index) | None` (отрицательный кэш тоже).
-    prop_cache: HashMap<(String, &'static str), Option<u32>>,
+    /// Положительный кэш `(type_name, prop_name) -> prop_index`.
+    /// Отсутствие свойства на одном узле не кэшируется, чтобы не отравлять другие узлы типа.
+    prop_cache: HashMap<(String, &'static str), u32>,
 }
 
 impl TreeState {
     fn new() -> Self {
         Self {
             nodes: HashMap::new(),
+            children: HashMap::new(),
             pending_apply: VecDeque::new(),
             pending_set: HashSet::new(),
             candidates: HashSet::new(),
@@ -77,6 +87,49 @@ impl TreeState {
             command_brushes: HashMap::new(),
             prop_cache: HashMap::new(),
         }
+    }
+
+    fn detach_child(&mut self, parent: InstanceHandle, child: InstanceHandle) {
+        if let Some(list) = self.children.get_mut(&parent) {
+            list.retain(|&h| h != child);
+            if list.is_empty() {
+                self.children.remove(&parent);
+            }
+        }
+    }
+
+    fn enqueue_candidates_from(&mut self, root: InstanceHandle, is_winui3: bool) -> bool {
+        const MAX_DEPTH: usize = 10;
+        const MAX_VISITED: usize = 256;
+        let mut queue = VecDeque::new();
+        let mut visited = HashSet::new();
+        queue.push_back((root, 0usize));
+        visited.insert(root);
+        let mut queued_any = false;
+        while let Some((h, depth)) = queue.pop_front() {
+            if self.candidates.contains(&h)
+                && let Some(info) = self.nodes.get(&h)
+                && (!is_winui3 || is_winui3_target_in_scope(self, h, info))
+                && self.pending_set.insert(h)
+            {
+                self.pending_apply.push_back(h);
+                queued_any = true;
+            }
+            if depth < MAX_DEPTH
+                && visited.len() < MAX_VISITED
+                && let Some(kids) = self.children.get(&h)
+            {
+                for &child in kids {
+                    if visited.len() >= MAX_VISITED {
+                        break;
+                    }
+                    if visited.insert(child) {
+                        queue.push_back((child, depth + 1));
+                    }
+                }
+            }
+        }
+        queued_any
     }
 
     fn requeue(&mut self) {
@@ -195,6 +248,7 @@ pub fn register_tree(
         lookup_failed: Arc::new(AtomicBool::new(false)),
         controls_ready: Arc::new(AtomicBool::new(false)),
         detached: Arc::new(AtomicBool::new(false)),
+        replaced: Arc::new(AtomicBool::new(false)),
         modified_count: Arc::new(AtomicU32::new(0)),
         inner: Arc::new(Mutex::new(TreeState::new())),
     };
@@ -268,7 +322,7 @@ fn is_winui3_target_in_scope(state: &TreeState, handle: InstanceHandle, info: &N
 }
 
 fn schedule_chunk_apply(entry: &TreeEntry) {
-    if entry.detached.load(Ordering::Acquire) || SHUTTING_DOWN.load(Ordering::Acquire) {
+    if entry.is_detached() || SHUTTING_DOWN.load(Ordering::Acquire) {
         return;
     }
     if entry.dispatcher.is_none() {
@@ -287,7 +341,7 @@ fn schedule_chunk_apply(entry: &TreeEntry) {
 }
 
 fn process_pending_chunk(entry: &TreeEntry) {
-    if entry.detached.load(Ordering::Acquire) || SHUTTING_DOWN.load(Ordering::Acquire) {
+    if entry.is_detached() || SHUTTING_DOWN.load(Ordering::Acquire) {
         return;
     }
     let cfg = ipc::cached_config();
@@ -325,12 +379,12 @@ fn process_pending_chunk(entry: &TreeEntry) {
     };
 
     // 2. Вне мьютекса выполняем COM-вызовы XAML Diagnostics.
-    let mut newly_resolved: HashMap<(String, &'static str), Option<u32>> = HashMap::new();
+    let mut newly_resolved: HashMap<(String, &'static str), u32> = HashMap::new();
     let mut applied_updates: Vec<(InstanceHandle, &'static str, u32, String)> = Vec::new();
     let mut cleared = Vec::new();
     let mut brush_updates = Vec::new();
     for (handle, name, idx) in ops.clears {
-        if entry.detached.load(Ordering::Acquire) || SHUTTING_DOWN.load(Ordering::Acquire) {
+        if entry.is_detached() || SHUTTING_DOWN.load(Ordering::Acquire) {
             break;
         }
         let original = originals
@@ -343,23 +397,23 @@ fn process_pending_chunk(entry: &TreeEntry) {
     }
 
     for op in ops.writes {
-        if entry.detached.load(Ordering::Acquire) || SHUTTING_DOWN.load(Ordering::Acquire) {
+        if entry.is_detached() || SHUTTING_DOWN.load(Ordering::Acquire) {
             break;
         }
         let prop_idx = match op.cached_index {
-            Some(Some(idx)) => Some(idx),
-            Some(None) => None,
+            Some(idx) => Some(idx),
             None => {
                 let key = (op.type_name.clone(), op.prop_name);
                 if let Some(&cached) = newly_resolved.get(&key) {
-                    cached
+                    Some(cached)
                 } else {
-                    // Ошибка COM не означает, что свойство отсутствует у всего типа.
+                    // Ошибка или отсутствие свойства на конкретном узле не кэшируется.
                     match xaml::find_property_index(&entry.service, op.handle, op.prop_name) {
-                        Ok(found) => {
-                            newly_resolved.insert(key, found);
-                            found
+                        Ok(Some(idx)) => {
+                            newly_resolved.insert(key, idx);
+                            Some(idx)
                         }
+                        Ok(None) => None,
                         Err(error) => {
                             if entry
                                 .lookup_failed
@@ -429,32 +483,53 @@ fn process_pending_chunk(entry: &TreeEntry) {
 }
 
 fn change_target(tree_id: usize, thread: u32, adding: bool) -> Option<TreeEntry> {
-    let root = {
+    let (existing, root) = {
         let entries = TREES.lock().ok()?;
-        if let Some(entry) = entries
+        let found = entries
             .iter()
             .find(|e| e.id == tree_id && (!e.is_winui3 || e.ui_thread == thread))
-        {
-            return Some(entry.clone());
+            .cloned();
+        if let Some(entry) = found {
+            if !adding || !entry.is_winui3 || entry.dispatcher.is_none() {
+                return Some(entry);
+            }
+            let root = entries
+                .iter()
+                .find(|e| e.id == tree_id && e.ui_thread == 0)
+                .cloned();
+            (Some(entry), root)
+        } else {
+            if !adding {
+                return None;
+            }
+            let root = entries
+                .iter()
+                .find(|e| e.id == tree_id && e.ui_thread == 0)?
+                .clone();
+            (None, Some(root))
         }
-        if !adding {
-            return None;
-        }
-        entries
-            .iter()
-            .find(|e| e.id == tree_id && e.ui_thread == 0)?
-            .clone()
     };
+    let root = root?;
     // В одном процессе Проводника у разных окон могут быть разные очереди.
-    // Выбираем очередь в обработчике дерева, до перехода на другой поток.
-    let dispatcher = match xaml::current_dispatcher() {
+    // Также TID мог быть переиспользован новым окном с другим DispatcherQueue.
+    let live_dispatcher = match xaml::current_dispatcher() {
         Ok(Some(queue)) => Some(queue),
-        Ok(None) => root.dispatcher.clone(),
+        Ok(None) => None,
         Err(err) => {
             crate::log(format!("Очередь текущего окна WinUI недоступна: {err}"));
-            root.dispatcher.clone()
+            None
         }
     };
+    if let Some(prev) = &existing {
+        let changed = match (&prev.dispatcher, &live_dispatcher) {
+            (Some(old), Some(live)) => old.as_raw() != live.as_raw(),
+            _ => false,
+        };
+        if !changed {
+            return existing;
+        }
+    }
+    let dispatcher = live_dispatcher.or_else(|| root.dispatcher.clone());
     let child = TreeEntry {
         id: tree_id,
         ui_thread: thread,
@@ -466,6 +541,7 @@ fn change_target(tree_id: usize, thread: u32, adding: bool) -> Option<TreeEntry>
         lookup_failed: Arc::new(AtomicBool::new(false)),
         controls_ready: Arc::new(AtomicBool::new(false)),
         detached: Arc::clone(&root.detached),
+        replaced: Arc::new(AtomicBool::new(false)),
         modified_count: Arc::new(AtomicU32::new(0)),
         inner: Arc::new(Mutex::new(TreeState::new())),
     };
@@ -473,8 +549,100 @@ fn change_target(tree_id: usize, thread: u32, adding: bool) -> Option<TreeEntry>
     if root.detached.load(Ordering::Acquire) {
         return None;
     }
+    if let Some(prev) = existing {
+        if let Some(pos) = entries
+            .iter()
+            .position(|e| e.id == tree_id && e.ui_thread == thread)
+        {
+            if Arc::ptr_eq(&entries[pos].inner, &prev.inner) {
+                let removed = entries.swap_remove(pos);
+                removed.replaced.store(true, Ordering::Release);
+            } else {
+                // Параллельный вызов уже заменил устаревшую запись.
+                return Some(entries[pos].clone());
+            }
+        }
+    } else if let Some(already) = entries
+        .iter()
+        .find(|e| e.id == tree_id && e.ui_thread == thread)
+    {
+        return Some(already.clone());
+    }
     entries.push(child.clone());
     Some(child)
+}
+
+fn record_tree_change(
+    entry: &TreeEntry,
+    parent: InstanceHandle,
+    handle: InstanceHandle,
+    type_name: String,
+    name: String,
+    mutation: i32,
+    enqueue: bool,
+) {
+    if entry.is_detached() {
+        return;
+    }
+    if mutation == MUTATION_ADD {
+        let interesting = is_interesting_node(entry.is_winui3, &type_name, &name);
+        let mut should_schedule = false;
+        if let Ok(mut state) = entry.inner.lock() {
+            if let Some(old_parent) = state.nodes.get(&handle).map(|old| old.parent)
+                && old_parent != parent
+            {
+                state.detach_child(old_parent, handle);
+            }
+            let stale_props: Vec<_> = state.properties(handle).map(|(p, _)| p).collect();
+            for prop in stale_props {
+                state.modified.remove(&(handle, prop));
+            }
+            entry
+                .modified_count
+                .store(state.modified.len() as u32, Ordering::Release);
+            let info = NodeInfo {
+                parent,
+                type_name,
+                name,
+            };
+            state.nodes.insert(handle, info);
+            if parent != 0 && parent != handle {
+                let kids = state.children.entry(parent).or_default();
+                if !kids.contains(&handle) {
+                    kids.push(handle);
+                }
+            }
+            if interesting {
+                state.candidates.insert(handle);
+            } else {
+                state.candidates.remove(&handle);
+            }
+            if enqueue {
+                should_schedule = state.enqueue_candidates_from(handle, entry.is_winui3);
+            }
+        }
+        if should_schedule {
+            schedule_chunk_apply(entry);
+        }
+    } else if let Ok(mut state) = entry.inner.lock() {
+        if let Some(old) = state.nodes.remove(&handle) {
+            state.detach_child(old.parent, handle);
+        }
+        if state.children.get(&handle).is_some_and(Vec::is_empty) {
+            state.children.remove(&handle);
+        }
+        state.command_brushes.remove(&handle);
+        state.candidates.remove(&handle);
+        // Запись в очереди можно оставить: при обработке отсутствующий узел
+        // не создаёт операций, а при повторном добавлении будет взят новый.
+        let names: Vec<_> = state.properties(handle).map(|(name, _)| name).collect();
+        for name in names {
+            state.modified.remove(&(handle, name));
+        }
+        entry
+            .modified_count
+            .store(state.modified.len() as u32, Ordering::Release);
+    }
 }
 
 pub fn on_tree_change(
@@ -492,58 +660,24 @@ pub fn on_tree_change(
     let Some(entry) = change_target(tree_id, thread, mutation == MUTATION_ADD) else {
         return;
     };
-    if entry.detached.load(Ordering::Acquire) {
-        return;
-    }
-    if mutation == MUTATION_ADD {
-        let interesting = is_interesting_node(entry.is_winui3, &type_name, &name);
-        let mut should_schedule = false;
-        if let Ok(mut state) = entry.inner.lock() {
-            let info = NodeInfo {
-                parent,
-                type_name,
-                name,
-            };
-            state.nodes.insert(handle, info);
-            let info = &state.nodes[&handle];
-            let in_scope = interesting
-                && (!entry.is_winui3 || is_winui3_target_in_scope(&state, handle, info));
-            if interesting {
-                state.candidates.insert(handle);
-            } else {
-                state.candidates.remove(&handle);
-            }
-            if in_scope && ipc::is_active_fast() && state.pending_set.insert(handle) {
-                state.pending_apply.push_back(handle);
-                should_schedule = true;
-            }
-        }
-        if should_schedule {
-            schedule_chunk_apply(&entry);
-        }
-    } else if let Ok(mut state) = entry.inner.lock() {
-        state.nodes.remove(&handle);
-        state.command_brushes.remove(&handle);
-        state.candidates.remove(&handle);
-        // Запись в очереди можно оставить: при обработке отсутствующий узел
-        // не создаёт операций, а при повторном добавлении будет взят новый.
-        let names: Vec<_> = state.properties(handle).map(|(name, _)| name).collect();
-        for name in names {
-            state.modified.remove(&(handle, name));
-        }
-        entry
-            .modified_count
-            .store(state.modified.len() as u32, Ordering::Release);
-    }
+    record_tree_change(
+        &entry,
+        parent,
+        handle,
+        type_name,
+        name,
+        mutation,
+        ipc::is_active_fast(),
+    );
 }
 
-pub fn reapply(explorer: bool, taskbar: bool) {
+fn reapply_inner(explorer: bool, taskbar: bool, force: bool) {
     if !explorer && !taskbar {
         return;
     }
     let entries: Vec<TreeEntry> = TREES.lock().map(|g| g.clone()).unwrap_or_default();
     for entry in entries {
-        if entry.detached.load(Ordering::Acquire)
+        if entry.is_detached()
             || (entry.is_winui3 && entry.ui_thread == 0)
             || !(if entry.is_winui3 { explorer } else { taskbar })
         {
@@ -552,10 +686,23 @@ pub fn reapply(explorer: bool, taskbar: bool) {
         // На UI-потоке останется одна задача на дерево. Каждая порция
         // берёт свежие настройки, даже если ползунок успел уйти дальше.
         if let Ok(mut state) = entry.inner.lock() {
+            if force {
+                for (_, val) in state.modified.values_mut() {
+                    val.clear();
+                }
+            }
             state.requeue();
         }
         schedule_chunk_apply(&entry);
     }
+}
+
+pub fn reapply(explorer: bool, taskbar: bool) {
+    reapply_inner(explorer, taskbar, false);
+}
+
+pub fn reapply_forced(explorer: bool, taskbar: bool) {
+    reapply_inner(explorer, taskbar, true);
 }
 
 fn revert_properties(entry: &TreeEntry) {
@@ -759,7 +906,7 @@ struct PlannedProp {
     prop_name: &'static str,
     value_type: &'static str,
     value_str: String,
-    cached_index: Option<Option<u32>>,
+    cached_index: Option<u32>,
     save_brush: bool,
 }
 
@@ -785,9 +932,6 @@ fn queue_prop(
         .prop_cache
         .get(&(type_name.to_owned(), prop_name))
         .copied();
-    if matches!(cached_index, Some(None)) {
-        return;
-    }
     let already_same = state
         .modified
         .get(&(handle, prop_name))
@@ -882,7 +1026,12 @@ fn plan_winui3_explorer(
             1 if command_surface(info)
                 || matches!(
                     info.name.as_str(),
-                    "MainGrid" | "ContentRoot" | "RootGrid" | "BackgroundBorder" | "Background"
+                    "MainGrid"
+                        | "ContentRoot"
+                        | "RootGrid"
+                        | "BackgroundBorder"
+                        | "Background"
+                        | "LayoutRoot"
                 ) =>
             {
                 // Один слой цвета независимо от числа вложенных сеток WinUI.
@@ -1384,33 +1533,17 @@ mod tests {
     }
 
     #[test]
-    fn prop_cache_caches_missing_properties_and_deduplicates_identical_values() {
+    fn prop_cache_caches_resolved_indices_without_poisoning_missing_nodes() {
         let mut state = TreeState::new();
         state.prop_cache.insert(
-            ("Microsoft.UI.Xaml.Controls.Grid".into(), "BorderBrush"),
-            None,
-        );
-        state.prop_cache.insert(
             ("Microsoft.UI.Xaml.Controls.Border".into(), "Background"),
-            Some(7),
+            7,
         );
         state
             .modified
             .insert((42, "Background"), (7, "#00000000".into()));
 
         let mut ops = PropertyPlan::default();
-        // Отсутствующее в prop_cache свойство пропускается.
-        queue_prop(
-            &state,
-            10,
-            "Microsoft.UI.Xaml.Controls.Grid",
-            "BorderBrush",
-            "Microsoft.UI.Xaml.Media.SolidColorBrush",
-            "#00000000".into(),
-            &mut ops,
-        );
-        assert!(ops.writes.is_empty());
-
         // Уже установленное с тем же значением свойство пропускается.
         queue_prop(
             &state,
@@ -1434,6 +1567,136 @@ mod tests {
             &mut ops,
         );
         assert_eq!(ops.writes.len(), 1);
-        assert_eq!(ops.writes[0].cached_index, Some(Some(7)));
+        assert_eq!(ops.writes[0].cached_index, Some(7));
+
+        // Неразрешённое свойство другого узла типа Grid не отравляет кэш для других Grid.
+        ops.writes.clear();
+        queue_prop(
+            &state,
+            99,
+            "Microsoft.UI.Xaml.Controls.Grid",
+            "Background",
+            "Microsoft.UI.Xaml.Media.SolidColorBrush",
+            "#5C263957".into(),
+            &mut ops,
+        );
+        assert_eq!(ops.writes.len(), 1);
+        assert_eq!(ops.writes[0].cached_index, None);
+    }
+
+    #[test]
+    fn bottom_up_command_bar_mutations_queue_descendants_and_style_once() {
+        let service: IVisualTreeService = DummyTreeService::default().into();
+        let id = register_tree(true, service, None);
+        let entry = change_target(id, 99, true).unwrap();
+        // Порядок добавления снизу вверх, как в реальном OnVisualTreeChange ([50141]).
+        for (parent, handle, ty, name) in [
+            (9, 10, "Microsoft.UI.Xaml.Controls.Grid", "ContentRoot"),
+            (8, 9, "Microsoft.UI.Xaml.Controls.Grid", "LayoutRoot"),
+            (
+                7,
+                8,
+                "Microsoft.UI.Xaml.Controls.CommandBar",
+                "FileExplorerCommandBar",
+            ),
+            (8, 11, "Microsoft.UI.Xaml.Controls.AppBarButton", ""),
+            (
+                11,
+                12,
+                "Microsoft.UI.Xaml.Controls.Border",
+                "BackgroundBorder",
+            ),
+            (
+                6,
+                7,
+                "Microsoft.UI.Xaml.Controls.Grid",
+                "CommandBarControlRootGrid",
+            ),
+            (0, 6, "FileExplorerExtensions.CommandBarControl", ""),
+        ] {
+            record_tree_change(
+                &entry,
+                parent,
+                handle,
+                ty.into(),
+                name.into(),
+                MUTATION_ADD,
+                true,
+            );
+        }
+        let cfg = ShellConfig {
+            explorer_enabled: 1,
+            explorer_command_bar: 1,
+            explorer_commands_argb: 0x5C26_3957,
+            ..Default::default()
+        };
+        let state = entry.inner.lock().unwrap();
+        for expected in [6, 7, 8, 9, 10] {
+            assert!(
+                state.pending_apply.contains(&expected),
+                "node {expected} must be queued after bottom-up parent arrival"
+            );
+        }
+        let mut ops = PropertyPlan::default();
+        for h in 6..=12 {
+            plan_node_props(true, &state, h, &cfg, &mut ops);
+        }
+        drop(state);
+        let planned: Vec<_> = ops
+            .writes
+            .iter()
+            .map(|p| (p.handle, p.prop_name, p.value_str.as_str()))
+            .collect();
+        assert_eq!(
+            planned,
+            vec![
+                (6, "Background", "#00000000"),
+                (7, "Background", "#5C263957"),
+                (8, "Background", "#00000000"),
+                (9, "Background", "#00000000"),
+                (10, "Background", "#00000000"),
+            ]
+        );
+        remove_tree(id);
+    }
+
+    #[test]
+    fn reapply_forced_requeues_existing_properties_without_overwriting_saved_brush() {
+        let service: IVisualTreeService = DummyTreeService::default().into();
+        let id = register_tree(true, service, None);
+        let entry = change_target(id, 100, true).unwrap();
+        {
+            let mut state = entry.inner.lock().unwrap();
+            state.nodes.insert(
+                2,
+                NodeInfo {
+                    parent: 0,
+                    type_name: "Microsoft.UI.Xaml.Controls.Grid".into(),
+                    name: "CommandBarControlRootGrid".into(),
+                },
+            );
+            state.candidates.insert(2);
+            state
+                .modified
+                .insert((2, "Background"), (16, "#5C263957".into()));
+            state.command_brushes.insert(2, 777);
+        }
+        reapply_forced(true, false);
+        let cfg = ShellConfig {
+            explorer_enabled: 1,
+            explorer_command_bar: 1,
+            explorer_commands_argb: 0x5C26_3957,
+            ..Default::default()
+        };
+        let state = entry.inner.lock().unwrap();
+        assert!(state.pending_apply.contains(&2));
+        assert_eq!(state.command_brushes.get(&2), Some(&777));
+        let mut ops = PropertyPlan::default();
+        plan_node_props(true, &state, 2, &cfg, &mut ops);
+        assert_eq!(ops.writes.len(), 1);
+        assert_eq!(ops.writes[0].value_str, "#5C263957");
+        assert!(!ops.writes[0].save_brush);
+        drop(state);
+        remove_tree(id);
     }
 }

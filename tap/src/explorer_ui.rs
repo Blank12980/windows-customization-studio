@@ -22,7 +22,7 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    GetCapture, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{BOOL, HRESULT, w};
@@ -47,7 +47,15 @@ const HDF_SORTUP: i32 = 0x0400;
 const DTT_TEXTCOLOR: u32 = 1;
 const DTT_COMPOSITED: u32 = 1 << 13;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_NCMOUSELEAVE: u32 = 0x02A2;
+const WM_POINTERUPDATE: u32 = 0x0245;
+const WM_POINTERDOWN: u32 = 0x0246;
+const WM_POINTERUP: u32 = 0x0247;
+const SBM_SETRANGE: u32 = 0x00E2;
+const SBM_ENABLE_ARROWS: u32 = 0x00E4;
+const SBM_SETRANGEREDRAW: u32 = 0x00E6;
 const OBJID_VSCROLL_ID: i32 = -5;
+const STATE_SYSTEM_UNAVAILABLE: u32 = 0x0000_0001;
 const STATE_SYSTEM_INVISIBLE: u32 = 0x0000_8000;
 
 type FnSubclassProc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM, usize, usize) -> isize;
@@ -207,13 +215,92 @@ static RESCAN_PENDING: Mutex<Option<HashSet<isize>>> = Mutex::new(None);
 static SYNC_POSTED: Mutex<Option<HashSet<isize>>> = Mutex::new(None);
 static ATTACH_EPOCH: AtomicU32 = AtomicU32::new(1);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScrollHit {
+    LineUp,
+    PageUp,
+    Thumb,
+    PageDown,
+    LineDown,
+}
+
+fn hit_test_scrollbar(
+    pt: i32,
+    length: i32,
+    arrow: i32,
+    thumb_top: i32,
+    thumb_bottom: i32,
+) -> ScrollHit {
+    if pt < arrow {
+        ScrollHit::LineUp
+    } else if pt >= length.saturating_sub(arrow) {
+        ScrollHit::LineDown
+    } else if pt < thumb_top {
+        ScrollHit::PageUp
+    } else if pt >= thumb_bottom {
+        ScrollHit::PageDown
+    } else {
+        ScrollHit::Thumb
+    }
+}
+
+fn compute_drag_pos(
+    pt: i32,
+    grab_offset: i32,
+    track_start: i32,
+    travel_px: i32,
+    n_min: i32,
+    max_pos: i32,
+) -> i32 {
+    if travel_px <= 0 || max_pos <= n_min {
+        return n_min;
+    }
+    let range = i64::from(max_pos) - i64::from(n_min);
+    let travel = i64::from(travel_px);
+    let delta = (i64::from(pt) - i64::from(grab_offset) - i64::from(track_start)).clamp(0, travel);
+    let pos = i64::from(n_min) + (delta * range + travel / 2) / travel;
+    pos.clamp(i64::from(n_min), i64::from(max_pos)) as i32
+}
+
+fn make_sb_wparam(code: u32, pos: i32) -> WPARAM {
+    ((pos.clamp(0, 0xFFFF) as usize) << 16) | (code as usize & 0xFFFF)
+}
+
+#[derive(Clone, Copy)]
+enum DragKind {
+    Thumb {
+        grab_offset: i32,
+        track_start: i32,
+        travel_px: i32,
+        n_min: i32,
+        max_pos: i32,
+        start_pos: i32,
+        last_pos: i32,
+    },
+    Repeat {
+        cmd: u32,
+        cursor_axis: i32,
+        fast: bool,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct ScrollDrag {
+    hwnd: isize,
+    vert: bool,
+    kind: DragKind,
+}
+
 thread_local! {
     static HEADER_THEME_CACHE: Cell<(isize, isize)> = const { Cell::new((0, 0)) };
     static LAST_LAZY_RESCAN: Cell<Option<(isize, std::time::Instant)>> = const { Cell::new(None) };
+    static SCROLL_DRAG: Cell<Option<ScrollDrag>> = const { Cell::new(None) };
 }
 
 const TIMER_RESCAN_CHILDREN: usize = 0x5441_4B10;
 const TIMER_RESCAN_FOLLOWUP: usize = 0x5441_4B11;
+const TIMER_SB_REPEAT: usize = 0x5441_4B12;
+const TIMER_TV_SB_REPAINT: usize = 0x5441_4B13;
 
 pub fn is_tracked_child(hwnd: HWND) -> bool {
     let key = hwnd as isize;
@@ -387,9 +474,22 @@ unsafe extern "system" fn files_proc(
                 | WM_MOUSEHWHEEL
                 | WM_MOUSEMOVE
                 | WM_MOUSELEAVE
+                | WM_LBUTTONDOWN
+                | WM_LBUTTONUP
+                | WM_RBUTTONDOWN
+                | WM_MBUTTONDOWN
+                | WM_MBUTTONUP
+                | WM_KEYDOWN
+                | WM_KEYUP
+                | WM_CHAR
+                | WM_CAPTURECHANGED
+                | WM_POINTERUPDATE
+                | WM_POINTERDOWN
+                | WM_POINTERUP
                 | WM_TIMER
                 | WM_SETFOCUS
                 | WM_KILLFOCUS
+                | WM_USER..=0x7FFF
         ) && ipc::is_explorer_active_fast()
         {
             hooks::enter_explorer_paint();
@@ -779,6 +879,7 @@ unsafe extern "system" fn cabinet_proc(
             if ipc::is_explorer_active_fast() {
                 schedule_navigation_rescan(hwnd);
                 refresh_themes_for_root(hwnd);
+                crate::xaml_styler::reapply_forced(true, false);
             }
         } else if msg == WM_ACTIVATE && (wparam & 0xFFFF) != 0 && ipc::is_explorer_active_fast() {
             schedule_lazy_rescan(hwnd);
@@ -1216,6 +1317,60 @@ fn paint_header(hwnd: HWND, cfg: &ShellConfig, hot_idx: Option<i32>) -> bool {
 
 // ---- ScrollBar (дочернее окно полосы прокрутки списка файлов) ------------------
 
+fn clear_scroll_drag(hwnd: HWND) -> Option<ScrollDrag> {
+    let taken = SCROLL_DRAG.with(|cell| {
+        cell.get()
+            .filter(|d| d.hwnd == hwnd as isize)
+            .inspect(|_| cell.set(None))
+    });
+    if taken.is_some() {
+        unsafe { KillTimer(hwnd, TIMER_SB_REPEAT) };
+    }
+    taken
+}
+
+fn set_sb_pos_silent(api: &ComctlApi, hwnd: HWND, pos: i32) {
+    let mut si = SCROLLINFO {
+        cbSize: size_of::<SCROLLINFO>() as u32,
+        fMask: SIF_POS,
+        nMin: 0,
+        nMax: 0,
+        nPage: 0,
+        nPos: pos,
+        nTrackPos: 0,
+    };
+    unsafe {
+        (api.def)(
+            hwnd,
+            SBM_SETSCROLLINFO,
+            0,
+            (&mut si as *mut SCROLLINFO) as LPARAM,
+        )
+    };
+}
+
+fn scrollbar_axis(lparam: LPARAM, vert: bool) -> i32 {
+    if vert {
+        ((lparam >> 16) & 0xFFFF) as i16 as i32
+    } else {
+        (lparam & 0xFFFF) as i16 as i32
+    }
+}
+
+fn cursor_in_client(hwnd: HWND) -> bool {
+    let mut pt = POINT::default();
+    let mut rc = RECT::default();
+    unsafe {
+        GetCursorPos(&mut pt) != 0
+            && ScreenToClient(hwnd, &mut pt) != 0
+            && GetClientRect(hwnd, &mut rc) != 0
+            && pt.x >= rc.left
+            && pt.x < rc.right
+            && pt.y >= rc.top
+            && pt.y < rc.bottom
+    }
+}
+
 unsafe extern "system" fn scrollbar_proc(
     hwnd: HWND,
     msg: u32,
@@ -1229,6 +1384,7 @@ unsafe extern "system" fn scrollbar_proc(
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         };
         if msg == WM_NCDESTROY {
+            let _ = clear_scroll_drag(hwnd);
             let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
             unsafe { (api.remove)(hwnd, scrollbar_proc, subclass_id) };
             remove_from(&SCROLLBARS, hwnd);
@@ -1242,6 +1398,7 @@ unsafe extern "system" fn scrollbar_proc(
             return unsafe { (api.def)(hwnd, msg, wparam, lparam) };
         }
         if msg == msg_unsubclass() {
+            let _ = clear_scroll_drag(hwnd);
             unsafe {
                 (api.remove)(hwnd, scrollbar_proc, subclass_id);
                 InvalidateRect(hwnd, null(), 1);
@@ -1254,11 +1411,18 @@ unsafe extern "system" fn scrollbar_proc(
             WM_ERASEBKGND
                 | WM_MOUSEMOVE
                 | WM_MOUSELEAVE
+                | WM_LBUTTONDOWN
+                | WM_LBUTTONDBLCLK
+                | WM_LBUTTONUP
+                | WM_TIMER
                 | WM_PAINT
                 | WM_CAPTURECHANGED
                 | WM_CANCELMODE
+                | WM_ENABLE
                 | SBM_SETPOS
                 | SBM_SETSCROLLINFO
+                | SBM_SETRANGEREDRAW
+                | SBM_ENABLE_ARROWS
         ) || !ipc::is_explorer_active_fast()
         {
             return unsafe { (api.def)(hwnd, msg, wparam, lparam) };
@@ -1266,15 +1430,184 @@ unsafe extern "system" fn scrollbar_proc(
         let cfg: ShellConfig = ipc::cached_config();
         let active = cfg.explorer_scrollbar != 0;
         if !active {
+            let _ = clear_scroll_drag(hwnd);
             return unsafe { (api.def)(hwnd, msg, wparam, lparam) };
         }
 
         match msg {
             WM_ERASEBKGND => return 1,
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                let mut rc = RECT::default();
+                if unsafe { GetClientRect(hwnd, &mut rc) } == 0 {
+                    return 0;
+                }
+                let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+                if w <= 0 || h <= 0 {
+                    return 0;
+                }
+                let vert = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32 & 1 != 0 || h > w;
+                let mut sbi = SCROLLBARINFO {
+                    cbSize: size_of::<SCROLLBARINFO>() as u32,
+                    ..Default::default()
+                };
+                if unsafe { GetScrollBarInfo(hwnd, OBJID_CLIENT, &mut sbi) } == 0 {
+                    return 0;
+                }
+                let mut si = SCROLLINFO {
+                    cbSize: size_of::<SCROLLINFO>() as u32,
+                    fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
+                    ..Default::default()
+                };
+                if unsafe { GetScrollInfo(hwnd, SB_CTL, &mut si) } == 0 {
+                    return 0;
+                }
+                let page_span = (i64::from(si.nPage) - 1).max(0);
+                let max_pos = (i64::from(si.nMax) - page_span)
+                    .max(i64::from(si.nMin))
+                    .min(i64::from(i32::MAX)) as i32;
+                if (sbi.rgstate[0] & (STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_UNAVAILABLE)) != 0
+                    || max_pos <= si.nMin
+                {
+                    return 0;
+                }
+                let length = if vert { h } else { w };
+                let arrow = sbi.dxyLineButton.max(0).min(length / 2);
+                let track_start = arrow;
+                let track_end = length.saturating_sub(arrow);
+                let thumb_top = sbi.xyThumbTop.clamp(track_start, track_end);
+                let thumb_bottom = sbi.xyThumbBottom.clamp(thumb_top, track_end);
+                let thumb_len = (thumb_bottom - thumb_top).max(0);
+                let travel_px = (track_end - track_start - thumb_len).max(0);
+                let pt = scrollbar_axis(lparam, vert);
+                let hit = hit_test_scrollbar(pt, length, arrow, thumb_top, thumb_bottom);
+                let _ = clear_scroll_drag(hwnd);
+                match hit {
+                    ScrollHit::Thumb => {
+                        SCROLL_DRAG.with(|cell| {
+                            cell.set(Some(ScrollDrag {
+                                hwnd: hwnd as isize,
+                                vert,
+                                kind: DragKind::Thumb {
+                                    grab_offset: pt - thumb_top,
+                                    track_start,
+                                    travel_px,
+                                    n_min: si.nMin,
+                                    max_pos,
+                                    start_pos: si.nPos,
+                                    last_pos: si.nPos,
+                                },
+                            }));
+                        });
+                        unsafe {
+                            SetCapture(hwnd);
+                            (api.set)(hwnd, scrollbar_proc, subclass_id, 1);
+                        }
+                        paint_scrollbar_now(hwnd, &cfg, true);
+                    }
+                    ScrollHit::LineUp
+                    | ScrollHit::PageUp
+                    | ScrollHit::PageDown
+                    | ScrollHit::LineDown => {
+                        let cmd = match hit {
+                            ScrollHit::LineUp => SB_LINEUP,
+                            ScrollHit::PageUp => SB_PAGEUP,
+                            ScrollHit::PageDown => SB_PAGEDOWN,
+                            ScrollHit::LineDown => SB_LINEDOWN,
+                            ScrollHit::Thumb => unreachable!(),
+                        } as u32;
+                        SCROLL_DRAG.with(|cell| {
+                            cell.set(Some(ScrollDrag {
+                                hwnd: hwnd as isize,
+                                vert,
+                                kind: DragKind::Repeat {
+                                    cmd,
+                                    cursor_axis: pt,
+                                    fast: false,
+                                },
+                            }));
+                        });
+                        unsafe {
+                            SetCapture(hwnd);
+                            (api.set)(hwnd, scrollbar_proc, subclass_id, 1);
+                        }
+                        let parent = unsafe { GetParent(hwnd) };
+                        let scroll_msg = if vert { WM_VSCROLL } else { WM_HSCROLL };
+                        if !parent.is_null() {
+                            unsafe {
+                                SendMessageW(parent, scroll_msg, cmd as WPARAM, hwnd as LPARAM)
+                            };
+                        }
+                        unsafe { SetTimer(hwnd, TIMER_SB_REPEAT, 320, None) };
+                        paint_scrollbar_now(hwnd, &cfg, true);
+                    }
+                }
+                return 0;
+            }
             WM_MOUSEMOVE => {
+                if let Some(mut drag) =
+                    SCROLL_DRAG.with(|cell| cell.get().filter(|d| d.hwnd == hwnd as isize))
+                {
+                    let pt = scrollbar_axis(lparam, drag.vert);
+                    match drag.kind {
+                        DragKind::Thumb {
+                            grab_offset,
+                            track_start,
+                            travel_px,
+                            n_min,
+                            max_pos,
+                            start_pos,
+                            last_pos,
+                        } => {
+                            let new_pos = compute_drag_pos(
+                                pt,
+                                grab_offset,
+                                track_start,
+                                travel_px,
+                                n_min,
+                                max_pos,
+                            );
+                            if new_pos != last_pos {
+                                drag.kind = DragKind::Thumb {
+                                    grab_offset,
+                                    track_start,
+                                    travel_px,
+                                    n_min,
+                                    max_pos,
+                                    start_pos,
+                                    last_pos: new_pos,
+                                };
+                                // Обновляем SCROLL_DRAG до SendMessageW из-за синхронного
+                                // возврата SBM_SETSCROLLINFO / SBM_SETPOS от родителя.
+                                SCROLL_DRAG.with(|cell| cell.set(Some(drag)));
+                                set_sb_pos_silent(api, hwnd, new_pos);
+                                let parent = unsafe { GetParent(hwnd) };
+                                let scroll_msg = if drag.vert { WM_VSCROLL } else { WM_HSCROLL };
+                                if !parent.is_null() {
+                                    unsafe {
+                                        SendMessageW(
+                                            parent,
+                                            scroll_msg,
+                                            make_sb_wparam(SB_THUMBTRACK as u32, new_pos),
+                                            hwnd as LPARAM,
+                                        );
+                                    }
+                                }
+                                paint_scrollbar_now(hwnd, &cfg, true);
+                            }
+                        }
+                        DragKind::Repeat { cmd, fast, .. } => {
+                            drag.kind = DragKind::Repeat {
+                                cmd,
+                                cursor_axis: pt,
+                                fast,
+                            };
+                            SCROLL_DRAG.with(|cell| cell.set(Some(drag)));
+                        }
+                    }
+                    return 0;
+                }
                 if ref_data == 0 {
                     unsafe { (api.set)(hwnd, scrollbar_proc, subclass_id, 1) };
-                    unsafe { InvalidateRect(hwnd, null(), 0) };
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
                         dwFlags: TME_LEAVE,
@@ -1283,20 +1616,162 @@ unsafe extern "system" fn scrollbar_proc(
                     };
                     unsafe { TrackMouseEvent(&mut tme) };
                 }
+                paint_scrollbar_now(hwnd, &cfg, true);
+                return 0;
             }
             WM_MOUSELEAVE => {
                 if ref_data != 0 {
                     unsafe { (api.set)(hwnd, scrollbar_proc, subclass_id, 0) };
-                    unsafe { InvalidateRect(hwnd, null(), 0) };
+                }
+                let dragging =
+                    SCROLL_DRAG.with(|cell| cell.get().is_some_and(|d| d.hwnd == hwnd as isize));
+                if !dragging {
+                    paint_scrollbar_now(hwnd, &cfg, false);
+                }
+                return 0;
+            }
+            WM_TIMER if wparam == TIMER_SB_REPEAT => {
+                if let Some(mut drag) =
+                    SCROLL_DRAG.with(|cell| cell.get().filter(|d| d.hwnd == hwnd as isize))
+                    && let DragKind::Repeat {
+                        cmd,
+                        cursor_axis,
+                        fast,
+                    } = drag.kind
+                {
+                    if !fast {
+                        drag.kind = DragKind::Repeat {
+                            cmd,
+                            cursor_axis,
+                            fast: true,
+                        };
+                        SCROLL_DRAG.with(|cell| cell.set(Some(drag)));
+                        unsafe { SetTimer(hwnd, TIMER_SB_REPEAT, 50, None) };
+                    }
+                    let mut should_send = true;
+                    if cmd == SB_PAGEUP as u32 || cmd == SB_PAGEDOWN as u32 {
+                        let mut sbi = SCROLLBARINFO {
+                            cbSize: size_of::<SCROLLBARINFO>() as u32,
+                            ..Default::default()
+                        };
+                        if unsafe { GetScrollBarInfo(hwnd, OBJID_CLIENT, &mut sbi) } != 0 {
+                            should_send = if cmd == SB_PAGEUP as u32 {
+                                cursor_axis < sbi.xyThumbTop
+                            } else {
+                                cursor_axis >= sbi.xyThumbBottom
+                            };
+                        }
+                    }
+                    if should_send {
+                        let parent = unsafe { GetParent(hwnd) };
+                        let scroll_msg = if drag.vert { WM_VSCROLL } else { WM_HSCROLL };
+                        if !parent.is_null() {
+                            unsafe {
+                                SendMessageW(parent, scroll_msg, cmd as WPARAM, hwnd as LPARAM)
+                            };
+                        }
+                    }
+                    paint_scrollbar_now(hwnd, &cfg, true);
+                } else {
+                    unsafe { KillTimer(hwnd, TIMER_SB_REPEAT) };
+                }
+                return 0;
+            }
+            WM_LBUTTONUP => {
+                if let Some(drag) = clear_scroll_drag(hwnd) {
+                    unsafe { ReleaseCapture() };
+                    let parent = unsafe { GetParent(hwnd) };
+                    let scroll_msg = if drag.vert { WM_VSCROLL } else { WM_HSCROLL };
+                    if !parent.is_null() {
+                        if let DragKind::Thumb { last_pos, .. } = drag.kind {
+                            unsafe {
+                                SendMessageW(
+                                    parent,
+                                    scroll_msg,
+                                    make_sb_wparam(SB_THUMBPOSITION as u32, last_pos),
+                                    hwnd as LPARAM,
+                                );
+                            }
+                        }
+                        unsafe {
+                            SendMessageW(
+                                parent,
+                                scroll_msg,
+                                SB_ENDSCROLL as WPARAM,
+                                hwnd as LPARAM,
+                            );
+                        }
+                    }
+                    let hovered = cursor_in_client(hwnd);
+                    unsafe {
+                        (api.set)(hwnd, scrollbar_proc, subclass_id, usize::from(hovered));
+                    }
+                    paint_scrollbar_now(hwnd, &cfg, hovered);
+                    return 0;
                 }
             }
-            WM_CAPTURECHANGED | WM_CANCELMODE | SBM_SETPOS | SBM_SETSCROLLINFO => {
-                let result = unsafe { (api.def)(hwnd, msg, wparam, lparam) };
-                if matches!(msg, WM_CAPTURECHANGED | WM_CANCELMODE)
-                    || unsafe { GetCapture() } == hwnd
-                {
-                    unsafe { InvalidateRect(hwnd, null(), 0) };
+            WM_CAPTURECHANGED | WM_CANCELMODE => {
+                if let Some(drag) = clear_scroll_drag(hwnd) {
+                    let parent = unsafe { GetParent(hwnd) };
+                    let scroll_msg = if drag.vert { WM_VSCROLL } else { WM_HSCROLL };
+                    if msg == WM_CANCELMODE {
+                        unsafe { ReleaseCapture() };
+                        if let DragKind::Thumb { start_pos, .. } = drag.kind {
+                            set_sb_pos_silent(api, hwnd, start_pos);
+                            if !parent.is_null() {
+                                unsafe {
+                                    SendMessageW(
+                                        parent,
+                                        scroll_msg,
+                                        make_sb_wparam(SB_THUMBTRACK as u32, start_pos),
+                                        hwnd as LPARAM,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    if !parent.is_null() {
+                        unsafe {
+                            SendMessageW(
+                                parent,
+                                scroll_msg,
+                                SB_ENDSCROLL as WPARAM,
+                                hwnd as LPARAM,
+                            );
+                        }
+                    }
+                    unsafe { (api.set)(hwnd, scrollbar_proc, subclass_id, 0) };
+                    paint_scrollbar_now(hwnd, &cfg, false);
+                    return 0;
                 }
+                let result = unsafe { (api.def)(hwnd, msg, wparam, lparam) };
+                paint_scrollbar_now(hwnd, &cfg, false);
+                return result;
+            }
+            SBM_SETSCROLLINFO => {
+                let want_redraw = wparam != 0;
+                let result = unsafe { (api.def)(hwnd, SBM_SETSCROLLINFO, 0, lparam) };
+                if want_redraw {
+                    paint_scrollbar_now(hwnd, &cfg, ref_data != 0);
+                }
+                return result;
+            }
+            SBM_SETPOS => {
+                let want_redraw = lparam != 0;
+                let result = unsafe { (api.def)(hwnd, SBM_SETPOS, wparam, 0) };
+                if want_redraw {
+                    paint_scrollbar_now(hwnd, &cfg, ref_data != 0);
+                }
+                return result;
+            }
+            SBM_SETRANGEREDRAW => {
+                let result = unsafe { (api.def)(hwnd, SBM_SETRANGE, wparam, lparam) };
+                paint_scrollbar_now(hwnd, &cfg, ref_data != 0);
+                return result;
+            }
+            SBM_ENABLE_ARROWS | WM_ENABLE => {
+                let result = unsafe { (api.def)(hwnd, msg, wparam, lparam) };
+                paint_scrollbar_now(hwnd, &cfg, ref_data != 0);
                 return result;
             }
             WM_PAINT if paint_scrollbar_ctl(hwnd, &cfg, ref_data != 0) => {
@@ -1308,7 +1783,12 @@ unsafe extern "system" fn scrollbar_proc(
     })
 }
 
-fn paint_scrollbar_ctl(hwnd: HWND, cfg: &ShellConfig, hovered: bool) -> bool {
+fn render_scrollbar(
+    hwnd: HWND,
+    cfg: &ShellConfig,
+    hovered: bool,
+    blit: impl FnOnce(&Canvas32, i32, i32) -> bool,
+) -> bool {
     let mut rc = RECT::default();
     if unsafe { GetClientRect(hwnd, &mut rc) } == 0 {
         return false;
@@ -1326,7 +1806,9 @@ fn paint_scrollbar_ctl(hwnd: HWND, cfg: &ShellConfig, hovered: bool) -> bool {
         return false;
     }
     let vert = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32 & 1 != 0 || h > w;
-    let hot = hovered || unsafe { GetCapture() } == hwnd;
+    let hot = hovered
+        || unsafe { GetCapture() } == hwnd
+        || SCROLL_DRAG.with(|c| c.get().is_some_and(|d| d.hwnd == hwnd as isize));
     let dark = ipc::is_dark();
     // До BeginPaint можно безопасно отдать отрисовку Windows при отказе буфера.
     draw::with_scratch(w, h, |canvas| {
@@ -1334,6 +1816,13 @@ fn paint_scrollbar_ctl(hwnd: HWND, cfg: &ShellConfig, hovered: bool) -> bool {
         if cfg.explorer_scrollbar == 1 {
             draw_fluent_thumb(canvas, rc, vert, &sbi, hot, dark);
         }
+        blit(canvas, w, h)
+    })
+    .unwrap_or(false)
+}
+
+fn paint_scrollbar_ctl(hwnd: HWND, cfg: &ShellConfig, hovered: bool) -> bool {
+    render_scrollbar(hwnd, cfg, hovered, |canvas, w, h| {
         let mut ps = PAINTSTRUCT::default();
         let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
         if hdc.is_null() {
@@ -1345,7 +1834,21 @@ fn paint_scrollbar_ctl(hwnd: HWND, cfg: &ShellConfig, hovered: bool) -> bool {
         }
         true
     })
-    .unwrap_or(false)
+}
+
+fn paint_scrollbar_now(hwnd: HWND, cfg: &ShellConfig, hovered: bool) {
+    let _ = render_scrollbar(hwnd, cfg, hovered, |canvas, w, h| {
+        let hdc = unsafe { GetDC(hwnd) };
+        if hdc.is_null() {
+            return false;
+        }
+        unsafe {
+            BitBlt(hdc, 0, 0, w, h, canvas.dc, 0, 0, SRCCOPY);
+            ReleaseDC(hwnd, hdc);
+            ValidateRect(hwnd, null());
+        }
+        true
+    });
 }
 
 // ---- SysTreeView32 (неклиентский скроллбар навигационной панели) --------------
@@ -1363,6 +1866,7 @@ unsafe extern "system" fn treeview_proc(
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         };
         if msg == WM_NCDESTROY {
+            unsafe { KillTimer(hwnd, TIMER_TV_SB_REPAINT) };
             let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
             unsafe { (api.remove)(hwnd, treeview_proc, subclass_id) };
             remove_from(&TREEVIEWS, hwnd);
@@ -1377,6 +1881,7 @@ unsafe extern "system" fn treeview_proc(
         }
         if msg == msg_unsubclass() {
             unsafe {
+                KillTimer(hwnd, TIMER_TV_SB_REPAINT);
                 (api.remove)(hwnd, treeview_proc, subclass_id);
                 RedrawWindow(hwnd, null(), null_mut(), RDW_INVALIDATE | RDW_FRAME);
             }
@@ -1394,8 +1899,22 @@ unsafe extern "system" fn treeview_proc(
                 | WM_MOUSEWHEEL
                 | WM_SIZE
                 | WM_NCMOUSEMOVE
+                | WM_NCMOUSELEAVE
+                | WM_NCLBUTTONDOWN
                 | WM_MOUSEMOVE
                 | WM_MOUSELEAVE
+                | WM_LBUTTONDOWN
+                | WM_LBUTTONUP
+                | WM_RBUTTONDOWN
+                | WM_MBUTTONDOWN
+                | WM_MBUTTONUP
+                | WM_KEYDOWN
+                | WM_KEYUP
+                | WM_CHAR
+                | WM_CAPTURECHANGED
+                | WM_POINTERUPDATE
+                | WM_POINTERDOWN
+                | WM_POINTERUP
                 | WM_TIMER
                 | WM_SETFOCUS
                 | WM_KILLFOCUS
@@ -1405,6 +1924,22 @@ unsafe extern "system" fn treeview_proc(
         }
         let cfg: ShellConfig = ipc::cached_config();
         let active = cfg.explorer_scrollbar != 0;
+
+        if msg == WM_TIMER && wparam == TIMER_TV_SB_REPAINT {
+            if active {
+                paint_treeview_nc_scrollbar(hwnd, &cfg, true);
+            }
+            return 0;
+        }
+        if active && msg == WM_NCLBUTTONDOWN && wparam == HTVSCROLL as WPARAM {
+            unsafe { SetTimer(hwnd, TIMER_TV_SB_REPAINT, 16, None) };
+            hooks::enter_explorer_paint();
+            let res = unsafe { (api.def)(hwnd, msg, wparam, lparam) };
+            hooks::leave_explorer_paint();
+            unsafe { KillTimer(hwnd, TIMER_TV_SB_REPAINT) };
+            paint_treeview_nc_scrollbar(hwnd, &cfg, false);
+            return res;
+        }
 
         hooks::enter_explorer_paint();
         let res = unsafe { (api.def)(hwnd, msg, wparam, lparam) };
@@ -1416,10 +1951,18 @@ unsafe extern "system" fn treeview_proc(
         if active
             && matches!(
                 msg,
-                WM_NCPAINT | WM_VSCROLL | WM_MOUSEWHEEL | WM_SIZE | WM_NCMOUSEMOVE
+                WM_NCPAINT
+                    | WM_VSCROLL
+                    | WM_MOUSEWHEEL
+                    | WM_SIZE
+                    | WM_NCMOUSEMOVE
+                    | WM_NCMOUSELEAVE
+                    | WM_CAPTURECHANGED
             )
         {
-            paint_treeview_nc_scrollbar(hwnd, &cfg, msg == WM_NCMOUSEMOVE);
+            let hovered =
+                msg == WM_NCMOUSEMOVE || (msg == WM_VSCROLL && unsafe { GetCapture() } == hwnd);
+            paint_treeview_nc_scrollbar(hwnd, &cfg, hovered);
         }
         res
     })
@@ -1549,5 +2092,45 @@ mod tests {
         assert!(pixels[..17 * 17 * 4].iter().all(|&v| v == 0));
         assert_ne!(pixels[(60 * 17 + 8) * 4 + 3], 0);
         assert!(pixels[67 * 17 * 4..].iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn hit_test_scrollbar_identifies_all_five_zones() {
+        assert_eq!(hit_test_scrollbar(0, 200, 17, 50, 100), ScrollHit::LineUp);
+        assert_eq!(hit_test_scrollbar(16, 200, 17, 50, 100), ScrollHit::LineUp);
+        assert_eq!(hit_test_scrollbar(17, 200, 17, 50, 100), ScrollHit::PageUp);
+        assert_eq!(hit_test_scrollbar(49, 200, 17, 50, 100), ScrollHit::PageUp);
+        assert_eq!(hit_test_scrollbar(50, 200, 17, 50, 100), ScrollHit::Thumb);
+        assert_eq!(hit_test_scrollbar(99, 200, 17, 50, 100), ScrollHit::Thumb);
+        assert_eq!(
+            hit_test_scrollbar(100, 200, 17, 50, 100),
+            ScrollHit::PageDown
+        );
+        assert_eq!(
+            hit_test_scrollbar(182, 200, 17, 50, 100),
+            ScrollHit::PageDown
+        );
+        assert_eq!(
+            hit_test_scrollbar(183, 200, 17, 50, 100),
+            ScrollHit::LineDown
+        );
+        assert_eq!(
+            hit_test_scrollbar(199, 200, 17, 50, 100),
+            ScrollHit::LineDown
+        );
+    }
+
+    #[test]
+    fn drag_pos_handles_rounding_clamping_and_large_ranges() {
+        assert_eq!(compute_drag_pos(0, 10, 17, 100, 0, 1000), 0);
+        assert_eq!(compute_drag_pos(27, 10, 17, 100, 0, 1000), 0);
+        assert_eq!(compute_drag_pos(77, 10, 17, 100, 0, 1000), 500);
+        assert_eq!(compute_drag_pos(127, 10, 17, 100, 0, 1000), 1000);
+        assert_eq!(compute_drag_pos(999, 10, 17, 100, 0, 1000), 1000);
+        // Большой диапазон (> 65535) без переполнения и с округлением до ближайшего.
+        assert_eq!(compute_drag_pos(67, 0, 17, 100, 0, 200_000), 100_000);
+        assert_eq!(compute_drag_pos(117, 0, 17, 100, 0, 200_000), 200_000);
+        assert_eq!(compute_drag_pos(50, 0, 17, 0, 5, 100), 5);
+        assert_eq!(compute_drag_pos(50, 0, 17, 100, 10, 10), 10);
     }
 }

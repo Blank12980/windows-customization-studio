@@ -742,6 +742,8 @@ struct Surface {
     active: Option<bool>,
     /// Общая непрозрачность подложки, которую мы выставили окну-подложке.
     alpha: Option<u8>,
+    /// Активна ли сейчас наша прозрачная рамка/пустое размытие на окне Проводника.
+    glass_applied: bool,
     #[cfg(test)]
     glass_passes: std::cell::Cell<usize>,
 }
@@ -795,6 +797,7 @@ impl Surface {
             settle_due: None,
             active: None,
             alpha: None,
+            glass_applied: false,
             #[cfg(test)]
             glass_passes: std::cell::Cell::new(0),
         })
@@ -816,7 +819,7 @@ impl Surface {
     ///
     /// Полный сброс нужен при первом подключении и смене типа подложки.
     /// При прокрутке даже короткое выключение размытия даёт непрозрачный кадр.
-    fn glass_on(&self) {
+    fn glass_on(&mut self) {
         #[cfg(test)]
         self.glass_passes.set(self.glass_passes.get() + 1);
         if unsafe { IsHungAppWindow(self.target) } != 0 {
@@ -830,7 +833,35 @@ impl Surface {
         extend_frame(self.target, true);
         blur_behind_empty(self.target, false);
         blur_behind_empty(self.target, true);
+        self.glass_applied = true;
         repaint(self.target);
+    }
+
+    fn hidden_backdrop(&self) -> i32 {
+        if matches!(self.saved_backdrop, 2..=4) {
+            self.saved_backdrop
+        } else {
+            EXPLORER_DEFAULT_BACKDROP
+        }
+    }
+
+    /// Пока окно свёрнуто или скрыто, подложка спрятана: возвращаем окну штатный
+    /// системный фон, чтобы предпросмотр на панели задач (Aero Peek) не показывал
+    /// пустые дыры с рабочим столом вместо фона Проводника.
+    fn glass_for_hidden(&mut self) {
+        if !self.glass_applied {
+            return;
+        }
+        if unsafe { IsWindow(self.target) != 0 && IsHungAppWindow(self.target) == 0 } {
+            blur_behind_empty(self.target, false);
+            extend_frame(self.target, true);
+            dwm_set(
+                self.target,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                self.hidden_backdrop(),
+            );
+        }
+        self.glass_applied = false;
     }
 
     /// Активно ли окно Проводника сейчас.
@@ -848,7 +879,7 @@ impl Surface {
 
     /// При неповреждённом типе подложки не выключаем прозрачность и не
     /// просим оболочку стирать фон, в том числе при возврате из меню.
-    fn glass_reassert_soft(&self) {
+    fn glass_reassert_soft(&mut self) {
         if unsafe { IsHungAppWindow(self.target) } != 0 {
             return;
         }
@@ -887,6 +918,7 @@ impl Surface {
             }
             self.active = None;
             self.settle_due = None;
+            self.glass_for_hidden();
             return;
         }
         let active = self.is_active();
@@ -993,17 +1025,18 @@ impl Surface {
         true
     }
 
-    fn restore_glass(&self) {
+    fn restore_glass(&mut self) {
         if unsafe { IsWindow(self.target) } != 0 {
             blur_behind_empty(self.target, false);
             extend_frame(self.target, false);
             dwm_set(self.target, DWMWA_SYSTEMBACKDROP_TYPE, self.saved_backdrop);
             repaint(self.target);
         }
+        self.glass_applied = false;
     }
 
     /// Убирает подложку и возвращает окну Проводника прежний вид.
-    fn release(self) {
+    fn release(mut self) {
         self.restore_glass();
         unsafe { DestroyWindow(self.hwnd) };
     }
@@ -1703,6 +1736,42 @@ mod tests {
         unsafe { ShowWindow(window.0, SW_HIDE) };
         manager.follow();
         assert_eq!(manager.status().visible, 0, "скрытое окно прячет подложку");
+    }
+
+    #[test]
+    fn minimizing_restores_native_backdrop_and_unminimizing_reapplies_glass() {
+        let window = target();
+        assert!(dwm_set(window.0, DWMWA_SYSTEMBACKDROP_TYPE, 4));
+        let mut manager = Manager::default();
+        manager.sync(&enabled(), &[window.0], null_mut());
+        assert_eq!(manager.status().visible, 1);
+        assert_eq!(
+            dwm_get(window.0, DWMWA_SYSTEMBACKDROP_TYPE),
+            Some(DWMSBT_NONE)
+        );
+
+        unsafe { ShowWindow(window.0, SW_SHOWMINNOACTIVE) };
+        assert_ne!(unsafe { IsIconic(window.0) }, 0);
+        manager.follow();
+        assert_eq!(manager.status().visible, 0);
+        assert_eq!(
+            dwm_get(window.0, DWMWA_SYSTEMBACKDROP_TYPE),
+            Some(4),
+            "у свёрнутого окна должен вернуться штатный фон для Aero Peek"
+        );
+
+        unsafe { ShowWindow(window.0, SW_SHOWNOACTIVATE) };
+        assert_eq!(unsafe { IsIconic(window.0) }, 0);
+        manager.follow();
+        assert_eq!(manager.status().visible, 1);
+        assert_eq!(
+            dwm_get(window.0, DWMWA_SYSTEMBACKDROP_TYPE),
+            Some(DWMSBT_NONE),
+            "при разворачивании прозрачная подложка возвращается"
+        );
+
+        manager.restore_all();
+        assert_eq!(dwm_get(window.0, DWMWA_SYSTEMBACKDROP_TYPE), Some(4));
     }
 
     #[test]
